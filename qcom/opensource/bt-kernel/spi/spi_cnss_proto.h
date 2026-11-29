@@ -7,6 +7,8 @@
 #define __LINUX_SPI_CNSS_PROTO_H
 
 #include <linux/cdev.h>
+#include <linux/kref.h>
+#include <linux/rwsem.h>
 #include <linux/types.h>
 #include <linux/spi/spi.h>
 #include <linux/kthread.h>
@@ -85,7 +87,6 @@ static u8 *soft_reset_buf;
 static u8 *nop_cmd_buf;
 static u8 *sleep_cmd_buf;*/
 //static u8 *client_sleep_buff;
-static int spi_cnss_cdev_major;
 static int spi_cnss_alloc_count;
 
 #define SPI_LOG_DBG_MSG(print, dev, x...) do { \
@@ -184,11 +185,8 @@ struct client_info {
 */
 struct spi_cnss_chrdev {
 	dev_t spidev;
-	struct cdev c_dev[MAX_DEV];
-	int major;
-	int minor;
-	char dev_name[DEVICE_NAME_MAX_LEN];
-	struct device *class_dev;
+	struct cdev *cdev;
+	unsigned int nodes;
 	struct class *spi_cnss_class;
 };
 
@@ -206,6 +204,7 @@ struct spi_cnss_packet {
  * spi_cnss_user: user space client structure
  */
 struct spi_cnss_user {
+	struct mutex fifo_lock;
 	int id;
 	atomic_t rx_avail;
 	bool is_active;
@@ -256,6 +255,9 @@ struct spi_cnss_user {
  *
  */
 struct spi_cnss_priv {
+	struct kref ref;
+	struct rw_semaphore io_lock;
+	bool stopping;
 	struct spi_device *spi;
 	struct spi_message spi_msg1;
 	struct spi_transfer spi_xfer1;

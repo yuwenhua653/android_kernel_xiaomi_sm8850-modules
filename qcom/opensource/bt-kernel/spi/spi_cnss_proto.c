@@ -29,6 +29,22 @@
 #define CREATE_TRACE_POINTS
 #include "spi-cnss-trace.h"
 
+/* The class has one pair of fixed-name endpoints on this platform. */
+static DEFINE_MUTEX(spi_cnss_bind_lock);
+static struct spi_cnss_priv *spi_cnss_live;
+
+static void spi_cnss_free(struct kref *ref)
+{
+	kfree(container_of(ref, struct spi_cnss_priv, ref));
+}
+
+static void spi_cnss_put(void *data)
+{
+	struct spi_cnss_priv *drv = data;
+
+	kref_put(&drv->ref, spi_cnss_free);
+}
+
 #define WRITE_RETRY 2
 #define DATA_BYTES_PER_LINE 64
 #define SANITY_CHECK_ITERATION 5
@@ -176,6 +192,8 @@ static void spi_cnss_parse_and_enqueue(struct spi_cnss_priv *spi_drv,
 #ifdef CONFIG_SPI_LOOPBACK_ENABLED
 	index = 0;
 #endif
+	if (data_len < 1 || (!crash_pkt && is_peri_cmd(rx_buf[index]) && data_len < 2))
+		return;
 	if (crash_pkt) {
 		cp.proto_ind = PERI_EVT;
 		cp.end_point = UWB;
@@ -203,10 +221,16 @@ static void spi_cnss_parse_and_enqueue(struct spi_cnss_priv *spi_drv,
 		return;
 	}
 	usr = &spi_drv->user[cp.end_point];
+	guard(mutex)(&usr->fifo_lock);
+	if (!usr->is_active) {
+		spi_cnss_kfree(spi_drv, (void **)&cp.data_buf);
+		return;
+	}
 	ret = kfifo_put(&usr->user_fifo, cp);
 	if (ret == 0/*kfifo_len(&usr.user_fifo) == MAX_CLIENT_PKTS*/) {
 		SPI_CNSS_ERR(spi_drv,"%s: fifo is full\n",__func__);
 		usr->fifo_full = true;
+		spi_cnss_kfree(spi_drv, (void **)&cp.data_buf);
 		return;
 	}
 	SPI_CNSS_DBG(spi_drv, "%s: notify data available\n",__func__);
@@ -1380,6 +1404,10 @@ static void spi_cnss_handle_sleep(struct work_struct *work)
 
 	SPI_CNSS_DBG(spi_drv,"%s\n",__func__);
 	mutex_lock(&spi_drv->state_lock);
+	if (!spi_drv->usr_cnt || READ_ONCE(spi_drv->stopping)) {
+		mutex_unlock(&spi_drv->state_lock);
+		return;
+	}
 	if (spi_drv->context_read_pending || spi_drv->read_pending || gpio_get_value(spi_drv->gpio) ||
 		spi_drv->client_state == ASLEEP || spi_drv->write_pending ||
 		timer_pending(&spi_drv->client_sleep_timer) || spi_drv->client_state == RESET) {
@@ -1763,31 +1791,11 @@ error:
 	spi_drv->ipc_log_enable = false;
 	return ret;
 }
-static int spi_cnss_open(struct inode *inode, struct file *filp)
+static int spi_cnss_open_user(struct spi_cnss_priv *spi_drv, unsigned int rc, struct file *filp)
 {
-	struct spi_cnss_priv *spi_drv;
 	struct spi_cnss_user *usr;
-	struct cdev *cdev;
-	struct spi_cnss_chrdev *spi_cnss_cdev;
-	int rc = 0, ret=0;
+	int ret = 0;
 
-	rc = iminor(inode);
-	if (rc >= MAX_DEV) {
-		pr_err("%s Err spi dev minor:%d\n", __func__, rc);
-		return -ENODEV;
-	}
-
-	cdev = inode->i_cdev;
-	spi_cnss_cdev = container_of(cdev, struct spi_cnss_chrdev, c_dev[rc]);
-	if (!spi_cnss_cdev) {
-		pr_err("%s: chrdev is null\n",__func__);
-		return -EINVAL;
-	}
-	spi_drv = container_of(spi_cnss_cdev, struct spi_cnss_priv, chrdev);
-	if (!spi_drv) {
-		pr_err("%s: spi_cnss is null\n",__func__);
-		return -ENODEV;
-	}
 	SPI_CNSS_ERR(spi_drv, "%s rc =%d PID =%d\n", __func__, rc, current->pid);
 	mutex_lock(&spi_drv->state_lock);
 	usr = &spi_drv->user[rc];
@@ -1799,15 +1807,17 @@ static int spi_cnss_open(struct inode *inode, struct file *filp)
 	if (!spi_drv->ipc_log_enable) {
 		spi_drv->ipc_log_enable = true;
 	}
-	ret = spi_cnss_allocate_memory(spi_drv);
-	if (ret < 0) {
-		goto end;
+	if (!spi_drv->usr_cnt) {
+		ret = spi_cnss_allocate_memory(spi_drv);
+		if (ret)
+			goto end;
 	}
 	if (!spi_drv->client_irq_buf) {
 		spi_drv->client_irq_buf = spi_cnss_kzalloc(spi_drv, IRQ_WRITE_SIZE);
 		if (!spi_drv->client_irq_buf) {
 			SPI_CNSS_ERR(spi_drv, "%s:SpiCnssError client_irq_buf mem alloc failed\n", __func__);
 			ret = -ENOMEM;
+			spi_cnss_free_allocated_memory(spi_drv);
 			goto end;
 		}
 	}
@@ -1817,23 +1827,46 @@ static int spi_cnss_open(struct inode *inode, struct file *filp)
 		ret = spi_cnss_controller_init(spi_drv);
 		if (ret < 0) {
 			SPI_CNSS_ERR(spi_drv, "%s:SpiCnssError spi_cnss_controller_init failed\n", __func__);
-			spi_cnss_kfree(spi_drv, (void **)&spi_drv->client_irq_buf);
 			disable_irq(spi_drv->irq);
+			cancel_work_sync(&spi_drv->bh_work);
+			kthread_flush_worker(spi_drv->kreader);
+			kthread_flush_worker(spi_drv->kwriter);
+			spi_cnss_kfree(spi_drv, (void **)&spi_drv->client_irq_buf);
 			spi_drv->client_init = false;
 			spi_cnss_free_allocated_memory(spi_drv);
 			goto end;
 		}
 	}
-	usr->id = rc;
-	usr->is_active = true;
-	init_waitqueue_head(&usr->readq);
-	init_waitqueue_head(&usr->readwq);
-	init_completion(&usr->sync_wait);
-	INIT_KFIFO(usr->user_fifo);
+	scoped_guard(mutex, &usr->fifo_lock) {
+		usr->is_active = true;
+		usr->fifo_full = false;
+		usr->read_pending = false;
+	}
 	filp->private_data = usr;
 	spi_drv->usr_cnt++;
 end:
 	mutex_unlock(&spi_drv->state_lock);
+	return ret;
+}
+
+static int spi_cnss_open(struct inode *inode, struct file *filp)
+{
+	struct spi_cnss_priv *drv;
+	unsigned int minor = iminor(inode);
+	int ret = -ENODEV;
+
+	scoped_guard(mutex, &spi_cnss_bind_lock) {
+		drv = spi_cnss_live;
+		if (!drv || minor >= MAX_DEV || inode->i_cdev != drv->chrdev.cdev)
+			return -ENODEV;
+		kref_get(&drv->ref);
+	}
+	scoped_guard(rwsem_read, &drv->io_lock) {
+		if (!READ_ONCE(drv->stopping))
+			ret = spi_cnss_open_user(drv, minor, filp);
+	}
+	if (ret)
+		spi_cnss_put(drv);
 	return ret;
 }
 
@@ -1848,23 +1881,20 @@ static ssize_t spi_cnss_write(struct file *filp, const char __user *buf, size_t 
 	int err_code = 0;
 	int length_check = 0;
 
-	if (!filp || !buf || !len | !filp->private_data) {
+	if (!filp || !buf || !len || !filp->private_data) {
 		pr_err("%s: Null pointer\n", __func__);
 		return -EINVAL;
 	}
 	usr = filp->private_data;
 	spi_drv = container_of(usr, struct spi_cnss_priv, user[usr->id]);
-	if (!spi_drv) {
-		pr_err("%s: spi_drv is null\n",__func__);
-		ret = -ENODEV;
-		goto end;
-	}
+	guard(rwsem_read)(&spi_drv->io_lock);
+	if (READ_ONCE(spi_drv->stopping))
+		return -ESHUTDOWN;
 	if (!spi_drv->client_init) {
 		pr_err("%s: controller is not initialized\n",__func__);
 		return -EINVAL;
 	}
 	user_req = &user_pkt.user_req;
-	atomic_set(&spi_drv->write_err_code, 0);
 	rc = usr->id;
 	user_pkt.id = rc;
 	SPI_CNSS_DBG(spi_drv, "%s PID =%d\n", __func__, current->pid);
@@ -1880,7 +1910,8 @@ static ssize_t spi_cnss_write(struct file *filp, const char __user *buf, size_t 
 		return -EFAULT;
 	}
 	length_check = is_peri_cmd(user_req->proto_ind)?2:1;//2 bytes  for peri and 1 for uci
-	if (user_req->data_len > (spi_drv->client.HBUF_SIZE - length_check)) {
+	if (user_req->cmd == USER_WRITE && (spi_drv->client.HBUF_SIZE < length_check ||
+	    user_req->data_len > spi_drv->client.HBUF_SIZE - length_check)) {
 		SPI_CNSS_ERR(spi_drv, "%s:SpiCnssError invalid payload length: %d\n",__func__, user_req->data_len);
 		return -EINVAL;
 	}
@@ -1906,10 +1937,7 @@ static ssize_t spi_cnss_write(struct file *filp, const char __user *buf, size_t 
 		user_req->data_buf = data_buf;
 		spi_cnss_prepare_data_log(spi_drv, "spi write", (char *)data_buf,
 								user_req->data_len, 0, user_req->data_len);
-	} else if (user_req->cmd == SRESET) {
-		ret = spi_cnss_soft_reset(spi_drv);
-		goto end;
-	} else {
+	} else if (user_req->cmd != SRESET) {
 		SPI_CNSS_ERR(spi_drv,"%s: command not handled\n",__func__);
 		return -EINVAL;
 
@@ -1925,9 +1953,17 @@ static ssize_t spi_cnss_write(struct file *filp, const char __user *buf, size_t 
 		}
 #endif
 
+	if (user_req->cmd == SRESET) {
+		ret = spi_cnss_soft_reset(spi_drv);
+		goto end;
+	}
 	mutex_lock(&spi_drv->queue_lock);
+	atomic_set(&spi_drv->write_err_code, 0);
 	list_add_tail(&user_pkt.list, &spi_drv->tx_list);
 	ret = spi_cnss_transfer(spi_drv, &spi_drv->user[rc], len);
+	/* The queued request and its payload belong to this writer. */
+	if (ret == -ETIMEDOUT)
+		kthread_flush_work(&spi_drv->send_msg);
 	err_code = atomic_read(&spi_drv->write_err_code);
 	if ((ret != -ETIMEDOUT) && (err_code < 0)) {
 		ret = err_code;
@@ -1941,10 +1977,8 @@ static ssize_t spi_cnss_write(struct file *filp, const char __user *buf, size_t 
 	mutex_unlock(&spi_drv->queue_lock);
 end:
 #ifdef CONFIG_SLEEP
-	if (spi_drv) {
-		pm_runtime_mark_last_busy(spi_drv->dev);
-		pm_runtime_put_autosuspend(spi_drv->dev);
-	}
+	pm_runtime_mark_last_busy(spi_drv->dev);
+	pm_runtime_put_autosuspend(spi_drv->dev);
 #endif
 	return ret;
 }
@@ -1955,16 +1989,15 @@ static ssize_t spi_cnss_read(struct file *filp, char __user *buf, size_t count, 
 	struct spi_cnss_priv *spi_drv;
 	struct spi_client_request cp;
 	int ret,status;
-	if (!filp || !filp->private_data) {
-		pr_err("%s Err Null pointer\n", __func__);
+	if (!filp || !filp->private_data || count < sizeof(cp)) {
+		pr_err("%s: invalid read request\n", __func__);
 		return -EINVAL;
 	}
 	usr = filp->private_data;
 	spi_drv = container_of(usr, struct spi_cnss_priv, user[usr->id]);
-	if (!spi_drv) {
-		pr_err("%s: spi_drv is null\n",__func__);
-		return -EINVAL;
-	}
+	guard(rwsem_read)(&spi_drv->io_lock);
+	if (READ_ONCE(spi_drv->stopping))
+		return -ESHUTDOWN;
 	if (!spi_drv->client_init) {
 		pr_err("%s: controller is not initialized\n",__func__);
 		return -EINVAL;
@@ -1982,20 +2015,18 @@ static ssize_t spi_cnss_read(struct file *filp, char __user *buf, size_t count, 
 		spi_drv->ipc_log_enable = !(cp.reserved[0] & SPI_CNSS_IPC_LOG_BIT);
 	}
 
-	ret = wait_event_interruptible(usr->readq, atomic_read(&usr->rx_avail));
-
-	if (ret < 0) {
-		SPI_CNSS_ERR(spi_drv,"%s: Err wait interrupt ret=%d\n",__func__, ret);
-		spi_drv->ipc_log_enable = false;
-	}
+	ret = wait_event_interruptible(usr->readq, atomic_read(&usr->rx_avail) ||
+				       READ_ONCE(spi_drv->stopping));
+	if (ret)
+		return ret;
+	if (READ_ONCE(spi_drv->stopping))
+		return -ESHUTDOWN;
 	if (atomic_read(&usr->rx_avail)) {
 		struct spi_client_request tmp_pkt;
-		atomic_dec(&usr->rx_avail);
-		SPI_CNSS_DBG(spi_drv,"%s: data available to read\n",__func__);
-		ret = kfifo_get(&usr->user_fifo, &tmp_pkt);
-		if (!ret) {
-			SPI_CNSS_ERR(spi_drv, "%s:SpiCnssError fifo is empty (?)\n",__func__);
-			return -EAGAIN;
+		scoped_guard(mutex, &usr->fifo_lock) {
+			if (!kfifo_get(&usr->user_fifo, &tmp_pkt))
+				return -EAGAIN;
+			atomic_dec(&usr->rx_avail);
 		}
 		cp.data_len = tmp_pkt.data_len;
 		cp.proto_ind = tmp_pkt.proto_ind;
@@ -2003,18 +2034,12 @@ static ssize_t spi_cnss_read(struct file *filp, char __user *buf, size_t count, 
 		cp.flow_id = tmp_pkt.flow_id;
 		SPI_CNSS_DBG(spi_drv,"%s: data_len = %d, proto_ind= %x, endpoint= %d, flow_id= %d spi cnss ipc= %d\n",
 					__func__, cp.data_len, cp.proto_ind, cp.end_point, cp.flow_id, spi_drv->ipc_log_enable);
-		ret = copy_to_user(buf, &cp, sizeof(struct spi_client_request));
-		if (ret) {
-			SPI_CNSS_ERR(spi_drv,"%s: copy to user cp failed\n",__func__);
-		spi_drv->ipc_log_enable = false;
-			return -EAGAIN;
+		if (copy_to_user(buf, &cp, sizeof(cp)) ||
+		    copy_to_user(cp.data_buf, tmp_pkt.data_buf + tmp_pkt.flow_id, cp.data_len)) {
+			spi_cnss_kfree(spi_drv, (void **)&tmp_pkt.data_buf);
+			return -EFAULT;
 		}
-		ret = copy_to_user(cp.data_buf, (void *)&tmp_pkt.data_buf[tmp_pkt.flow_id], cp.data_len);
-		if (ret) {
-			SPI_CNSS_ERR(spi_drv,"%s: copy to user databuf failed\n",__func__);
-		spi_drv->ipc_log_enable = false;
-			return -EAGAIN;
-		}
+		ret = 0;
 		spi_cnss_prepare_data_log(spi_drv, "spi read", (char *)&tmp_pkt.data_buf[tmp_pkt.flow_id],
 					cp.data_len, 0, cp.data_len);
 		spi_cnss_kfree(spi_drv, (void **)&tmp_pkt.data_buf);
@@ -2062,16 +2087,17 @@ static __poll_t spi_cnss_poll(struct file *filp, poll_table *wait)
 		return -EINVAL;
 	}
 	spi_drv = container_of(usr, struct spi_cnss_priv, user[usr->id]);
-	if (!spi_drv) {
-		pr_err("%s: spi drv is null\n",__func__);
-		return -EINVAL;
-	}
+	guard(rwsem_read)(&spi_drv->io_lock);
+	if (READ_ONCE(spi_drv->stopping))
+		return EPOLLHUP | EPOLLERR;
 	if (!spi_drv->client_init) {
 		pr_err("%s: controller is not initialized\n",__func__);
 		return -ENODEV;
 	}
 	SPI_CNSS_DBG(spi_drv, "%s PID =%d\n", __func__, current->pid);
 	poll_wait(filp, &usr->readwq, wait);
+	if (READ_ONCE(spi_drv->stopping))
+		return EPOLLHUP | EPOLLERR;
 	SPI_CNSS_DBG(spi_drv, "%s: after poll wait", __func__);
 	if (atomic_read(&usr->rx_avail)) {
 		mask = (POLLIN|POLLRDNORM);
@@ -2080,33 +2106,23 @@ static __poll_t spi_cnss_poll(struct file *filp, poll_table *wait)
 	return mask;
 }
 
-static int spi_cnss_release(struct inode *inode, struct file *filp)
+static void spi_cnss_clear_fifo(struct spi_cnss_priv *drv, struct spi_cnss_user *usr)
 {
-	struct spi_cnss_user *usr;
-	struct spi_cnss_priv *spi_drv = NULL;
+	struct spi_client_request packet;
+
+	guard(mutex)(&usr->fifo_lock);
+	usr->is_active = false;
+	while (kfifo_get(&usr->user_fifo, &packet))
+		spi_cnss_kfree(drv, (void **)&packet.data_buf);
+	atomic_set(&usr->rx_avail, 0);
+}
+
+static void spi_cnss_close_user(struct spi_cnss_priv *spi_drv, struct spi_cnss_user *usr)
+{
 	int ret;
 
-	if (!filp || !filp->private_data) {
-		pr_err("%s Err Null pointer\n", __func__);
-		return -EINVAL;
-	}
-	usr = filp->private_data;
-	if (!usr) {
-		pr_err("%s: private data is null\n",__func__);
-		return -EINVAL;
-	}
-	spi_drv = container_of(usr, struct spi_cnss_priv, user[usr->id]);
-	if (!spi_drv) {
-		pr_err("%s: driver data is null\n",__func__);
-		return -EINVAL;
-	}
-	SPI_CNSS_ERR(spi_drv, "%s PID =%d\n", __func__, current->pid);
 	mutex_lock(&spi_drv->state_lock);
-	if (spi_drv->write_pending || spi_drv->read_pending || spi_drv->context_read_pending) {
-		SPI_CNSS_ERR(spi_drv,"%s: spi transfer in progress\n",__func__);
-		usleep_range(500000, 1000000);
-	}
-	usr->is_active = false;
+	spi_cnss_clear_fifo(spi_drv, usr);
 	spi_drv->usr_cnt--;
 	SPI_CNSS_DBG(spi_drv, "%s usr_cnt = %d\n", __func__, spi_drv->usr_cnt);
 	if (spi_drv->usr_cnt == 0) {
@@ -2121,6 +2137,9 @@ static int spi_cnss_release(struct inode *inode, struct file *filp)
 			}
 		}
 		disable_irq(spi_drv->irq);
+		cancel_work_sync(&spi_drv->bh_work);
+		kthread_flush_worker(spi_drv->kreader);
+		kthread_flush_worker(spi_drv->kwriter);
 		// Wait for 100 msec before sending reset cmd byte.
 		msleep(100);
 		spi_drv->client_state = RESET;
@@ -2135,10 +2154,6 @@ static int spi_cnss_release(struct inode *inode, struct file *filp)
 		ret = pm_runtime_suspend(spi_drv->dev);
 		SPI_CNSS_DBG(spi_drv, "%s: pm_runtime_suspend status = %d\n",__func__,ret);
 #endif
-		SPI_CNSS_ERR(spi_drv, "%s:SpiCnssError Before fifo size = %d\n",__func__, kfifo_len(&usr->user_fifo));
-		kfifo_free(&usr->user_fifo);
-		SPI_CNSS_ERR(spi_drv, "%s:SpiCnssError After fifo size = %d\n",__func__, kfifo_len(&usr->user_fifo));
-
 		spi_cnss_kfree(spi_drv, (void **)&spi_drv->client_irq_buf);
 		spi_cnss_free_allocated_memory(spi_drv);
 		spi_drv->client_irq_buf = NULL;
@@ -2158,6 +2173,19 @@ static int spi_cnss_release(struct inode *inode, struct file *filp)
 	spi_stub_driver_unreg_cb();
 #endif
 	mutex_unlock(&spi_drv->state_lock);
+}
+
+static int spi_cnss_release(struct inode *inode, struct file *filp)
+{
+	struct spi_cnss_user *usr = filp->private_data;
+	struct spi_cnss_priv *drv = container_of(usr, struct spi_cnss_priv, user[usr->id]);
+
+	scoped_guard(rwsem_read, &drv->io_lock) {
+		if (!READ_ONCE(drv->stopping))
+			spi_cnss_close_user(drv, usr);
+	}
+	filp->private_data = NULL;
+	spi_cnss_put(drv);
 	return 0;
 }
 
@@ -2170,66 +2198,65 @@ static struct file_operations spi_cnss_fops = {
 	.release = spi_cnss_release,
 };
 
-/**
- * spi_cnss_create_chrdev: allocate 2 char devices
- * @spi_drv: pointer to spi_cnss main struct
- * return: zero if success, non-zeor otherwise
- */
-static int spi_cnss_create_chrdev(struct spi_cnss_priv *spi_drv)
+static void spi_cnss_destroy_chrdev(struct spi_cnss_chrdev *chr)
 {
-	int ret = 0, i;
+	while (chr->nodes)
+		device_destroy(chr->spi_cnss_class, chr->spidev + --chr->nodes);
+	if (chr->cdev)
+		cdev_del(chr->cdev);
+	if (chr->spi_cnss_class)
+		class_destroy(chr->spi_cnss_class);
+	if (chr->spidev)
+		unregister_chrdev_region(chr->spidev, MAX_DEV);
+}
 
-	pr_info("%s PID =%d\n", __func__, current->pid);
+static int spi_cnss_create_chrdev(struct spi_cnss_priv *drv)
+{
+	struct spi_cnss_chrdev *chr = &drv->chrdev;
+	struct device *node;
+	int i, ret;
 
-	ret = alloc_chrdev_region(&spi_drv->chrdev.spidev, 0, MAX_DEV,"spicnssdev");
-	if (ret < 0) {
-		pr_err("%s ret: %d\n", __func__, ret);
+	guard(mutex)(&spi_cnss_bind_lock);
+	if (spi_cnss_live)
+		return -EBUSY;
+	ret = alloc_chrdev_region(&chr->spidev, 0, MAX_DEV, "spicnssdev");
+	if (ret)
 		return ret;
+	chr->spi_cnss_class = class_create("spicnssdev");
+	if (IS_ERR(chr->spi_cnss_class)) {
+		ret = PTR_ERR(chr->spi_cnss_class);
+		chr->spi_cnss_class = NULL;
+		goto fail;
 	}
-	spi_cnss_cdev_major = MAJOR(spi_drv->chrdev.spidev);
-	spi_drv->chrdev.spi_cnss_class = class_create("spicnssdev");
-	if (IS_ERR(spi_drv->chrdev.spi_cnss_class)) {
-		SPI_CNSS_ERR(spi_drv, "%s err: %ld\n", __func__, PTR_ERR(spi_drv->chrdev.spi_cnss_class));
-		ret = PTR_ERR(spi_drv->chrdev.spi_cnss_class);
-		goto error_class_create;
+	chr->cdev = cdev_alloc();
+	if (!chr->cdev) {
+		ret = -ENOMEM;
+		goto fail;
+	}
+	chr->cdev->owner = THIS_MODULE;
+	chr->cdev->ops = &spi_cnss_fops;
+	ret = cdev_add(chr->cdev, chr->spidev, MAX_DEV);
+	if (ret) {
+		kobject_put(&chr->cdev->kobj);
+		chr->cdev = NULL;
+		goto fail;
 	}
 	for (i = 0; i < MAX_DEV; i++) {
-		cdev_init(&spi_drv->chrdev.c_dev[i], &spi_cnss_fops);
-		spi_drv->chrdev.c_dev[i].owner = THIS_MODULE;
-		spi_drv->chrdev.major = spi_cnss_cdev_major;
-		spi_drv->chrdev.minor = i;
-		ret = cdev_add(&spi_drv->chrdev.c_dev[i], MKDEV(spi_cnss_cdev_major,i), 1);
-		if (ret < 0) {
-			printk("%d",ret);
-			SPI_CNSS_ERR(spi_drv, "%s ret: %d\n", __func__, ret);
-			goto error_device_add;
+		node = device_create(chr->spi_cnss_class, NULL, chr->spidev + i, NULL,
+				     "%s", i == UWB_MINOR_DEV_NUM ? "spiuwb" : "spibt");
+		if (IS_ERR(node)) {
+			ret = PTR_ERR(node);
+			goto fail;
 		}
-		if (i == UWB_MINOR_DEV_NUM) {
-			spi_drv->chrdev.class_dev = device_create(spi_drv->chrdev.spi_cnss_class, NULL,
-								MKDEV(spi_cnss_cdev_major,i),
-								NULL, "spiuwb");
-		} else {
-			spi_drv->chrdev.class_dev = device_create(spi_drv->chrdev.spi_cnss_class, NULL,
-								MKDEV(spi_cnss_cdev_major,i),
-								NULL, "spibt");
-		}
-		if (IS_ERR(spi_drv->chrdev.class_dev)) {
-			ret = PTR_ERR(spi_drv->chrdev.class_dev);
-			SPI_CNSS_ERR(spi_drv, "%s ret: %d\n", __func__, ret);
-			goto error_device_create;
-		}
+		chr->nodes++;
 	}
+	spi_cnss_live = drv;
 	return 0;
-error_device_create:
-	class_destroy(spi_drv->chrdev.spi_cnss_class);
-error_device_add:
-	for (i = 0; i < MAX_DEV; i++) {
-		cdev_del(&spi_drv->chrdev.c_dev[i]);
-	}
-error_class_create:
-	unregister_chrdev_region(MKDEV(spi_cnss_cdev_major, 0), MINORMASK);
+fail:
+	spi_cnss_destroy_chrdev(chr);
 	return ret;
 }
+
 static int spi_cnss_probe(struct spi_device *spi)
 {
 	struct spi_cnss_priv *spi_drv;
@@ -2238,15 +2265,14 @@ static int spi_cnss_probe(struct spi_device *spi)
 	struct device *dev = &spi->dev;
 	int i;
 
-	if (dev == NULL) {
-		pr_err("%s dev is null\n", __func__);
-		return -ENODEV;
-	}
-	spi_drv = devm_kzalloc(&spi->dev, sizeof(*spi_drv), GFP_KERNEL);
-	if (!spi_drv) {
-		pr_err("%s No Memory\n", __func__);
+	spi_drv = kzalloc(sizeof(*spi_drv), GFP_KERNEL);
+	if (!spi_drv)
 		return -ENOMEM;
-	}
+	kref_init(&spi_drv->ref);
+	init_rwsem(&spi_drv->io_lock);
+	ret = devm_add_action_or_reset(dev, spi_cnss_put, spi_drv);
+	if (ret)
+		return ret;
 
 	spi_drv->spi = spi;
 	spi_drv->dev = &spi->dev;
@@ -2255,13 +2281,16 @@ static int spi_cnss_probe(struct spi_device *spi)
 	SPI_CNSS_DBG(spi_drv, "%s PID =%d\n", __func__, current->pid);
 	spi_drv->gpio = of_get_named_gpio(node, "qcom,irq-gpio", 0);
 	SPI_CNSS_DBG(spi_drv, "%s: gpio = %d\n",__func__, spi_drv->gpio);
-	gpio_direction_input(spi_drv->gpio);
+	if (spi_drv->gpio < 0)
+		return dev_err_probe(dev, spi_drv->gpio, "get UWB IRQ GPIO\n");
+	ret = devm_gpio_request_one(dev, spi_drv->gpio, GPIOF_IN, "spi-cnss-irq");
+	if (ret)
+		return dev_err_probe(dev, ret, "request UWB IRQ GPIO\n");
 	spi_drv->irq = gpio_to_irq(spi_drv->gpio);
-	SPI_CNSS_DBG(spi_drv, "%s: irq = %d\n",__func__, spi_drv->irq);
-	irq_set_status_flags(spi_drv->irq, IRQ_NOAUTOEN);
-	SPI_CNSS_DBG(spi_drv, "%s: device name = %s\n",__func__,dev_name(dev));
-	ret = devm_request_irq(dev, spi_drv->irq, spi_cnss_irq,
-				/*IRQF_TRIGGER_HIGH*/IRQF_TRIGGER_RISING, dev_name(dev), spi_drv);
+	if (spi_drv->irq < 0)
+		return spi_drv->irq;
+	ret = devm_request_irq(dev, spi_drv->irq, spi_cnss_irq, IRQF_NO_AUTOEN | IRQF_TRIGGER_RISING,
+			       dev_name(dev), spi_drv);
 	if (ret) {
 		dev_err(dev, "IRQ request failed %d\n", ret);
 		return ret;
@@ -2273,10 +2302,6 @@ static int spi_cnss_probe(struct spi_device *spi)
 		spi_drv->spi_max_freq = 10000000;
 	}
 	SPI_CNSS_DBG(spi_drv, "%s: spi-max-freq = %d\n",__func__, spi_drv->spi_max_freq);
-	ret = spi_cnss_create_chrdev(spi_drv);
-	if (ret) {
-		goto probe_err;
-	}
 	spi_drv->usr_cnt = 0;
 	spi_drv->client_init = false;
 	init_waitqueue_head(&spi_drv->readq);
@@ -2302,7 +2327,8 @@ static int spi_cnss_probe(struct spi_device *spi)
 	spi_drv->kreader = kthread_create_worker(0, "kthread_spi_cnss_reader");
 	if (IS_ERR(spi_drv->kreader)) {
 		SPI_CNSS_ERR(spi_drv, "%s failed to create reader worker thread",__func__);
-		return PTR_ERR(spi_drv->kreader);
+		ret = PTR_ERR(spi_drv->kreader);
+		goto destroy_writer;
 	}
 	kthread_init_work(&spi_drv->read_msg, spi_cnss_read_msg);
 
@@ -2316,8 +2342,8 @@ static int spi_cnss_probe(struct spi_device *spi)
 
 	spi_drv->bh_work_wq = alloc_workqueue("%s", WQ_UNBOUND|WQ_HIGHPRI, 1, dev_name(dev));
 	if (!spi_drv->bh_work_wq) {
-			SPI_CNSS_ERR(spi_drv, "%s:SpiCnssError falied to alloc workqueue", __func__);
-			return -ENOMEM;
+		ret = -ENOMEM;
+		goto destroy_reader;
 	}
 	INIT_WORK(&spi_drv->bh_work,spi_cnss_handle_work);
 	spi_drv->ipc = ipc_log_context_create(15, dev_name(dev), 0);
@@ -2327,63 +2353,94 @@ static int spi_cnss_probe(struct spi_device *spi)
 #ifdef CONFIG_AGGRESSIVE_SLEEP
 	spi_drv->sleep_wq = alloc_workqueue("spi_sleep_wq",WQ_UNBOUND|WQ_HIGHPRI, 0);
 	if (!spi_drv->sleep_wq) {
-			SPI_CNSS_ERR(spi_drv, "%s:SpiCnssError falied to alloc spi sleep workqueue", __func__);
-			destroy_workqueue(spi_drv->bh_work_wq);
-			return -ENOMEM;
+		ret = -ENOMEM;
+		goto destroy_bh;
 	}
 	INIT_WORK(&spi_drv->sleep_work, spi_cnss_handle_sleep);
 	timer_setup(&spi_drv->client_sleep_timer, spi_cnss_sleep_timeout_handler, 0);
 #endif
 	for (i = 0; i < MAX_DEV; i++) {
-		spi_drv->user[i].is_active = false;
+		struct spi_cnss_user *usr = &spi_drv->user[i];
+
+		usr->id = i;
+		mutex_init(&usr->fifo_lock);
+		init_waitqueue_head(&usr->readq);
+		init_waitqueue_head(&usr->readwq);
+		init_completion(&usr->sync_wait);
+		INIT_KFIFO(usr->user_fifo);
 	}
-	dev_dbg(dev, "SPI CNSS driver probe successful\n");
 	spi_set_drvdata(spi, spi_drv);
-	SPI_CNSS_INFO(spi_drv, "%s: probe successful\n", __func__);
 #ifdef CONFIG_SLEEP
 	pm_runtime_enable(spi_drv->dev);
 	pm_runtime_set_autosuspend_delay(spi_drv->dev, SPI_AUTOSUSPEND_DELAY);
 	pm_runtime_use_autosuspend(spi_drv->dev);
 #endif
-	return 0;
-
-probe_err:
-	SPI_CNSS_ERR(spi_drv, "%s:SpiCnssError probe failed with err = %d\n", __func__, ret);
+	ret = spi_cnss_create_chrdev(spi_drv);
+	if (!ret)
+		return 0;
+#ifdef CONFIG_SLEEP
+	pm_runtime_disable(dev);
+#endif
+	spi_set_drvdata(spi, NULL);
+#ifdef CONFIG_AGGRESSIVE_SLEEP
+	timer_shutdown_sync(&spi_drv->client_sleep_timer);
+	destroy_workqueue(spi_drv->sleep_wq);
+destroy_bh:
+#endif
+	if (spi_drv->ipc)
+		ipc_log_context_destroy(spi_drv->ipc);
+	destroy_workqueue(spi_drv->bh_work_wq);
+destroy_reader:
+	kthread_destroy_worker(spi_drv->kreader);
+destroy_writer:
+	kthread_destroy_worker(spi_drv->kwriter);
 	return ret;
 }
 
 static void spi_cnss_remove(struct spi_device *spi)
 {
-	struct spi_cnss_priv *spi_drv;
+	struct spi_cnss_priv *drv = spi_get_drvdata(spi);
 	int i;
 
-	spi_drv = spi_get_drvdata(spi);
-	SPI_CNSS_DBG(spi_drv, "%s PID =%d\n", __func__, current->pid);
-#ifdef CONFIG_SLEEP
-	pm_runtime_disable(spi_drv->dev);
-#endif
-	destroy_workqueue(spi_drv->bh_work_wq);
-#ifdef CONFIG_AGGRESSIVE_SLEEP
-	destroy_workqueue(spi_drv->sleep_wq);
-#endif
-	kthread_destroy_worker(spi_drv->kwriter);
-	kthread_destroy_worker(spi_drv->kreader);
+	if (!drv || xchg(&drv->stopping, true))
+		return;
+	scoped_guard(mutex, &spi_cnss_bind_lock)
+		spi_cnss_live = NULL;
 	for (i = 0; i < MAX_DEV; i++) {
-		device_destroy(spi_drv->chrdev.spi_cnss_class, MKDEV(spi_cnss_cdev_major, i));
-		cdev_del(&spi_drv->chrdev.c_dev[i]);
+		wake_up_all(&drv->user[i].readq);
+		wake_up_all(&drv->user[i].readwq);
 	}
-	class_unregister(spi_drv->chrdev.spi_cnss_class);
-	unregister_chrdev_region(MKDEV(spi_cnss_cdev_major, 0), MINORMASK);
-	class_destroy(spi_drv->chrdev.spi_cnss_class);
-	devm_kfree(&spi->dev, spi_drv);
+	/* Existing files retain the private structure and poll wait queues.
+	 * New I/O sees stopping, and outstanding calls finish before the bus is released.
+	 */
+	guard(rwsem_write)(&drv->io_lock);
+	spi_cnss_destroy_chrdev(&drv->chrdev);
+#ifdef CONFIG_SLEEP
+	pm_runtime_disable(drv->dev);
+#endif
+	devm_free_irq(drv->dev, drv->irq, drv);
+#ifdef CONFIG_AGGRESSIVE_SLEEP
+	timer_shutdown_sync(&drv->client_sleep_timer);
+	cancel_work_sync(&drv->sleep_work);
+#endif
+	cancel_work_sync(&drv->bh_work);
+	kthread_destroy_worker(drv->kreader);
+	kthread_destroy_worker(drv->kwriter);
+#ifdef CONFIG_AGGRESSIVE_SLEEP
+	destroy_workqueue(drv->sleep_wq);
+#endif
+	destroy_workqueue(drv->bh_work_wq);
+	for (i = 0; i < MAX_DEV; i++)
+		spi_cnss_clear_fifo(drv, &drv->user[i]);
+	if (drv->client_irq_buf)
+		spi_cnss_kfree(drv, (void **)&drv->client_irq_buf);
+	if (drv->client_init)
+		spi_cnss_free_allocated_memory(drv);
+	if (drv->ipc)
+		ipc_log_context_destroy(drv->ipc);
 	spi_set_drvdata(spi, NULL);
 }
 
-static void spi_cnss_shutdown(struct spi_device *spi)
-{
-	spi_cnss_remove(spi);
-	pr_err("%s PID =%d\n", __func__, current->pid);
-}
 static bool spi_cnss_client_sleep(struct spi_cnss_priv *spi_drv)
 {
 	bool status = false;
@@ -2519,6 +2576,14 @@ static const struct of_device_id spi_cnss_of_match[] = {
 	{.compatible = "qcom,spi-cnss", },
 	{}
 };
+MODULE_DEVICE_TABLE(of, spi_cnss_of_match);
+
+static const struct spi_device_id spi_cnss_ids[] = {
+	{ "spi-cnss" },
+	{ }
+};
+MODULE_DEVICE_TABLE(spi, spi_cnss_ids);
+
 static struct spi_driver spi_cnss_driver = {
 	.driver = {
 			.name = "spi-cnss",
@@ -2527,7 +2592,8 @@ static struct spi_driver spi_cnss_driver = {
 	},
 	.probe = spi_cnss_probe,
 	.remove = spi_cnss_remove,
-	.shutdown =  spi_cnss_shutdown,
+	.shutdown = spi_cnss_remove,
+	.id_table = spi_cnss_ids,
 };
 
 module_spi_driver(spi_cnss_driver);
