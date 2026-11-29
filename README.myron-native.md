@@ -1,8 +1,16 @@
 # Myron native external modules
 
-This branch provides ordinary Canoe Kbuild rules for all 68 external modules
-in the device-validated R123 installed catalog. It is a host-validated build
-migration; native ROM image assembly and phone testing are still pending.
+This branch provides ordinary Canoe Kbuild rules for the native external
+module groups in `android/myron-native/external-modules.list`. Native ROM
+image assembly and phone testing remain separate qualification steps.
+
+The 2026-11-29 list correction adds the already implemented SPU and video
+groups, matching all 25 ordered entries in device Myron's
+`kernel/BoardConfigKernel.mk` at 83bb1e170ff8755205bb436ca21ca4967002fc41.
+The stale standalone list omitted those two groups. No module implementation
+or build rule changes here. Later kernel qualification records cover 73
+external modules; the original migration results below describe their earlier
+68-module scope and are retained as historical evidence.
 
 ## Standard build integration
 

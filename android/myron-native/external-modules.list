@@ -7,6 +7,7 @@ qcom/opensource/dsp-kernel
 qcom/opensource/mmrm-driver
 qcom/opensource/synx-kernel
 qcom/opensource/securemsm-kernel
+qcom/opensource/spu-kernel
 qcom/opensource/datarmnet-ext/mem
 qcom/opensource/dataipa
 qcom/opensource/datarmnet
@@ -18,6 +19,7 @@ qcom/opensource/camera-kernel
 qcom/opensource/graphics-kernel
 qcom/opensource/display-drivers
 qcom/opensource/eva-kernel
+qcom/opensource/video-driver
 qcom/opensource/wlan/platform
 qcom/opensource/bt-kernel
 qcom/opensource/wlan/qcacld-3.0
