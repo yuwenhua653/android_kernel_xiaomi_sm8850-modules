@@ -8,6 +8,7 @@
 #include <linux/of.h>
 #include <linux/of_gpio.h>
 #include <linux/err.h>
+#include <linux/io.h>
 #include <linux/version.h>
 #include <linux/ktime.h>
 #include <linux/pinctrl/qcom-pinctrl.h>
@@ -476,29 +477,23 @@ static void dsi_display_change_te_irq_status(struct dsi_display *display,
 	}
 }
 
-static void dsi_display_register_te_irq(struct dsi_display *display)
+static int dsi_display_register_te_irq(struct dsi_display *display)
 {
-	int rc = 0;
-	struct platform_device *pdev;
+	int rc, te_irq;
 	struct device *dev;
-	unsigned int te_irq, tlmm_gpio_cfg;
+	unsigned int tlmm_gpio_cfg;
+	void __iomem *gpio_cfg;
 	struct resource te_res;
 
-	pdev = display->pdev;
-	if (!pdev) {
+	if (!display->pdev) {
 		DSI_ERR("invalid platform device\n");
-		return;
+		return -ENODEV;
 	}
-
-	dev = &pdev->dev;
-	if (!dev) {
-		DSI_ERR("invalid device\n");
-		return;
-	}
+	dev = &display->pdev->dev;
 
 	if (display->trusted_vm_env) {
 		DSI_INFO("GPIO's are not enabled in trusted VM\n");
-		return;
+		return -EOPNOTSUPP;
 	}
 
 	if (!gpio_is_valid(display->disp_te_gpio)) {
@@ -506,15 +501,25 @@ static void dsi_display_register_te_irq(struct dsi_display *display)
 		goto error;
 	}
 
-	init_completion(&display->esd_te_gate);
 	te_irq = gpio_to_irq(display->disp_te_gpio);
+	if (te_irq < 0) {
+		rc = te_irq;
+		goto error;
+	}
+	if (!msm_gpio_get_pin_address(display->disp_te_gpio, &te_res)) {
+		DSI_ERR("Failed to get GPIO pin address\n");
+		rc = -ENODEV;
+		goto error;
+	}
+	gpio_cfg = ioremap(te_res.start, TLMM_GPIO_CFG_LEN);
+	if (!gpio_cfg) {
+		rc = -ENOMEM;
+		goto error;
+	}
 
+	init_completion(&display->esd_te_gate);
 	/* Avoid deferred spurious irqs with disable_irq() */
 	irq_set_status_flags(te_irq, IRQ_DISABLE_UNLAZY);
-
-	rc = msm_gpio_get_pin_address(display->disp_te_gpio, &te_res);
-	if (!rc)
-		DSI_ERR("Failed to get GPIO pin address\n");
 
 	/*
 	 * The FUNC_SEL value of the TLMM_GPIO_CFG register resets
@@ -523,16 +528,15 @@ static void dsi_display_register_te_irq(struct dsi_display *display)
 	 * first TE IRQ registration. Read the TE GPIO configuration before
 	 * IRQ registration to restore it after registration.
 	 */
-	tlmm_gpio_cfg = DSI_GEN_R32(devm_ioremap(&display->pdev->dev, te_res.start,
-				TLMM_GPIO_CFG_LEN), TLMM_GPIO_CFG_OFFSET);
+	tlmm_gpio_cfg = DSI_GEN_R32(gpio_cfg, TLMM_GPIO_CFG_OFFSET);
 
 	rc = devm_request_irq(dev, te_irq, dsi_display_panel_te_irq_handler,
 			      IRQF_TRIGGER_FALLING | IRQF_ONESHOT,
 			      "TE_GPIO", display);
 
 	/* Restore TE gpio configuration after IRQ registration */
-	DSI_GEN_W32(devm_ioremap(&display->pdev->dev, te_res.start,
-				TLMM_GPIO_CFG_LEN), TLMM_GPIO_CFG_OFFSET, tlmm_gpio_cfg);
+	DSI_GEN_W32(gpio_cfg, TLMM_GPIO_CFG_OFFSET, tlmm_gpio_cfg);
+	iounmap(gpio_cfg);
 
 	if (rc) {
 		DSI_ERR("TE request_irq failed for ESD rc:%d\n", rc);
@@ -543,13 +547,14 @@ static void dsi_display_register_te_irq(struct dsi_display *display)
 	disable_irq(te_irq);
 	display->is_te_irq_enabled = false;
 
-	return;
+	return te_irq;
 
 error:
 	/* disable the TE based ESD check */
 	DSI_WARN("Unable to register for TE IRQ\n");
 	if (display->panel->esd_config.status_mode == ESD_MODE_PANEL_TE)
 		display->panel->esd_config.esd_enabled = false;
+	return rc;
 }
 
 /* Allocate memory for cmd dma tx buffer */
@@ -968,26 +973,19 @@ static int dsi_display_status_bta_request(struct dsi_display *display)
 	return rc;
 }
 
-static void dsi_display_release_te_irq(struct dsi_display *display)
-{
-	int te_irq = 0;
-
-	te_irq = gpio_to_irq(display->disp_te_gpio);
-	if (te_irq)
-		free_irq(te_irq, display);
-}
-
 static int dsi_display_status_check_te(struct dsi_display *display,
 		int rechecks)
 {
-	int rc = 1, i = 0;
+	int rc = 1, i, te_irq;
 	int const esd_te_timeout = msecs_to_jiffies(3*20);
 
 	if (!rechecks)
 		return rc;
 
 	/* register te irq handler */
-	dsi_display_register_te_irq(display);
+	te_irq = dsi_display_register_te_irq(display);
+	if (te_irq < 0)
+		return te_irq;
 
 	dsi_display_change_te_irq_status(display, true);
 
@@ -996,13 +994,14 @@ static int dsi_display_status_check_te(struct dsi_display *display,
 		if (!wait_for_completion_timeout(&display->esd_te_gate,
 					esd_te_timeout)) {
 			DSI_ERR("TE check failed\n");
-			dsi_display_change_te_irq_status(display, false);
-			return -EINVAL;
+			rc = -EINVAL;
+			break;
 		}
 	}
 
 	dsi_display_change_te_irq_status(display, false);
-	dsi_display_release_te_irq(display);
+	irq_clear_status_flags(te_irq, IRQ_DISABLE_UNLAZY);
+	devm_free_irq(&display->pdev->dev, te_irq, display);
 
 	return rc;
 }
