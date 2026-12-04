@@ -1,3 +1,3 @@
 soong_namespace {
-    imports: ["kernel/xiaomi/nezha/sm8850"],
+    imports: ["kernel/xiaomi/sm8850"],
 }
