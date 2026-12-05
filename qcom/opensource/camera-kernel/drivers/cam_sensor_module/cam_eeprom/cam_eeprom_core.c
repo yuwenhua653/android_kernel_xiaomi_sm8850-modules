@@ -16,6 +16,38 @@
 
 #define MAX_READ_SIZE  0x7FFFF
 
+/*
+ * Cold S5KHPE enumeration can finish the initial poll before the first
+ * frame. Keep the expected value and allow up to 40 additional reads.
+ * Stop on the first bus error. Other maps retain the original result.
+ */
+static int cam_nezha_tele_poll_retry(struct cam_eeprom_ctrl_t *e_ctrl,
+	const struct cam_eeprom_memory_map_t *map, int rc)
+{
+	u32 data;
+	int i;
+
+	if (!IS_ENABLED(CONFIG_TARGET_PRODUCT_NEZHA) || rc != 1 ||
+	    e_ctrl->io_master_info.master_type != CCI_MASTER ||
+	    e_ctrl->soc_info.index != 3 || map->poll.addr != 0x5 ||
+	    map->poll.data != 1)
+		return rc;
+
+	for (i = 0; i < 40; i++) {
+		usleep_range(1000, 1200);
+		rc = camera_io_dev_read(&e_ctrl->io_master_info, map->poll.addr,
+			&data, map->poll.addr_type, map->poll.data_type, false);
+		if (rc)
+			return rc;
+		if (data == map->poll.data) {
+			CAM_INFO(CAM_EEPROM, "P1 tele ready after %d extra reads",
+				i + 1);
+			return 0;
+		}
+	}
+	return 1; /* CCI compare mismatch */
+}
+
 /**
  * cam_eeprom_read_memory() - read map data into buffer
  * @e_ctrl:     eeprom control struct
@@ -96,20 +128,7 @@ static int cam_eeprom_read_memory(struct cam_eeprom_ctrl_t *e_ctrl,
 				0, emap[j].poll.addr_type,
 				emap[j].poll.data_type,
 				emap[j].poll.delay);
-			/*
-			 * P1 wide EEPROM may still be busy during cold enumeration.
-			 * Retry only a ready-value mismatch, never a transport error.
-			 */
-			if (IS_ENABLED(CONFIG_TARGET_PRODUCT_NEZHA) && rc == 1 &&
-			    e_ctrl->io_master_info.master_type == CCI_MASTER &&
-			    e_ctrl->soc_info.index == 0 && emap[j].poll.data == 1) {
-				rc = camera_io_dev_poll(&e_ctrl->io_master_info,
-					emap[j].poll.addr, emap[j].poll.data, 0,
-					emap[j].poll.addr_type,
-					emap[j].poll.data_type, 20);
-				CAM_INFO(CAM_EEPROM, "P1 slot:0 ready retry reg:0x%x rc %d",
-					emap[j].poll.addr, rc);
-			}
+			rc = cam_nezha_tele_poll_retry(e_ctrl, &emap[j], rc);
 			if (rc) {
 				CAM_ERR(CAM_EEPROM, "slot:%u map:%d reg:0x%x poll failed rc %d",
 					e_ctrl->soc_info.index, j, emap[j].poll.addr, rc);

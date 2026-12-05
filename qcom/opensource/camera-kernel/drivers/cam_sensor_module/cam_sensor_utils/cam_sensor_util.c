@@ -2228,6 +2228,18 @@ static int cam_config_mclk_reg(struct cam_sensor_power_ctrl_t *ctrl,
 	return rc;
 }
 
+/*
+ * P1 tele sensor, EEPROM, focus and zoom share L3N and L5N. At enable
+ * time the 407 power sequence specifies a floor on these supplies.
+ * An exact vote from the sensor would lock out the motor's higher vote.
+ * Explicit actuator voltage commands still use their exact set point.
+ */
+static bool cam_nezha_shared_tele_rail(int slot, const char *name)
+{
+	return IS_ENABLED(CONFIG_TARGET_PRODUCT_NEZHA) && slot == 3 && name &&
+		(!strcmp(name, "cam_v_custom1") || !strcmp(name, "cam_vaf"));
+}
+
 int cam_sensor_core_power_up(struct cam_sensor_power_ctrl_t *ctrl,
 		struct cam_hw_soc_info *soc_info, struct completion *i3c_probe_status)
 {
@@ -2438,7 +2450,10 @@ int cam_sensor_core_power_up(struct cam_sensor_power_ctrl_t *ctrl,
 
 				if (power_setting->valid_config) {
 					seq_min_volt = power_setting->config_val;
-					seq_max_volt = power_setting->config_val;
+					seq_max_volt = seq_min_volt;
+					if (cam_nezha_shared_tele_rail(soc_info->index,
+						soc_info->rgltr_name[vreg_idx]))
+						seq_max_volt = soc_info->rgltr_max_volt[vreg_idx];
 				} else {
 					seq_min_volt = soc_info->rgltr_min_volt[vreg_idx];
 					seq_max_volt = soc_info->rgltr_max_volt[vreg_idx];
@@ -2453,10 +2468,17 @@ int cam_sensor_core_power_up(struct cam_sensor_power_ctrl_t *ctrl,
 					soc_info->rgltr_delay[vreg_idx]);
 				if (rc) {
 					CAM_ERR(CAM_SENSOR_UTIL,
-						"Reg Enable failed for %s",
-						soc_info->rgltr_name[vreg_idx]);
+						"slot:%u %s enable min:%u max:%u rc:%d",
+						soc_info->index, soc_info->rgltr_name[vreg_idx],
+						seq_min_volt, seq_max_volt, rc);
 					goto power_up_failed;
 				}
+				if (cam_nezha_shared_tele_rail(soc_info->index,
+					soc_info->rgltr_name[vreg_idx]))
+					CAM_INFO(CAM_SENSOR_UTIL,
+						"P1 tele %s enable min:%u max:%u",
+						soc_info->rgltr_name[vreg_idx],
+						seq_min_volt, seq_max_volt);
 				power_setting->data[0] =
 						soc_info->rgltr[vreg_idx];
 			} else {

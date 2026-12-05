@@ -493,6 +493,12 @@ static int sde_backlight_device_update_status(struct backlight_device *bd)
 	if (brightness > c_conn->thermal_max_brightness)
 		brightness = c_conn->thermal_max_brightness;
 
+	if (IS_ENABLED(CONFIG_TARGET_PRODUCT_NEZHA))
+		pr_info_ratelimited("P1_BL request=%d effective=%d cap=%u allow=%d power=%d state=%u\n",
+			bd->props.brightness, brightness,
+			(u32)c_conn->thermal_max_brightness,
+			c_conn->allow_bl_update, bd->props.power, bd->props.state);
+
 	display->panel->bl_config.brightness = brightness;
 	/* map UI brightness into driver backlight level with rounding */
 	bl_lvl = mult_frac(brightness, display->panel->bl_config.bl_max_level,
@@ -511,6 +517,8 @@ static int sde_backlight_device_update_status(struct backlight_device *bd)
 	sde_vm_lock(sde_kms);
 
 	if (!sde_vm_owns_hw(sde_kms)) {
+		if (IS_ENABLED(CONFIG_TARGET_PRODUCT_NEZHA))
+			pr_info_ratelimited("P1_BL skip=vm\n");
 		SDE_DEBUG("skipping bl update due to HW unavailablity\n");
 		goto done;
 	}
@@ -1497,6 +1505,9 @@ static int _sde_connector_update_dirty_properties(
 		case CONNECTOR_PROP_BRIGHTNESS:
 			b_lvl = sde_connector_get_property(connector->state,
 						CONNECTOR_PROP_BRIGHTNESS);
+			if (IS_ENABLED(CONFIG_TARGET_PRODUCT_NEZHA))
+				pr_info_ratelimited("P1_BL drm=%u vhm=%d\n",
+					b_lvl, !!c_conn->vrr_caps.video_psr_support);
 			if (c_conn->vrr_caps.video_psr_support) {
 				c_conn->b_lvl = b_lvl;
 				c_conn->bl_dirty_change = true;
