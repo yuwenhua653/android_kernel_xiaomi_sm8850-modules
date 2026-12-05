@@ -367,9 +367,25 @@ static int cam_ois_apply_settings(struct cam_ois_ctrl_t *ctrl,
 static int cam_ois_slaveInfo_pkt_parser(struct cam_ois_ctrl_t *o_ctrl,
 					uint32_t *cmd_buf, size_t len)
 {
-	const struct cam_cmd_ois_info *ois_info = (const void *)cmd_buf;
-	if (!o_ctrl || !cmd_buf || len < sizeof(*ois_info) ||
-	    !memchr(ois_info->ois_name, '\0', sizeof(ois_info->ois_name)))
+	struct cam_cmd_ois_info info = { 0 };
+	const struct cam_cmd_ois_info *ois_info = &info;
+
+	if (!o_ctrl || !cmd_buf)
+		return -EINVAL;
+	if (len >= sizeof(info)) {
+		memcpy(&info, cmd_buf, sizeof(info));
+#if defined(CONFIG_TARGET_PRODUCT_NEZHA) && CONFIG_TARGET_PRODUCT_NEZHA
+	} else if (len == offsetof(struct cam_cmd_ois_info, opcode.is_ois_fw_update)) {
+		/* P1 CamX submits 25 dwords, omitting the persistent-update flag. */
+		memcpy(&info, cmd_buf, offsetof(struct cam_cmd_ois_info, opcode.is_ois_fw_update));
+		info.opcode.is_ois_fw_update = 0;
+		if (info.opcode.customized_ois_flag || info.opcode.fw_mem_store)
+			info.ois_fw_flag = 0;
+#endif
+	} else {
+		return -EINVAL;
+	}
+	if (!memchr(info.ois_name, '\0', sizeof(info.ois_name)))
 		return -EINVAL;
 	if (o_ctrl->io_master_info.master_type == CCI_MASTER) {
 		if (!o_ctrl->io_master_info.cci_client)

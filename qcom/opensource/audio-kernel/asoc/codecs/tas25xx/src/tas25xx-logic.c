@@ -1073,6 +1073,74 @@ static void tas_smartamp_remove_sysfs(struct tas25xx_priv *p_tas25xx)
 	}
 }
 
+#elif IS_ENABLED(CONFIG_TARGET_PRODUCT_NEZHA)
+/* PAL reads these two hexadecimal fields for TI speaker protection.
+ * Publish the active format without exposing writable calibration commands.
+ */
+static ssize_t iv_vbat_show(struct device *dev, struct device_attribute *attr,
+			    char *buf)
+{
+	struct tas25xx_priv *tas = dev_get_drvdata(dev);
+	u32 format;
+
+	guard(mutex)(&tas->codec_lock);
+	if (atomic_read(&tas->dev_init_status) != 1)
+		return -EAGAIN;
+	format = (tas->curr_mn_iv_width & 0xffffU) |
+		 ((tas->curr_mn_vbat & 0xffffU) << 16);
+	return sysfs_emit(buf, "0x%x\n", format);
+}
+static DEVICE_ATTR_RO(iv_vbat);
+
+static ssize_t drv_opmode_show(struct device *dev, struct device_attribute *attr,
+			       char *buf)
+{
+	struct tas25xx_priv *tas = dev_get_drvdata(dev);
+
+	guard(mutex)(&tas->codec_lock);
+	if (atomic_read(&tas->dev_init_status) != 1)
+		return -EAGAIN;
+	return sysfs_emit(buf, "0x%x\n", tas25xx_get_drv_channel_opmode());
+}
+static DEVICE_ATTR_RO(drv_opmode);
+
+static struct attribute *tas_pal_attrs[] = {
+	&dev_attr_iv_vbat.attr,
+	&dev_attr_drv_opmode.attr,
+	NULL,
+};
+ATTRIBUTE_GROUPS(tas_pal);
+
+static int tas_smartamp_add_sysfs(struct tas25xx_priv *tas)
+{
+	struct device *cmd;
+	struct class *cls;
+
+	if (tas->class)
+		return 0;
+	cls = class_create("tas25xx_dev");
+	if (IS_ERR(cls))
+		return PTR_ERR(cls);
+	cmd = device_create_with_groups(cls, NULL, 0, tas, tas_pal_groups, "cmd");
+	if (IS_ERR(cmd)) {
+		class_destroy(cls);
+		return PTR_ERR(cmd);
+	}
+	tas->class = cls;
+	tas->cmd_data.cmd_dev = cmd;
+	return 0;
+}
+
+static void tas_smartamp_remove_sysfs(struct tas25xx_priv *tas)
+{
+	if (!tas->class)
+		return;
+	/* Drain sysfs readers before tas25xx_remove_binfile frees profiles. */
+	device_unregister(tas->cmd_data.cmd_dev);
+	tas->cmd_data.cmd_dev = NULL;
+	class_destroy(tas->class);
+	tas->class = NULL;
+}
 #endif
 
 int tas25xx_probe(struct tas25xx_priv *p_tas25xx)
@@ -1103,7 +1171,7 @@ int tas25xx_probe(struct tas25xx_priv *p_tas25xx)
 	tas_smartamp_add_algo_controls(plat_data->codec, plat_data->dev,
 		p_tas25xx->ch_count);
 #endif
-#if IS_ENABLED(CONFIG_TAS25XX_DIAGNOSTICS)
+#if IS_ENABLED(CONFIG_TAS25XX_DIAGNOSTICS) || IS_ENABLED(CONFIG_TARGET_PRODUCT_NEZHA)
 	ret = tas_smartamp_add_sysfs(p_tas25xx);
 #endif
 
@@ -1119,7 +1187,7 @@ void tas25xx_remove(struct tas25xx_priv *p_tas25xx)
 	tas_smartamp_remove_algo_controls(plat_data->codec);
 #endif
 	/* REGBIN related */
-#if IS_ENABLED(CONFIG_TAS25XX_DIAGNOSTICS)
+#if IS_ENABLED(CONFIG_TAS25XX_DIAGNOSTICS) || IS_ENABLED(CONFIG_TARGET_PRODUCT_NEZHA)
 	tas_smartamp_remove_sysfs(p_tas25xx);
 #endif
 	tas25xx_remove_binfile(p_tas25xx);

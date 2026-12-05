@@ -164,6 +164,11 @@ static int tas25xx_dac_event(struct snd_soc_dapm_widget *w,
 	mutex_lock(&p_tas25xx->codec_lock);
 	switch (event) {
 	case SND_SOC_DAPM_POST_PMU:
+		if (IS_ENABLED(CONFIG_TARGET_PRODUCT_NEZHA) &&
+		    atomic_read(&p_tas25xx->dev_init_status) != 1) {
+			ret = -EAGAIN;
+			break;
+		}
 		p_tas25xx->dac_power = 1;
 		dev_info(plat_data->dev, "SND_SOC_DAPM_POST_PMU\n");
 		ret = tas25xx_set_power_state(p_tas25xx, TAS_POWER_ACTIVE, 0xffff);
@@ -391,14 +396,17 @@ static int tas25xx_mute_stream(struct snd_soc_dai *dai, int mute, int stream)
 	if (stream != SNDRV_PCM_STREAM_PLAYBACK)
 		return ret;
 
-	mutex_lock(&p_tas25xx->codec_lock);
-	if (mute)
-		ret = tas25xx_set_power_state(p_tas25xx, TAS_POWER_MUTE,
-			(0xf & tas25xx_get_drv_channel_opmode()));
-	else if (p_tas25xx->m_power_state == TAS_POWER_MUTE)
-		ret = tas25xx_set_power_state(p_tas25xx, TAS_POWER_ACTIVE,
-			(0xf & tas25xx_get_drv_channel_opmode()));
-	mutex_unlock(&p_tas25xx->codec_lock);
+	/* P1 power follows DAPM. Keep the stream-level algorithm hooks. */
+	if (!IS_ENABLED(CONFIG_TARGET_PRODUCT_NEZHA)) {
+		mutex_lock(&p_tas25xx->codec_lock);
+		if (mute)
+			ret = tas25xx_set_power_state(p_tas25xx, TAS_POWER_MUTE,
+				(0xf & tas25xx_get_drv_channel_opmode()));
+		else if (p_tas25xx->m_power_state == TAS_POWER_MUTE)
+			ret = tas25xx_set_power_state(p_tas25xx, TAS_POWER_ACTIVE,
+				(0xf & tas25xx_get_drv_channel_opmode()));
+		mutex_unlock(&p_tas25xx->codec_lock);
+	}
 
 	if (mute) {
 #if IS_ENABLED(CONFIG_TAS25XX_ALGO)
@@ -733,6 +741,14 @@ int tas25xx_register_codec(struct tas25xx_priv *p_tas25xx)
 		(struct linux_platform *) p_tas25xx->platform_data;
 
 	dev_info(plat_data->dev, "%s, enter\n", __func__);
+
+	/*
+	 * P1's mixer uses per-channel ASI_SWITCH_TOP/BOTTOM. It never
+	 * toggles the DAPM "TAS25XX ASI Switch". Seed its logical route
+	 * before DAPM samples TAS25XX_SWITCH. No amplifier I/O here.
+	 */
+	if (IS_ENABLED(CONFIG_TARGET_PRODUCT_NEZHA))
+		p_tas25xx->device_used = 1;
 
 	INIT_DELAYED_WORK(&p_tas25xx->fw_load_work, fw_load_work_routine);
 	ret = snd_soc_register_component(plat_data->dev,

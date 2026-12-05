@@ -96,9 +96,23 @@ static int cam_eeprom_read_memory(struct cam_eeprom_ctrl_t *e_ctrl,
 				0, emap[j].poll.addr_type,
 				emap[j].poll.data_type,
 				emap[j].poll.delay);
+			/*
+			 * P1 wide EEPROM may still be busy during cold enumeration.
+			 * Retry only a ready-value mismatch, never a transport error.
+			 */
+			if (IS_ENABLED(CONFIG_TARGET_PRODUCT_NEZHA) && rc == 1 &&
+			    e_ctrl->io_master_info.master_type == CCI_MASTER &&
+			    e_ctrl->soc_info.index == 0 && emap[j].poll.data == 1) {
+				rc = camera_io_dev_poll(&e_ctrl->io_master_info,
+					emap[j].poll.addr, emap[j].poll.data, 0,
+					emap[j].poll.addr_type,
+					emap[j].poll.data_type, 20);
+				CAM_INFO(CAM_EEPROM, "P1 slot:0 ready retry reg:0x%x rc %d",
+					emap[j].poll.addr, rc);
+			}
 			if (rc) {
-				CAM_ERR(CAM_EEPROM, "poll failed rc %d",
-					rc);
+				CAM_ERR(CAM_EEPROM, "slot:%u map:%d reg:0x%x poll failed rc %d",
+					e_ctrl->soc_info.index, j, emap[j].poll.addr, rc);
 				return rc;
 			}
 		}

@@ -83,7 +83,24 @@ int main(void){
  _Static_assert(offsetof(struct cam_cmd_ois_info,opcode)==(CONFIG_TARGET_PRODUCT_NEZHA?72:40),"opcode offset");
  struct cci_client cci={.sid=9};struct cam_ois_ctrl_t ctrl={.io_master_info={.master_type=CCI_MASTER,.cci_client=&cci}};
  size_t size=sizeof(struct cam_cmd_ois_info);struct cam_cmd_ois_info *cmd=calloc(1,size);assert(cmd);cmd->slave_addr=0xa0;memset(cmd->ois_name,'a',MAX_OIS_NAME_SIZE-1);cmd->opcode.prog=0x11223344;
- for(size_t n=0;n<size;n++){void *shortbuf=malloc(n?n:1);memcpy(shortbuf,cmd,n);assert(cam_ois_slaveInfo_pkt_parser(&ctrl,shortbuf,n)==-EINVAL&&cci.sid==9);free(shortbuf);}
+ for(size_t n=0;n<size;n++){
+  void *shortbuf=malloc(n?n:1);
+#if CONFIG_TARGET_PRODUCT_NEZHA
+  cmd->ois_fw_flag=1;
+  cmd->opcode.customized_ois_flag=1;
+  cmd->opcode.is_ois_fw_update=1;
+#endif
+  memcpy(shortbuf,cmd,n);
+#if CONFIG_TARGET_PRODUCT_NEZHA
+  if(n==100){
+   assert(!cam_ois_slaveInfo_pkt_parser(&ctrl,shortbuf,n));
+   assert(cci.sid==0x50 && !ctrl.opcode.is_ois_fw_update && !ctrl.ois_fw_flag);
+   assert(ctrl.opcode.prog==0x11223344);
+  }else
+#endif
+   assert(cam_ois_slaveInfo_pkt_parser(&ctrl,shortbuf,n)==-EINVAL&&cci.sid==9);
+  free(shortbuf);
+ }
  assert(!cam_ois_slaveInfo_pkt_parser(&ctrl,(void*)cmd,size)&&cci.sid==0x50&&ctrl.opcode.prog==0x11223344);assert(strlen(ctrl.ois_name)==MAX_OIS_NAME_SIZE-1);
  memset(cmd->ois_name,'b',MAX_OIS_NAME_SIZE);assert(cam_ois_slaveInfo_pkt_parser(&ctrl,(void*)cmd,size)==-EINVAL);free(cmd);
 #if CONFIG_TARGET_PRODUCT_NEZHA

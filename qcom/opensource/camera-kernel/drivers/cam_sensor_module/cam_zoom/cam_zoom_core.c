@@ -270,15 +270,33 @@ int32_t cam_zoom_slaveInfo_pkt_parser(struct cam_zoom_ctrl_t *z_ctrl,
 	uint32_t *cmd_buf, size_t len)
 {
 	int32_t rc = 0;
-	struct cam_cmd_zoom_info *i2c_info;
+	struct cam_cmd_zoom_info info = { 0 };
+	const struct cam_cmd_zoom_info *i2c_info = &info;
 
-	if (!z_ctrl || !cmd_buf || (len < sizeof(struct cam_cmd_zoom_info))) {
-		CAM_ERR(CAM_ZOOM, "Invalid Args");
+	if (!z_ctrl || !cmd_buf)
+		return -EINVAL;
+
+	/*
+	 * P1 CamX submits 23 dwords. Byte 92, the flash policy, is
+	 * outside that descriptor even if the DMA allocation is larger.
+	 * Accept only the complete prefix and forbid firmware updates.
+	 */
+	if (len >= sizeof(info)) {
+		memcpy(&info, cmd_buf, sizeof(info));
+	} else if (IS_ENABLED(CONFIG_TARGET_PRODUCT_NEZHA) &&
+		   z_ctrl->io_master_info.master_type == CCI_MASTER &&
+		   len == offsetof(struct cam_cmd_zoom_info, noupdate_fw_flash)) {
+		memcpy(&info, cmd_buf,
+		       offsetof(struct cam_cmd_zoom_info, noupdate_fw_flash));
+		info.noupdate_fw_flash = 1;
+	} else {
+		CAM_ERR(CAM_ZOOM, "Invalid slave info length %zu", len);
 		return -EINVAL;
 	}
 
-	i2c_info = (struct cam_cmd_zoom_info *)cmd_buf;
 	if (z_ctrl->io_master_info.master_type == CCI_MASTER) {
+		if (!z_ctrl->io_master_info.cci_client)
+			return -EINVAL;
 		z_ctrl->io_master_info.cci_client->i2c_freq_mode =
 			i2c_info->i2c_freq_mode;
 		z_ctrl->io_master_info.cci_client->sid =
@@ -296,7 +314,8 @@ int32_t cam_zoom_slaveInfo_pkt_parser(struct cam_zoom_ctrl_t *z_ctrl,
 			i2c_info->slave_addr, i2c_info->i2c_freq_mode, i2c_info->zoom_3polefw_version,
 			i2c_info->zoom_5polefw_version, i2c_info->zoom_5poleP2fw_version, i2c_info->zoom_5poleP2Recalfw_version, i2c_info->zoom_hw_version, z_ctrl->zoom_name);
 	} else if (z_ctrl->io_master_info.master_type == I2C_MASTER &&
-			(z_ctrl->io_master_info.qup_client != NULL)) {
+		   z_ctrl->io_master_info.qup_client &&
+		   z_ctrl->io_master_info.qup_client->i2c_client) {
 		z_ctrl->io_master_info.qup_client->i2c_client->addr = i2c_info->slave_addr;
 		CAM_DBG(CAM_ZOOM, "Slave addr: 0x%x", i2c_info->slave_addr);
 	} else {
@@ -995,8 +1014,9 @@ int32_t cam_zoom_i2c_pkt_parse(struct cam_zoom_ctrl_t *z_ctrl,
 			z_ctrl->cam_zoom_state = CAM_ZOOM_CONFIG;
 		}
 
-		if (z_ctrl->zoom_3polefw_version != 0 || z_ctrl->zoom_5polefw_version != 0
-			|| z_ctrl->zoom_5poleP2fw_version != 0 || z_ctrl->zoom_5poleP2Recalfw_version != 0) {
+		if (!z_ctrl->noupdate_fw_flash &&
+		    (z_ctrl->zoom_3polefw_version || z_ctrl->zoom_5polefw_version ||
+		     z_ctrl->zoom_5poleP2fw_version || z_ctrl->zoom_5poleP2Recalfw_version)) {
 			rc = cam_sem1218s_zoom_fw_download(z_ctrl);
 			if (rc) {
 				CAM_ERR(CAM_ZOOM, "Failed sem1218s zoom FW Download: %d", rc);
