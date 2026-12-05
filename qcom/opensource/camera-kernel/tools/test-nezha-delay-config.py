@@ -45,7 +45,7 @@ test = r"""
 #define list_for_each_entry(v, h, member) for (v = *(h); v; v = v->next)
 enum { CAM_SENSOR_INIT, CAM_SENSOR_START };
 enum { CAM_SENSOR_I2C_WRITE_RANDOM, CAM_SENSOR_I2C_WRITE_SEQ,
-       CAM_SENSOR_I2C_WRITE_BURST, CAM_SENSOR_I2C_POLL };
+       CAM_SENSOR_I2C_WRITE_BURST, CAM_SENSOR_I2C_POLL, CAM_SENSOR_I2C_POLL_NOT_EQUAL };
 struct cam_sensor_ctrl_t { int sensor_state; bool hw_no_ops; int io_master_info; };
 struct i2c_settings_list { int op_code, ret; struct i2c_settings_list *next; };
 struct i2c_settings_array { int is_settings_valid; struct i2c_settings_list *list_head; };

@@ -262,6 +262,45 @@ int32_t cam_sensor_handle_delay(
 	return rc;
 }
 
+static int cam_nezha_parse_wait(struct camera_io_master *io,
+	uint32_t **cmd, size_t remaining, struct i2c_settings_array *settings,
+	uint32_t *used, uint32_t *offset, struct list_head **list)
+{
+	struct cam_cmd_conditional_wait wait;
+	struct i2c_settings_list *entry;
+
+	/* Only a probed V2 sensor owns a sensor_name on this shared bus. */
+	if (!IS_ENABLED(CONFIG_TARGET_PRODUCT_NEZHA) || !io ||
+	    io->master_type != CCI_MASTER || !io->sensor_name[0] ||
+	    remaining < sizeof(wait))
+		return -EINVAL;
+
+	memcpy(&wait, *cmd, sizeof(wait));
+	if (wait.op_code != CAM_NEZHA_WAIT_NOT_EQUAL ||
+	    wait.cmd_type != CAMERA_SENSOR_CMD_TYPE_WAIT ||
+	    !wait.addr_type || wait.addr_type >= CAMERA_SENSOR_I2C_TYPE_MAX ||
+	    !wait.data_type || wait.data_type >= CAMERA_SENSOR_I2C_TYPE_MAX ||
+	    !wait.timeout || wait.timeout > CAM_NEZHA_MAX_POLL_MS)
+		return -EINVAL;
+
+	entry = cam_sensor_get_i2c_ptr(settings, 1);
+	if (!entry)
+		return -ENOMEM;
+
+	entry->op_code = CAM_SENSOR_I2C_POLL_NOT_EQUAL;
+	entry->i2c_settings.addr_type = wait.addr_type;
+	entry->i2c_settings.data_type = wait.data_type;
+	entry->i2c_settings.reg_setting->reg_addr = wait.reg_addr;
+	entry->i2c_settings.reg_setting->reg_data = wait.reg_data;
+	entry->i2c_settings.reg_setting->delay = wait.timeout;
+	/* Like 407's equality wait, this command does not import data_mask. */
+	*cmd += sizeof(wait) / sizeof(**cmd);
+	*used += sizeof(wait);
+	*offset = 1;
+	*list = &entry->list;
+	return 0;
+}
+
 int32_t cam_sensor_handle_poll(
 	uint32_t **cmd_buf,
 	struct i2c_settings_array *i2c_reg_settings,
@@ -790,6 +829,17 @@ int cam_sensor_i2c_command_parser(
 				break;
 			}
 			case CAMERA_SENSOR_CMD_TYPE_WAIT: {
+				if (generic_op_code == CAM_NEZHA_WAIT_NOT_EQUAL &&
+				    IS_ENABLED(CONFIG_TARGET_PRODUCT_NEZHA)) {
+					rc = cam_nezha_parse_wait(io_master, &cmd_buf,
+						cmd_desc[i].length - byte_cnt,
+						i2c_reg_settings, &byte_cnt, &j, &list);
+					if (rc < 0) {
+						CAM_ERR(CAM_SENSOR_UTIL, "P1 wait 4 parse: %d", rc);
+						goto end;
+					}
+					break;
+				}
 				if ((((generic_op_code == CAMERA_SENSOR_WAIT_OP_HW_UCND) ||
 					(generic_op_code == CAMERA_SENSOR_WAIT_OP_SW_UCND)) &&
 					((remain_len - byte_cnt) <

@@ -82,7 +82,13 @@ int main(void){
  waited=0;assert(!cam_actuator_nezha_park_steps(&a,&steps)&&waited==55&&applied==3);
  steps.list_head.count=1;steps.list_head.steps[0].op_code=9;reset();assert(cam_actuator_nezha_park_steps(&a,&steps)==-EOPNOTSUPP&&!applied);
  steps.list_head.steps[0].op_code=CAM_SENSOR_I2C_POLL;apply_error=I2C_COMPARE_MISMATCH;assert(cam_actuator_nezha_park_steps(&a,&steps)==-EIO);
- steps.list_head.count=21;reset();assert(cam_actuator_nezha_park_steps(&a,&steps)==-E2BIG&&applied==20);
+ steps.list_head.steps[20].op_code=9; /* never execute beyond 407's limit */
+ for(int n=20;n<=22;n++){
+  steps.list_head.count=n;reset();waited=0;
+  assert(cam_actuator_nezha_park_steps(&a,&steps)==0&&applied==20&&waited==200);
+ }
+ steps.list_head.steps[19].op_code=9;reset();
+ assert(cam_actuator_nezha_park_steps(&a,&steps)==-EOPNOTSUPP&&applied==19);
  steps.list_head.count=2;steps.list_head.steps[0].i2c_settings.delay=20;steps.list_head.steps[1].i2c_settings.delay=90;
  reset();waited=0;assert(cam_ois_nezha_park_steps(&o,&steps)==-ETIMEDOUT&&applied==2&&waited==98);
  reset();steps.list_head.count=1;apply_error=I2C_COMPARE_MISMATCH;assert(cam_ois_nezha_park_steps(&o,&steps)==-EIO);

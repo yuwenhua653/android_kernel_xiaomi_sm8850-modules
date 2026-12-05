@@ -642,8 +642,6 @@ static int cam_actuator_nezha_park_steps(struct cam_actuator_ctrl_t *ctrl,
 	list_for_each_entry(step, &settings->list_head, list) {
 		unsigned int delay = step->i2c_settings.delay;
 
-		if (++count > 20)
-			return -E2BIG;
 		if (step->op_code != CAM_SENSOR_I2C_WRITE_RANDOM &&
 		    step->op_code != CAM_SENSOR_I2C_WRITE_SEQ &&
 		    step->op_code != CAM_SENSOR_I2C_WRITE_BURST &&
@@ -654,6 +652,9 @@ static int cam_actuator_nezha_park_steps(struct cam_actuator_ctrl_t *ctrl,
 		if (ret)
 			return ret == I2C_COMPARE_MISMATCH ? -EIO : ret;
 		msleep(delay > 10 && delay < 100 ? delay : 10);
+		/* 407 powers down after 20 moves, even with a longer table. */
+		if (++count == 20)
+			break;
 	}
 	return 0;
 }

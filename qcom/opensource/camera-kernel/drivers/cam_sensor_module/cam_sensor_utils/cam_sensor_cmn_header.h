@@ -171,8 +171,13 @@ enum cam_sensor_i2c_cmd_type {
 	CAM_SENSOR_I2C_WRITE_SEQ,
 	CAM_SENSOR_I2C_READ_RANDOM,
 	CAM_SENSOR_I2C_READ_SEQ,
-	CAM_SENSOR_I2C_POLL
+	CAM_SENSOR_I2C_POLL,
+	CAM_SENSOR_I2C_POLL_NOT_EQUAL,
 };
+
+/* Xiaomi 407 sensor WAIT subtype and maximum number of 1 ms CCI polls. */
+#define CAM_NEZHA_WAIT_NOT_EQUAL 4
+#define CAM_NEZHA_MAX_POLL_MS 200
 
 struct common_header {
 	uint32_t    first_word;

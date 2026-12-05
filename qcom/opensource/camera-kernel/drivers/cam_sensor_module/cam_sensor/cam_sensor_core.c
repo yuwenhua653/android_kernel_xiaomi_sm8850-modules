@@ -897,6 +897,40 @@ put_ref:
 	return rc;
 }
 
+/* S5KHPE uses WAIT 4 when changing modes. Wait for the 16-bit CCI
+ * value to differ. Bus errors and a sensor that never changes are failures.
+ */
+static int cam_nezha_poll_not_equal(struct camera_io_master *io,
+	const struct cam_sensor_i2c_reg_setting *cfg)
+{
+	const struct cam_sensor_i2c_reg_array *reg = cfg->reg_setting;
+	uint32_t i, data;
+	int rc;
+
+	if (!IS_ENABLED(CONFIG_TARGET_PRODUCT_NEZHA) || !io ||
+	    io->master_type != CCI_MASTER || !io->cci_client ||
+	    cfg->size != 1 || !reg || !reg->delay ||
+	    reg->delay > CAM_NEZHA_MAX_POLL_MS)
+		return -EINVAL;
+
+	for (i = 0; i < reg->delay; ++i) {
+		if (i)
+			usleep_range(1000, 1010);
+		rc = camera_io_dev_read(io, reg->reg_addr, &data,
+			cfg->addr_type, cfg->data_type, false);
+		if (rc)
+			return rc < 0 ? rc : -EIO;
+		if ((uint16_t)data != (uint16_t)reg->reg_data) {
+			pr_info_ratelimited("P1 wait 4 sensor=%s reg=%#x reads=%u ready\n",
+				io->sensor_name, reg->reg_addr, i + 1);
+			return 0;
+		}
+	}
+	CAM_ERR(CAM_SENSOR, "P1 wait 4 sensor=%s reg=%#x timeout",
+		io->sensor_name, reg->reg_addr);
+	return -ETIMEDOUT;
+}
+
 static int32_t cam_sensor_i2c_modes_util(
 	struct camera_io_master *io_master_info,
 	struct i2c_settings_list *i2c_list)
@@ -935,6 +969,9 @@ static int32_t cam_sensor_i2c_modes_util(
 				rc);
 			return rc;
 		}
+	} else if (i2c_list->op_code == CAM_SENSOR_I2C_POLL_NOT_EQUAL) {
+		return cam_nezha_poll_not_equal(io_master_info,
+			&i2c_list->i2c_settings);
 	} else if (i2c_list->op_code == CAM_SENSOR_I2C_POLL) {
 		size = i2c_list->i2c_settings.size;
 		for (i = 0; i < size; i++) {
@@ -970,6 +1007,7 @@ static int cam_nezha_apply_delay_config(struct cam_sensor_ctrl_t *s_ctrl,
 		case CAM_SENSOR_I2C_WRITE_SEQ:
 		case CAM_SENSOR_I2C_WRITE_BURST:
 		case CAM_SENSOR_I2C_POLL:
+		case CAM_SENSOR_I2C_POLL_NOT_EQUAL:
 			break;
 		default:
 			return -EINVAL;
