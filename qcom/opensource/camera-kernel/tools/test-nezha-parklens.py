@@ -49,7 +49,7 @@ static void cam_mem_free(void *p){if(p)freed++;}
 static int cam_sensor_i2c_command_parser(struct camera_io_master *io,struct i2c_settings_array *s,struct cam_cmd_buf_desc *d,int n,void *unused){(void)io;(void)d;(void)unused;assert(n==1&&s->list_head.initialized&&s->is_settings_valid);parsed++;s->allocated=1;s->list_head.count=1;allocs++;return parse_error;}
 static int apply(void){applied++;return apply_error;}static int power(void){powered++;return power_error;}
 static int cam_actuator_apply_settings(struct cam_actuator_ctrl_t *c,struct i2c_settings_array *s){(void)c;assert(s->allocated);return apply();}
-static int cam_actuator_i2c_modes_util(struct camera_io_master *c,struct i2c_settings_list *s){(void)c;assert(s->i2c_settings.delay==0);return apply();}
+static int cam_actuator_i2c_modes_util(struct camera_io_master *c,struct i2c_settings_list *s,bool parking){(void)c;assert(parking&&s->i2c_settings.delay==0);return apply();}
 static int cam_ois_apply_one(struct cam_ois_ctrl_t *c,struct i2c_settings_list *s){(void)c;assert(s->i2c_settings.delay==0);return apply();}
 static int cam_actuator_power_down(struct cam_actuator_ctrl_t *c){(void)c;return power();}
 static int cam_ois_power_down(struct cam_ois_ctrl_t *c){(void)c;return power();}

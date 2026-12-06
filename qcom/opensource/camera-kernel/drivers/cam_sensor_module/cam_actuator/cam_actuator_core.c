@@ -160,7 +160,7 @@ static int32_t cam_actuator_power_down(struct cam_actuator_ctrl_t *a_ctrl)
 
 static int32_t cam_actuator_i2c_modes_util(
 	struct camera_io_master *io_master_info,
-	struct i2c_settings_list *i2c_list)
+	struct i2c_settings_list *i2c_list, bool parking)
 {
 	int32_t rc = 0;
 	uint32_t i, size;
@@ -207,8 +207,7 @@ static int32_t cam_actuator_i2c_modes_util(
 			i2c_list->i2c_settings.addr_type,
 			i2c_list->i2c_settings.data_type,
 			i2c_list->i2c_settings.reg_setting[i].delay);
-			if (rc < 0 || (IS_ENABLED(CONFIG_TARGET_PRODUCT_NEZHA) &&
-				       rc == I2C_COMPARE_MISMATCH)) {
+			if (rc < 0 || (parking && rc == I2C_COMPARE_MISMATCH)) {
 				CAM_ERR(CAM_ACTUATOR,
 					"i2c poll apply setting Fail: %d", rc);
 				return rc == I2C_COMPARE_MISMATCH ? -EIO : rc;
@@ -271,11 +270,13 @@ int32_t cam_actuator_apply_settings(struct cam_actuator_ctrl_t *a_ctrl,
 		&(i2c_set->list_head), list) {
 		rc = cam_actuator_i2c_modes_util(
 			&(a_ctrl->io_master_info),
-			i2c_list);
+			i2c_list, false);
 		if (rc < 0) {
 			CAM_ERR(CAM_ACTUATOR,
 				"Failed to apply settings: %d",
 				rc);
+			if (IS_ENABLED(CONFIG_TARGET_PRODUCT_NEZHA))
+				return rc;
 		} else {
 			CAM_DBG(CAM_ACTUATOR,
 				"Success:request ID: %d",
@@ -648,7 +649,7 @@ static int cam_actuator_nezha_park_steps(struct cam_actuator_ctrl_t *ctrl,
 		    step->op_code != CAM_SENSOR_I2C_POLL)
 			return -EOPNOTSUPP;
 		step->i2c_settings.delay = 0;
-		ret = cam_actuator_i2c_modes_util(&ctrl->io_master_info, step);
+		ret = cam_actuator_i2c_modes_util(&ctrl->io_master_info, step, true);
 		if (ret)
 			return ret == I2C_COMPARE_MISMATCH ? -EIO : ret;
 		msleep(delay > 10 && delay < 100 ? delay : 10);
@@ -1021,23 +1022,14 @@ int32_t cam_actuator_i2c_pkt_parse(struct cam_actuator_ctrl_t *a_ctrl,
 		cmd_desc = (struct cam_cmd_buf_desc *)(offset);
 		i2c_read_settings.is_settings_valid = 1;
 		i2c_read_settings.request_id = 0;
-		rc = cam_sensor_i2c_command_parser(&a_ctrl->io_master_info,
-			&i2c_read_settings,
-			cmd_desc, 1, io_cfg);
-		if (rc < 0) {
-			CAM_ERR(CAM_ACTUATOR,
-				"actuator read pkt parsing failed: %d", rc);
+		rc = cam_sensor_parse_lens_read(&a_ctrl->io_master_info,
+			&i2c_read_settings, cmd_desc, io_cfg, &a_ctrl->read_buf_list);
+		if (rc) {
+			CAM_ERR(CAM_ACTUATOR, "Failed to prepare lens read: %d", rc);
 			goto end;
 		}
 
-		rc = cam_sensor_util_add_read_buf_to_list(&(a_ctrl->read_buf_list),
-			io_cfg->mem_handle[0]);
-		if (rc < 0) {
-			CAM_ERR(CAM_ACTUATOR, "Add read buf to list failed rc:%d", rc);
-			goto end;
-		}
-
-		rc = cam_sensor_i2c_read_data(
+		rc = cam_sensor_i2c_read_lens_data(
 			&i2c_read_settings,
 			&a_ctrl->io_master_info);
 		if (rc < 0) {
@@ -1049,7 +1041,7 @@ int32_t cam_actuator_i2c_pkt_parse(struct cam_actuator_ctrl_t *a_ctrl,
 		if (csl_packet->num_io_configs > 1) {
 			rc = cam_sensor_util_get_current_qtimer_ns(&qtime_ns);
 			if (rc < 0) {
-				CAM_ERR(CAM_SENSOR, "failed to get qtimer rc:%d");
+				CAM_ERR(CAM_ACTUATOR, "failed to get qtimer rc:%d", rc);
 				delete_request(&i2c_read_settings);
 				goto end;
 			}
@@ -1419,6 +1411,8 @@ int32_t cam_actuator_driver_cmd(struct cam_actuator_ctrl_t *a_ctrl,
 
 		if (a_ctrl->setting_apply_state ==
 			ACT_APPLY_SETTINGS_NOW) {
+			int cleanup;
+
 			rc = cam_actuator_apply_settings(a_ctrl,
 				&a_ctrl->i2c_data.init_settings);
 			if ((rc == -EAGAIN) &&
@@ -1434,14 +1428,11 @@ int32_t cam_actuator_driver_cmd(struct cam_actuator_ctrl_t *a_ctrl,
 				CAM_ERR(CAM_ACTUATOR,
 					"Failed to apply Init settings: rc = %d",
 					rc);
-			/* Delete the request even if the apply is failed */
-			rc = delete_request(&a_ctrl->i2c_data.init_settings);
-			if (rc < 0) {
-				CAM_ERR(CAM_ACTUATOR,
-					"Failed in Deleting the Init Pkt: %d",
-					rc);
-				goto release_mutex;
-			}
+			cleanup = delete_request(&a_ctrl->i2c_data.init_settings);
+			if (cleanup < 0)
+				CAM_ERR(CAM_ACTUATOR, "Failed to free move settings: %d", cleanup);
+			if (!IS_ENABLED(CONFIG_TARGET_PRODUCT_NEZHA) || rc >= 0)
+				rc = cleanup;
 		}
 	}
 		break;

@@ -1950,28 +1950,21 @@ static int cam_ois_pkt_parse(struct cam_ois_ctrl_t *o_ctrl, void *arg)
 		cmd_desc = (struct cam_cmd_buf_desc *)(offset);
 		i2c_read_settings.is_settings_valid = 1;
 		i2c_read_settings.request_id = 0;
-		rc = cam_sensor_i2c_command_parser(&o_ctrl->io_master_info,
-			&i2c_read_settings,
-			cmd_desc, 1, &io_cfg[0]);
-		if (rc < 0) {
-			CAM_ERR(CAM_OIS, "OIS read pkt parsing failed: %d", rc);
-			goto end;
-		}
-
-		rc = cam_sensor_util_add_read_buf_to_list(&(o_ctrl->read_buf_list),
-			io_cfg->mem_handle[0]);
-		if (rc < 0) {
-			CAM_ERR(CAM_OIS, "Add read buf to list failed rc:%d", rc);
+		rc = cam_sensor_parse_lens_read(&o_ctrl->io_master_info,
+			&i2c_read_settings, cmd_desc, io_cfg, &o_ctrl->read_buf_list);
+		if (rc) {
+			CAM_ERR(CAM_OIS, "Failed to prepare lens read: %d", rc);
 			goto end;
 		}
 
 		rc = cam_sensor_util_get_current_qtimer_ns(&qtime_ns);
 		if (rc < 0) {
-			CAM_ERR(CAM_OIS, "failed to get qtimer rc:%d");
+			CAM_ERR(CAM_OIS, "failed to get qtimer rc:%d", rc);
+			delete_request(&i2c_read_settings);
 			goto end;
 		}
 
-		rc = cam_sensor_i2c_read_data(
+		rc = cam_sensor_i2c_read_lens_data(
 			&i2c_read_settings,
 			&o_ctrl->io_master_info);
 		if (rc < 0) {

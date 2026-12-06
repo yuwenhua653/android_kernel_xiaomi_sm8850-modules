@@ -1081,89 +1081,161 @@ int cam_sensor_util_i2c_apply_setting(
 	return rc;
 }
 
-int32_t cam_sensor_i2c_read_data(
-	struct i2c_settings_array *i2c_settings,
-	struct camera_io_master *io_master_info)
+/*
+ * Each parsed read maps io_cfg[0]. All reads in this packet share the same
+ * output plane. Keep one mapping through ioctl completion, including across
+ * any writes and polls, and balance every additional mapping immediately.
+ */
+int cam_sensor_parse_lens_read(struct camera_io_master *io,
+	struct i2c_settings_array *settings, struct cam_cmd_buf_desc *desc,
+	struct cam_buf_io_cfg *out, struct list_head *pending)
 {
-	int32_t                   rc = 0;
-	struct i2c_settings_list  *i2c_list = NULL;
-	uint32_t                  cnt = 0;
-	uint8_t                   *read_buff = NULL;
-	uint32_t                  buff_length = 0;
-	uint32_t                  read_length = 0;
+	struct i2c_settings_list *entry;
+	bool pinned = false;
+	int rc;
 
-	list_for_each_entry(i2c_list,
-		&(i2c_settings->list_head), list) {
-		read_buff = i2c_list->i2c_settings.read_buff;
-		buff_length = i2c_list->i2c_settings.read_buff_len;
-		if ((read_buff == NULL) || (buff_length == 0)) {
-			CAM_ERR(CAM_SENSOR_UTIL,
-				"Invalid input buffer, buffer: %pK, length: %d",
-				read_buff, buff_length);
-			return -EINVAL;
+	rc = cam_sensor_i2c_command_parser(io, settings, desc, 1, out);
+	list_for_each_entry(entry, &settings->list_head, list) {
+		if (!entry->i2c_settings.read_buff)
+			continue;
+		if (!rc && !pinned) {
+			rc = cam_sensor_util_add_read_buf_to_list(pending,
+				out->mem_handle[0]);
+			if (!rc) {
+				pinned = true;
+				continue;
+			}
 		}
+		cam_mem_put_cpu_buf(out->mem_handle[0]);
+	}
+	if (rc)
+		delete_request(settings);
+	return rc;
+}
 
-		if (i2c_list->op_code == CAM_SENSOR_I2C_READ_RANDOM) {
-			read_length = i2c_list->i2c_settings.data_type *
-				i2c_list->i2c_settings.size;
-			if ((read_length > buff_length) ||
-				(read_length < i2c_list->i2c_settings.size)) {
-				CAM_ERR(CAM_SENSOR_UTIL,
-				"Invalid size, readLen:%d, bufLen:%d, size: %d",
-				read_length, buff_length,
-				i2c_list->i2c_settings.size);
-				return -EINVAL;
-			}
-			for (cnt = 0; cnt < (i2c_list->i2c_settings.size);
-				cnt++) {
-				struct cam_sensor_i2c_reg_array *reg_setting =
-				&(i2c_list->i2c_settings.reg_setting[cnt]);
-				rc = camera_io_dev_read(io_master_info,
-					reg_setting->reg_addr,
-					&reg_setting->reg_data,
-					i2c_list->i2c_settings.addr_type,
-					i2c_list->i2c_settings.data_type,
-					false);
-				if (rc < 0) {
-					CAM_ERR(CAM_SENSOR_UTIL,
-					"Failed: random read I2C settings: %d",
-					rc);
-					return rc;
-				}
-				if (i2c_list->i2c_settings.data_type <
-					CAMERA_SENSOR_I2C_TYPE_MAX) {
-					memcpy(read_buff,
-					&reg_setting->reg_data,
-					i2c_list->i2c_settings.data_type);
-					read_buff +=
-					i2c_list->i2c_settings.data_type;
-				}
-			}
-		} else if (i2c_list->op_code == CAM_SENSOR_I2C_READ_SEQ) {
-			read_length = i2c_list->i2c_settings.size;
-			if (read_length > buff_length) {
-				CAM_ERR(CAM_SENSOR_UTIL,
-				"Invalid buffer size, readLen: %d, bufLen: %d",
-				read_length, buff_length);
-				return -EINVAL;
-			}
-			rc = camera_io_dev_read_seq(
-				io_master_info,
-				i2c_list->i2c_settings.reg_setting[0].reg_addr,
-				read_buff,
-				i2c_list->i2c_settings.addr_type,
-				i2c_list->i2c_settings.data_type,
-				i2c_list->i2c_settings.size);
-			if (rc < 0) {
-				CAM_ERR(CAM_SENSOR_UTIL,
-					"failed: seq read I2C settings: %d",
-					rc);
+static int cam_sensor_read_size(const struct i2c_settings_list *entry,
+	size_t offset, size_t *bytes)
+{
+	const struct cam_sensor_i2c_reg_setting *s = &entry->i2c_settings;
+	size_t size = s->size;
+
+	if (!s->read_buff || !s->read_buff_len || !s->reg_setting ||
+	    offset > s->read_buff_len)
+		return -EINVAL;
+
+	if (entry->op_code == CAM_SENSOR_I2C_READ_RANDOM) {
+		if (s->data_type < CAMERA_SENSOR_I2C_TYPE_BYTE ||
+		    s->data_type >= CAMERA_SENSOR_I2C_TYPE_MAX ||
+		    check_mul_overflow(size, (size_t)s->data_type, &size))
+			return -EINVAL;
+	}
+	if (size > s->read_buff_len - offset)
+		return -EINVAL;
+	*bytes = size;
+	return 0;
+}
+
+static int cam_sensor_read_one(struct camera_io_master *io,
+	struct i2c_settings_list *entry, size_t *offset)
+{
+	struct cam_sensor_i2c_reg_setting *s = &entry->i2c_settings;
+	struct cam_sensor_i2c_reg_array *reg = s->reg_setting;
+	u8 *dst;
+	size_t bytes;
+	u32 i;
+	int rc;
+
+	rc = cam_sensor_read_size(entry, *offset, &bytes);
+	if (rc)
+		return rc;
+	dst = s->read_buff + *offset;
+	if (entry->op_code == CAM_SENSOR_I2C_READ_SEQ) {
+		rc = camera_io_dev_read_seq(io, reg[0].reg_addr, dst,
+			s->addr_type, s->data_type, s->size);
+		if (rc < 0)
+			return rc;
+	} else {
+		for (i = 0; i < s->size; i++) {
+			rc = camera_io_dev_read(io, reg[i].reg_addr,
+				&reg[i].reg_data, s->addr_type, s->data_type, false);
+			if (rc < 0)
 				return rc;
-			}
+			memcpy(dst, &reg[i].reg_data, s->data_type);
+			dst += s->data_type;
+		}
+	}
+	*offset += bytes;
+	return 0;
+}
+
+int32_t cam_sensor_i2c_read_data(struct i2c_settings_array *settings,
+	struct camera_io_master *io)
+{
+	struct i2c_settings_list *entry;
+	int rc;
+
+	list_for_each_entry(entry, &settings->list_head, list) {
+		size_t offset = 0;
+
+		if (!entry->i2c_settings.read_buff || !entry->i2c_settings.read_buff_len)
+			return -EINVAL;
+		if (entry->op_code != CAM_SENSOR_I2C_READ_RANDOM &&
+		    entry->op_code != CAM_SENSOR_I2C_READ_SEQ)
+			continue;
+		rc = cam_sensor_read_one(io, entry, &offset);
+		if (rc)
+			return rc;
+	}
+	return 0;
+}
+
+/* The 407 actuator and OIS READ opcodes accept ordered CCI transactions. */
+int cam_sensor_i2c_read_lens_data(struct i2c_settings_array *settings,
+	struct camera_io_master *io)
+{
+	struct i2c_settings_list *entry;
+	size_t used = 0, bytes;
+	int rc;
+
+	if (!IS_ENABLED(CONFIG_TARGET_PRODUCT_NEZHA))
+		return cam_sensor_i2c_read_data(settings, io);
+
+	/* Check the whole reply before a selector write can move the device. */
+	list_for_each_entry(entry, &settings->list_head, list) {
+		switch (entry->op_code) {
+		case CAM_SENSOR_I2C_READ_RANDOM:
+		case CAM_SENSOR_I2C_READ_SEQ:
+			rc = cam_sensor_read_size(entry, used, &bytes);
+			if (rc)
+				return rc;
+			used += bytes;
+			break;
+		case CAM_SENSOR_I2C_WRITE_RANDOM:
+		case CAM_SENSOR_I2C_POLL:
+			if (!entry->i2c_settings.reg_setting)
+				return -EINVAL;
+			break;
+		default:
+			return -EOPNOTSUPP;
 		}
 	}
 
-	return rc;
+	used = 0;
+	list_for_each_entry(entry, &settings->list_head, list) {
+		if (entry->op_code == CAM_SENSOR_I2C_WRITE_RANDOM ||
+		    entry->op_code == CAM_SENSOR_I2C_POLL) {
+			rc = cam_sensor_util_i2c_apply_setting(io, entry);
+			/* A completed poll with a differing value is advisory on 407. */
+			if (entry->op_code == CAM_SENSOR_I2C_POLL &&
+			    rc == I2C_COMPARE_MISMATCH)
+				continue;
+		} else {
+			rc = cam_sensor_read_one(io, entry, &used);
+		}
+		if (rc)
+			return rc < 0 ? rc : -EIO;
+	}
+	return 0;
 }
 
 int32_t msm_camera_fill_vreg_params(
