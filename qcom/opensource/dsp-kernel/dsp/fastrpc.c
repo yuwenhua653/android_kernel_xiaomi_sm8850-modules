@@ -18,7 +18,9 @@
 #include <linux/sort.h>
 #include <linux/of_platform.h>
 #include <linux/iommu.h>
+#if __has_include(<linux/msm_dma_iommu_mapping.h>)
 #include <linux/msm_dma_iommu_mapping.h>
+#endif
 #include <linux/genalloc.h>
 #include <linux/scatterlist.h>
 #include <linux/slab.h>
@@ -29,8 +31,11 @@
 #include <linux/of_reserved_mem.h>
 #include <linux/cred.h>
 #include <linux/arch_topology.h>
+#if __has_include(<linux/mem-buf.h>)
+#define FRPC_HAS_MEM_BUF 1
 #include <linux/mem-buf.h>
 #include <soc/qcom/secure_buffer.h>
+#endif
 #include "fastrpc_shared.h"
 #include <linux/platform_device.h>
 #include <linux/types.h>
@@ -1594,6 +1599,19 @@ static void fastrpc_pm_relax(struct fastrpc_user *fl)
 
 static int get_buffer_attr(struct dma_buf *buf, bool *exclusive_access)
 {
+#ifndef FRPC_HAS_MEM_BUF
+	/* No VM permission query in this ACK build. Accept only the
+	 * ordinary, unprotected exporters present in the matching kernel.
+	 * Never guess permissions for unknown or secure heap clients.
+	 */
+	*exclusive_access = false;
+	if (buf->ops != &fastrpc_dma_buf_ops &&
+	    (!buf->exp_name || (strcmp(buf->exp_name, "system") &&
+				strcmp(buf->exp_name, "system-uncached"))))
+		return -EOPNOTSUPP;
+	*exclusive_access = true;
+	return 0;
+#else
 	const int *vmids_list = NULL;
 	const int  *perms = NULL;
 	int err = 0;
@@ -1623,6 +1641,7 @@ static int get_buffer_attr(struct dma_buf *buf, bool *exclusive_access)
 		*exclusive_access = true;
 
 	return err;
+#endif
 }
 
 static int set_buffer_secure_type(struct fastrpc_map *map)
@@ -3269,7 +3288,7 @@ static int fastrpc_init_sensor_static_pd_status(struct fastrpc_user *fl)
 	return err;
 }
 
-void print_buf_info(struct seq_file *s_file, struct fastrpc_buf *buf)
+static void print_buf_info(struct seq_file *s_file, struct fastrpc_buf *buf)
 {
     seq_printf(s_file,"\n %s %2s 0x%p", "virt", ":", buf->virt);
 	seq_printf(s_file,"\n %s %2s 0x%llx", "phys", ":", buf->phys);
@@ -3279,7 +3298,7 @@ void print_buf_info(struct seq_file *s_file, struct fastrpc_buf *buf)
 	seq_printf(s_file,"\n %s %s %d", "in_use", ":", buf->in_use);
 }
 
-void print_ictx_info(struct seq_file *s_file, struct fastrpc_invoke_ctx *ictx)
+static void print_ictx_info(struct seq_file *s_file, struct fastrpc_invoke_ctx *ictx)
 {
 	seq_printf(s_file,"\n %s %7s %d", "nscalars", ":", ictx->nscalars);
 	seq_printf(s_file,"\n %s %10s %d", "nbufs", ":", ictx->nbufs);
@@ -3296,7 +3315,7 @@ void print_ictx_info(struct seq_file *s_file, struct fastrpc_invoke_ctx *ictx)
 	seq_printf(s_file,"\n %s %9s %llu", "msg_sz", ":", ictx->msg_sz);
 }
 
-void print_sctx_info(struct seq_file *s_file, struct fastrpc_pool_ctx *sctx)
+static void print_sctx_info(struct seq_file *s_file, struct fastrpc_pool_ctx *sctx)
 {
 	int i;
 	struct fastrpc_smmu *s = NULL;
@@ -3326,7 +3345,7 @@ void print_sctx_info(struct seq_file *s_file, struct fastrpc_pool_ctx *sctx)
 	}
 }
 
-void print_ctx_info(struct seq_file *s_file, struct fastrpc_channel_ctx *ctx)
+static void print_ctx_info(struct seq_file *s_file, struct fastrpc_channel_ctx *ctx)
 {
 	seq_printf(s_file,"%s %8s %d\n", "domain_id", ":", ctx->domain_id);
 	seq_printf(s_file,"%s %8s %d\n", "sesscount", ":", ctx->sesscount);
@@ -3339,7 +3358,7 @@ void print_ctx_info(struct seq_file *s_file, struct fastrpc_channel_ctx *ctx)
 	seq_printf(s_file,"%s %s %d\n", "unsigned_support", ":", ctx->unsigned_support);
 }
 
-void print_map_info(struct seq_file *s_file, struct fastrpc_map *map)
+static void print_map_info(struct seq_file *s_file, struct fastrpc_map *map)
 {
 	seq_printf(s_file,"%s %4s %d\n", "fd", ":", map->fd);
 	seq_printf(s_file,"%s %s 0x%llx\n", "phys", ":", map->phys);
@@ -3351,7 +3370,7 @@ void print_map_info(struct seq_file *s_file, struct fastrpc_map *map)
 	seq_printf(s_file,"%s %2s 0x%x\n", "flags", ":", map->flags);
 }
 
-void print_session_info(struct seq_file *s_file, struct fastrpc_user *fl)
+static void print_session_info(struct seq_file *s_file, struct fastrpc_user *fl)
 {
 	seq_printf(s_file,"%s %2s %s\n", "process_name", ":", fl->name);
 	seq_printf(s_file,"%s %12s %d\n", "tgid", ":", fl->tgid);
@@ -5930,7 +5949,7 @@ static int fastrpc_dspsignal_signal(struct fastrpc_user *fl,
 	return err;
 }
 
-int fastrpc_dspsignal_wait(struct fastrpc_user *fl,
+static int fastrpc_dspsignal_wait(struct fastrpc_user *fl,
 			     struct fastrpc_internal_dspsignal *fsig)
 {
 	int err = 0;
@@ -7144,7 +7163,7 @@ union fastrpc_dev_param {
 	* Return: 0 on success.
 	*
 	*/
-long fastrpc_dev_map_dma(struct fastrpc_device *dev,
+static long fastrpc_dev_map_dma(struct fastrpc_device *dev,
 			unsigned long invoke_param)
 {
 	int err = 0;
@@ -7269,7 +7288,7 @@ error:
 	* Return: 0 on success.
 	*
 	*/
-long fastrpc_dev_unmap_dma(struct fastrpc_device *dev,
+static long fastrpc_dev_unmap_dma(struct fastrpc_device *dev,
 			unsigned long invoke_param)
 {
 	int err = 0;
@@ -7383,7 +7402,7 @@ error:
 	* Return: void.
 	*
 	*/
-long fastrpc_dev_get_hlos_pid(struct fastrpc_device *dev,
+static long fastrpc_dev_get_hlos_pid(struct fastrpc_device *dev,
 			unsigned long invoke_param)
 {
 	int err = 0;
@@ -7883,6 +7902,13 @@ static int fastrpc_cb_probe(struct platform_device *pdev)
 #ifdef CONFIG_DEBUG_FS
 	struct dentry *debugfs_root = g_frpc.debugfs_root;
 	struct dentry *debugfs_global_file = NULL;
+#endif
+
+#ifdef MYRON_ACK_GLINK
+	/* Never use direct DMA for a compute CB requiring translation. */
+	domain = iommu_get_domain_for_dev(dev);
+	if (!domain || !iommu_is_dma_domain(domain))
+		return dev_err_probe(dev, -EPROBE_DEFER, "MYRON28 FastRPC CB needs DMA domain\n");
 #endif
 
 	cctx = get_current_channel_ctx(dev);
@@ -8962,3 +8988,5 @@ MODULE_IMPORT_NS("DMA_BUF");
 #else
 MODULE_IMPORT_NS(DMA_BUF);
 #endif
+
+MODULE_DESCRIPTION("Qualcomm FastRPC for Canoe DSP endpoints");

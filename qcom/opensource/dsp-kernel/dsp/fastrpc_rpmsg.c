@@ -571,7 +571,7 @@ static int fastrpc_rpmsg_callback(struct rpmsg_device *rpdev, void *data,
 	struct fastrpc_channel_ctx *cctx = dev_get_drvdata(&rpdev->dev);
 	bool is_glink_wakeup = false;
 
-#if IS_ENABLED(CONFIG_RPMSG_QCOM_GLINK_SMEM)
+#if IS_ENABLED(CONFIG_RPMSG_QCOM_GLINK_SMEM) && !defined(MYRON_ACK_GLINK)
 	is_glink_wakeup = qcom_glink_is_wakeup(true);
 #endif
 
