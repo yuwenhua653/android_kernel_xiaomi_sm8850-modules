@@ -64,6 +64,7 @@ int ipclite_msg_send(int32_t proc_id, uint64_t data);
  * @return Zero on successful registration, negative on failure.
  */
 int ipclite_register_client(IPCLite_Client cb_func_ptr, void *priv);
+void ipclite_unregister_client(IPCLite_Client callback);
 
 /**
  * ipclite_test_msg_send() - Sends message to remote client.

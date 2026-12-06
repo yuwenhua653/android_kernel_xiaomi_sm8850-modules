@@ -3,6 +3,8 @@
  * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
  */
 
+#include <linux/debugfs.h>
+#include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/module.h>
 #include <linux/of_platform.h>
@@ -782,6 +784,21 @@ int msm_hw_fence_driver_doorbell_sim(u64 db_mask)
 }
 EXPORT_SYMBOL_GPL(msm_hw_fence_driver_doorbell_sim);
 
+static void msm_hw_fence_stop_soccp(struct hw_fence_driver_data *data)
+{
+	struct hw_fence_soccp *cp = &data->soccp_props;
+
+#if IS_ENABLED(CONFIG_DEBUG_FS)
+	debugfs_remove_recursive(data->debugfs_data.root);
+#endif
+	if (cp->ssr_notifier)
+		qcom_unregister_ssr_notifier(cp->ssr_notifier, &cp->ssr_nb);
+	if (data->soccp_irq_requested)
+		devm_free_irq(data->dev, data->soccp_irq, data);
+	if (data->soccp_listener_thread)
+		kthread_stop(data->soccp_listener_thread);
+}
+
 static int msm_hw_fence_probe_init(struct platform_device *pdev)
 {
 	int rc;
@@ -825,11 +842,12 @@ static int msm_hw_fence_probe_init(struct platform_device *pdev)
 	return rc;
 
 error:
+	msm_hw_fence_stop_soccp(hw_fence_drv_data);
+	kfree(hw_fence_drv_data->hlos_key_tbl);
 	dev_set_drvdata(&pdev->dev, NULL);
 	kfree(hw_fence_drv_data->ipc_clients_table);
 	kfree(hw_fence_drv_data->hw_fence_client_queue_size);
-	if (hw_fence_drv_data->uses_dynamic_allocation)
-		free_pages_exact(hw_fence_drv_data->io_mem_base, hw_fence_drv_data->size);
+	hw_fence_utils_release_mem(hw_fence_drv_data);
 	kfree(hw_fence_drv_data);
 	hw_fence_drv_data = (void *) -EPROBE_DEFER;
 
@@ -869,7 +887,6 @@ static void msm_hw_fence_remove(struct platform_device *pdev)
 static int msm_hw_fence_remove(struct platform_device *pdev)
 #endif
 {
-	struct hw_fence_soccp *soccp_props;
 	int ret = 0;
 
 	HWFNC_DBG_H("+\n");
@@ -886,17 +903,7 @@ static int msm_hw_fence_remove(struct platform_device *pdev)
 		ret = -EINVAL;
 		goto end;
 	}
-	soccp_props = &hw_fence_drv_data->soccp_props;
-	if (soccp_props->ssr_notifier) {
-		if (qcom_unregister_ssr_notifier(soccp_props->ssr_notifier,
-				&soccp_props->ssr_nb))
-			HWFNC_ERR("failed to unregister soccp ssr notifier\n");
-	}
-
-	/* indicate listener thread should stop listening for interrupts from soccp */
-	hw_fence_drv_data->has_soccp = false;
-	if (hw_fence_drv_data->soccp_listener_thread)
-		kthread_stop(hw_fence_drv_data->soccp_listener_thread);
+	msm_hw_fence_stop_soccp(hw_fence_drv_data);
 
 	dev_set_drvdata(&pdev->dev, NULL);
 
@@ -904,8 +911,7 @@ static int msm_hw_fence_remove(struct platform_device *pdev)
 	kfree(hw_fence_drv_data->ipc_clients_table);
 	kfree(hw_fence_drv_data->hw_fence_client_queue_size);
 	kfree(hw_fence_drv_data->hlos_key_tbl);
-	if (hw_fence_drv_data->uses_dynamic_allocation)
-		free_pages_exact(hw_fence_drv_data->io_mem_base, hw_fence_drv_data->size);
+	hw_fence_utils_release_mem(hw_fence_drv_data);
 	kfree(hw_fence_drv_data);
 	hw_fence_drv_data = (void *) -EPROBE_DEFER;
 
@@ -923,6 +929,8 @@ static const struct of_device_id msm_hw_fence_dt_match[] = {
 	{.compatible = "qcom,msm-hw-fence"},
 	{}
 };
+
+MODULE_DEVICE_TABLE(of, msm_hw_fence_dt_match);
 
 static struct platform_driver msm_hw_fence_driver = {
 	.probe = msm_hw_fence_probe,

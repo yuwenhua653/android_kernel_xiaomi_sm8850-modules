@@ -427,7 +427,7 @@ static int synx_hwfence_signal_n_arr(struct synx_session *session,
 	return SYNX_SUCCESS;
 }
 
-int synx_hwfence_signal_n(struct synx_session *session,
+static int synx_hwfence_signal_n(struct synx_session *session,
 	struct synx_signal_n_params *params)
 {
 	int ret;
@@ -673,10 +673,6 @@ static int synx_hwfence_import_handle(void *client, struct synx_import_indv_para
 	u32 h_synx;
 	int ret;
 
-	if (!synx_interops.get_fence) {
-		HWFNC_ERR("invalid synx_get_fence:0x%pK\n", synx_interops.get_fence);
-		return -SYNX_INVALID;
-	}
 	h_synx = *(u32 *)params->fence;
 	if (h_synx & SYNX_HW_FENCE_HANDLE_FLAG) {
 		h_synx &= HW_FENCE_HANDLE_INDEX_MASK;
@@ -684,7 +680,7 @@ static int synx_hwfence_import_handle(void *client, struct synx_import_indv_para
 			get_hw_fence_import_flags(params->flags));
 		*params->new_h_synx = SYNX_HW_FENCE_HANDLE_FLAG | h_synx;
 	} else {
-		fence_params.fence = synx_interops.get_fence(h_synx);
+		fence_params.fence = hw_fence_interop_get_synx_fence(h_synx);
 		if (IS_ERR_OR_NULL(fence_params.fence)) {
 			HWFNC_ERR("failed to get native fence h_synx:%u ret:0x%pK\n", h_synx,
 				fence_params.fence);
@@ -820,7 +816,7 @@ static int synx_hwfence_import_arr(void *client, struct synx_import_arr_params *
 	return SYNX_SUCCESS;
 }
 
-int synx_hwfence_import(struct synx_session *session, struct synx_import_params *params)
+static int synx_hwfence_import(struct synx_session *session, struct synx_import_params *params)
 {
 	int ret;
 

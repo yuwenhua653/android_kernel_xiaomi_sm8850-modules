@@ -5,27 +5,39 @@
 
 #include <linux/types.h>
 #include <linux/slab.h>
+#include <linux/srcu.h>
 #include <synx_interop.h>
 #include "msm_hw_fence.h"
 #include "hw_fence_drv_priv.h"
 #include "hw_fence_drv_debug.h"
 #include "hw_fence_drv_interop.h"
 
-struct synx_hwfence_interops synx_interops = {
-	.share_handle_status = NULL,
-	.get_fence = NULL,
-	.notify_recover = NULL,
-	.signal_fence = NULL,
-	.dma_add_cb_no_enable_sig = NULL,
-};
+DEFINE_STATIC_SRCU(synx_srcu);
+static struct synx_hwfence_interops __rcu *synx_interops;
 
 int hw_fence_interop_add_cb(struct dma_fence *fence,
 	struct dma_fence_cb *cb, dma_fence_func_t func)
 {
-	if (synx_interops.dma_add_cb_no_enable_sig)
-		return synx_interops.dma_add_cb_no_enable_sig(fence, cb, func);
+	int idx = srcu_read_lock(&synx_srcu);
+	struct synx_hwfence_interops *ops = srcu_dereference(synx_interops, &synx_srcu);
+	int ret;
+
+	if (ops && ops->dma_add_cb_no_enable_sig)
+		ret = ops->dma_add_cb_no_enable_sig(fence, cb, func);
 	else
-		return dma_fence_add_callback(fence, cb, func);
+		ret = dma_fence_add_callback(fence, cb, func);
+	srcu_read_unlock(&synx_srcu, idx);
+	return ret;
+}
+
+void *hw_fence_interop_get_synx_fence(u32 handle)
+{
+	int idx = srcu_read_lock(&synx_srcu);
+	struct synx_hwfence_interops *ops = srcu_dereference(synx_interops, &synx_srcu);
+	void *fence = ops && ops->get_fence ? ops->get_fence(handle) : ERR_PTR(-ENODEV);
+
+	srcu_read_unlock(&synx_srcu, idx);
+	return fence;
 }
 
 int hw_fence_interop_to_synx_status(int hw_fence_status_code)
@@ -123,7 +135,7 @@ u32 hw_fence_interop_to_hw_fence_error(u32 status)
 	return error;
 }
 
-u32 hw_fence_interop_from_dma_fence_to_synx_signal_status(struct dma_fence *fence)
+static u32 hw_fence_interop_from_dma_fence_to_synx_signal_status(struct dma_fence *fence)
 {
 	s32 dma_fence_status = dma_fence_get_status(fence);
 	u32 synx_signal_status;
@@ -164,16 +176,17 @@ u32 hw_fence_interop_from_dma_fence_to_synx_signal_status(struct dma_fence *fenc
 
 static int _update_interop_fence(struct synx_import_indv_params *params, u64 handle)
 {
+	struct synx_hwfence_interops *ops;
 	u32 signal_status;
-	int ret, error;
+	int ret, error, idx;
 
-	if (!params->new_h_synx || !synx_interops.share_handle_status) {
-		HWFNC_ERR("invalid new_h_synx:0x%pK share_handle_status:0x%pK\n",
-			params->new_h_synx, synx_interops.share_handle_status);
+	if (!params->new_h_synx)
 		return -EINVAL;
-	}
-
-	ret = synx_interops.share_handle_status(params, handle, &signal_status);
+	idx = srcu_read_lock(&synx_srcu);
+	ops = srcu_dereference(synx_interops, &synx_srcu);
+	ret = ops && ops->share_handle_status ?
+		ops->share_handle_status(params, handle, &signal_status) : -ENODEV;
+	srcu_read_unlock(&synx_srcu, idx);
 	if (ret || signal_status == SYNX_STATE_INVALID) {
 		HWFNC_ERR("failed to share handle and signal status handle:%llu ret:%d\n",
 			handle, ret);
@@ -400,25 +413,25 @@ void *hw_fence_interop_get_fence(u32 h_synx)
 int hw_fence_interop_signal_synx_fence(struct hw_fence_driver_data *drv_data, bool is_soccp_ssr,
 	u32 h_synx, u32 error)
 {
+	struct synx_hwfence_interops *ops;
 	u32 status;
-	int ret;
+	int ret, idx;
 
-	if (IS_ERR_OR_NULL(drv_data) || !h_synx || !synx_interops.signal_fence) {
-		HWFNC_ERR("invalid params drv_data:0x%pK h_synx:%u fn:0x%pK\n", drv_data, h_synx,
-			synx_interops.signal_fence);
+	if (IS_ERR_OR_NULL(drv_data) || !h_synx)
 		return -EINVAL;
-	}
-
 	status = hw_fence_interop_to_synx_signal_status(MSM_HW_FENCE_FLAG_SIGNAL, error);
-	HWFNC_DBG_L("signaling synx fence h_synx:%u error:%u status:%u\n", h_synx, error, status);
-	ret = synx_interops.signal_fence(SYNX_CORE_SOCCP, is_soccp_ssr, h_synx, status);
+	idx = srcu_read_lock(&synx_srcu);
+	ops = srcu_dereference(synx_interops, &synx_srcu);
+	ret = ops && ops->signal_fence ?
+		ops->signal_fence(SYNX_CORE_SOCCP, is_soccp_ssr, h_synx, status) : -ENODEV;
+	srcu_read_unlock(&synx_srcu, idx);
 	if (ret)
 		HWFNC_ERR("failed to signal synx fence h_synx:%u\n", h_synx);
 
 	return ret;
 }
 
-int hw_fence_interop_signal_hwfence(enum synx_core_id id, bool is_core_ssr, u32 h_hwfence,
+static int hw_fence_interop_signal_hwfence(enum synx_core_id id, bool is_core_ssr, u32 h_hwfence,
 	enum synx_signal_status status)
 {
 	u32 error, fence_allocator;
@@ -451,18 +464,17 @@ int hw_fence_interop_signal_hwfence(enum synx_core_id id, bool is_core_ssr, u32 
 
 int hw_fence_interop_notify_recover(struct hw_fence_driver_data *drv_data)
 {
-	if (IS_ERR_OR_NULL(drv_data)) {
-		HWFNC_ERR("invalid drv_data:0x%pK", drv_data);
+	struct synx_hwfence_interops *ops;
+	int idx, ret = 0;
+
+	if (IS_ERR_OR_NULL(drv_data))
 		return -EINVAL;
-	}
-
-	if (!synx_interops.notify_recover) {
-		HWFNC_DBG_INFO("synx hw-fence inter-op is not supported notify_recover_fn:0x%pK\n",
-			synx_interops.signal_fence);
-		return 0;
-	}
-
-	return synx_interops.notify_recover(SYNX_CORE_SOCCP);
+	idx = srcu_read_lock(&synx_srcu);
+	ops = srcu_dereference(synx_interops, &synx_srcu);
+	if (ops && ops->notify_recover)
+		ret = ops->notify_recover(SYNX_CORE_SOCCP);
+	srcu_read_unlock(&synx_srcu, idx);
+	return ret;
 }
 
 int synx_hwfence_init_interops(struct synx_hwfence_interops *synx_ops,
@@ -474,15 +486,18 @@ int synx_hwfence_init_interops(struct synx_hwfence_interops *synx_ops,
 		return -EINVAL;
 	}
 
-	synx_interops.share_handle_status = synx_ops->share_handle_status;
-	synx_interops.get_fence = synx_ops->get_fence;
-	synx_interops.notify_recover = synx_ops->notify_recover;
-	synx_interops.signal_fence = synx_ops->signal_fence;
-	synx_interops.dma_add_cb_no_enable_sig = synx_ops->dma_add_cb_no_enable_sig;
 	hwfence_ops->share_handle_status = hw_fence_interop_share_handle_status;
 	hwfence_ops->get_fence = hw_fence_interop_get_fence;
 	hwfence_ops->signal_fence = hw_fence_interop_signal_hwfence;
+	rcu_assign_pointer(synx_interops, synx_ops);
 
 	return 0;
 }
 EXPORT_SYMBOL_GPL(synx_hwfence_init_interops);
+
+void synx_hwfence_remove_interops(void)
+{
+	rcu_assign_pointer(synx_interops, NULL);
+	synchronize_srcu(&synx_srcu);
+}
+EXPORT_SYMBOL_GPL(synx_hwfence_remove_interops);

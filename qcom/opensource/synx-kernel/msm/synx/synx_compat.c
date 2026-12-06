@@ -55,6 +55,9 @@ struct synx_session *synx_initialize(struct synx_initialization_params *params)
 {
 	struct synx_session *session = NULL;
 
+	if (!smp_load_acquire(&synx_service_ready))
+		return ERR_PTR(-EPROBE_DEFER);
+
 	if (IS_ERR_OR_NULL(params)) {
 		dprintk(SYNX_ERR, "invalid params\n");
 		return ERR_PTR(-SYNX_INVALID);
@@ -140,6 +143,9 @@ EXPORT_SYMBOL(synx_async_wait);
 int synx_recover(enum synx_client_id id)
 {
 	int ret = 0;
+
+	if (!smp_load_acquire(&synx_service_ready))
+		return -EPROBE_DEFER;
 
 	dprintk(SYNX_WARN, "Subsystem restart for core_id: %d\n", id);
 

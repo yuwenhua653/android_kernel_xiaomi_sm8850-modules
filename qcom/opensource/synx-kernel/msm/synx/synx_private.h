@@ -345,4 +345,6 @@ void synx_external_callback(s32 sync_obj, int status, void *data);
 
 void synx_fence_release(struct dma_fence *fence);
 
+extern bool synx_service_ready;
+
 #endif /* __SYNX_PRIVATE_H__ */

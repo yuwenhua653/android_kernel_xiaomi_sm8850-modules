@@ -200,6 +200,7 @@ int synx_global_free_synx_hwlock(void)
 			return -SYNX_INVALID;
 		}
 		hwspin_lock_free(synx_hwlock);
+		synx_hwlock = NULL;
 	}
 
 	return SYNX_SUCCESS;
@@ -1319,38 +1320,35 @@ int synx_global_recover_index(enum synx_core_id core_id, bool global_unlock,
 	return rc;
 }
 
+static int synx_global_layout(const struct global_region_info *mem, u32 *stride)
+{
+	const size_t header = SYNX_GLOBAL_MAX_OBJS / 8 + 2 * sizeof(u32);
+	u32 entry = mem->custom_value ? mem->custom_value : sizeof(struct synx_global_coredata);
+
+	if (!mem->virt_base || !IS_ALIGNED((unsigned long)mem->virt_base,
+					    __alignof__(struct synx_global_coredata)) ||
+	    entry < sizeof(struct synx_global_coredata) ||
+	    !IS_ALIGNED(entry, __alignof__(struct synx_global_coredata)) ||
+	    mem->size < header || entry > (mem->size - header) / SYNX_GLOBAL_MAX_OBJS)
+		return -EINVAL;
+	*stride = entry;
+	return 0;
+}
+
 int synx_global_mem_init(void)
 {
+	struct global_region_info mem;
 	int rc;
-	int bitmap_size = SYNX_GLOBAL_MAX_OBJS/32;
-	struct global_region_info mem_info;
-	void *gl_coredata = NULL;
 
-	rc = get_global_partition_info(&mem_info);
-	if (rc) {
-		dprintk(SYNX_ERR, "error setting up global shared memory\n");
+	rc = get_global_partition_info(&mem);
+	if (rc)
 		return rc;
-	}
-
-	memset(mem_info.virt_base, 0, mem_info.size);
-	dprintk(SYNX_DBG, "global shared memory %pK size %u\n",
-		mem_info.virt_base, mem_info.size);
-
-	synx_gmem.bitmap = (u32 *)mem_info.virt_base;
-	synx_gmem.locks = synx_gmem.bitmap + bitmap_size;
-	synx_gmem.table =
-		(struct synx_global_coredata *)(synx_gmem.locks + 2);
-	dprintk(SYNX_DBG, "global memory bitmap %pK, table %pK\n",
-		synx_gmem.bitmap, synx_gmem.table);
-	glcoredata_size = (mem_info.custom_value == 0) ?
-		sizeof(struct synx_global_coredata) : mem_info.custom_value;
-	dprintk(SYNX_DBG, "Global coredata size is %u\n", glcoredata_size);
-
-	gl_coredata = synx_fetch_global_coredata_object(SYNX_GLOBAL_MAX_OBJS);
-	if ((uintptr_t)gl_coredata > (uintptr_t)((uint8_t *)mem_info.virt_base + mem_info.size)) {
-		dprintk(SYNX_ERR, "Global coredata outside of shared mem limits");
-		return -SYNX_INVALID;
-	}
-
+	rc = synx_global_layout(&mem, &glcoredata_size);
+	if (rc)
+		return rc;
+	memset(mem.virt_base, 0, mem.size);
+	synx_gmem.bitmap = mem.virt_base;
+	synx_gmem.locks = synx_gmem.bitmap + SYNX_GLOBAL_MAX_OBJS / 32;
+	synx_gmem.table = (struct synx_global_coredata *)(synx_gmem.locks + 2);
 	return synx_gmem_init();
 }

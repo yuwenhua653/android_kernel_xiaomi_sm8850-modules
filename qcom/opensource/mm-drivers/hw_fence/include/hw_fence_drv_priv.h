@@ -594,6 +594,10 @@ struct hw_fence_driver_data {
 	u32 memparcel;
 	u32 used_mem_size;
 	bool uses_dynamic_allocation;
+	struct iommu_domain *soccp_domain;
+	unsigned long soccp_iova;
+	int soccp_irq;
+	bool soccp_irq_requested;
 
 	/* doorbell */
 	u32 db_label;
@@ -978,5 +982,7 @@ int hw_fence_check_valid_fctl(struct hw_fence_driver_data *drv_data, void *clien
 u32 hw_fence_index_to_handle(struct hw_fence_driver_data *drv_data, u32 index);
 u32 hw_fence_handle_to_index(struct hw_fence_driver_data *drv_data, u32 handle);
 bool hw_fence_is_valid_hw_fence_handle(struct hw_fence_driver_data *drv_data, u64 handle);
+
+int msm_hw_fence_driver_doorbell_sim(u64 db_mask);
 
 #endif /* __HW_FENCE_DRV_INTERNAL_H */

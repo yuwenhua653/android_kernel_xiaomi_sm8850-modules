@@ -5,6 +5,8 @@
 #define pr_fmt(fmt) "%s:%s: " fmt, KBUILD_MODNAME, __func__
 
 #include <linux/module.h>
+#include <linux/mfd/core.h>
+#include <linux/rcupdate.h>
 #include <linux/irq.h>
 #include <linux/interrupt.h>
 #include <linux/irqdomain.h>
@@ -25,7 +27,8 @@
 #include "ipclite.h"
 
 static struct ipclite_info *ipclite;
-static struct ipclite_client synx_client;
+static struct ipclite_client __rcu *synx_client;
+static DEFINE_MUTEX(synx_client_lock);
 static struct ipclite_client test_client;
 static struct ipclite_debug_info *ipclite_dbg_info;
 static struct ipclite_debug_struct *ipclite_dbg_struct;
@@ -665,6 +668,7 @@ static void ipclite_tx_write(struct ipclite_channel *channel,
 
 static int ipclite_rx_data(struct ipclite_channel *channel, size_t avail)
 {
+	struct ipclite_client *client;
 	int ret = 0;
 	uint64_t data = 0;
 
@@ -676,11 +680,11 @@ static int ipclite_rx_data(struct ipclite_channel *channel, size_t avail)
 
 	ipclite_rx_peak(channel, &data, sizeof(data));
 
-	if (synx_client.reg_complete == 1) {
-		if (synx_client.callback)
-			synx_client.callback(channel->remote_pid, data,
-								synx_client.priv_data);
-	}
+	rcu_read_lock();
+	client = rcu_dereference(synx_client);
+	if (client)
+		client->callback(channel->remote_pid, data, client->priv_data);
+	rcu_read_unlock();
 	ipclite_rx_advance(channel, ALIGN(sizeof(data), 8));
 	return ret;
 }
@@ -1722,19 +1726,41 @@ free_ipclite:
 
 static int ipclite_register_client_v0(IPCLite_Client cb_func_ptr, void *priv)
 {
-	if (!cb_func_ptr) {
-		IPCLITE_LOG(ERR, "Invalid callback pointer\n");
+	struct ipclite_client *client, *old;
+
+	if (!cb_func_ptr)
 		return -EINVAL;
+	client = kzalloc(sizeof(*client), GFP_KERNEL);
+	if (!client)
+		return -ENOMEM;
+	client->callback = cb_func_ptr;
+	client->priv_data = priv;
+	mutex_lock(&synx_client_lock);
+	old = rcu_replace_pointer(synx_client, client, lockdep_is_held(&synx_client_lock));
+	mutex_unlock(&synx_client_lock);
+	if (old) {
+		synchronize_rcu();
+		kfree(old);
 	}
-
-	synx_client.callback = cb_func_ptr;
-	synx_client.priv_data = priv;
-	synx_client.reg_complete = 1;
-
-	IPCLITE_LOG(LOW, "Client Registration completed\n");
-
 	return 0;
 }
+
+void ipclite_unregister_client(IPCLite_Client callback)
+{
+	struct ipclite_client *client;
+
+	mutex_lock(&synx_client_lock);
+	client = rcu_dereference_protected(synx_client, lockdep_is_held(&synx_client_lock));
+	if (!client || client->callback != callback) {
+		mutex_unlock(&synx_client_lock);
+		return;
+	}
+	rcu_assign_pointer(synx_client, NULL);
+	mutex_unlock(&synx_client_lock);
+	synchronize_rcu();
+	kfree(client);
+}
+EXPORT_SYMBOL_GPL(ipclite_unregister_client);
 
 static int ipclite_register_test_client_v0(IPCLite_Client cb_func_ptr, void *priv)
 {
@@ -1801,20 +1827,21 @@ static int ipclite_test_msg_send_v0(int32_t proc_id, uint64_t data)
 static int32_t get_global_partition_info_v0(struct global_region_info *global_ipcmem)
 {
 	struct ipcmem_global_partition *global_partition;
-
-	if (!ipclite) {
-		IPCLITE_LOG(ERR, "IPCLite not initialized\n");
-		return -ENOMEM;
-	}
+	u32 offset, size;
 
 	if (!global_ipcmem)
 		return -EINVAL;
-
+	if (!ipclite || !ipclite->ipcmem.init_status || !ipclite->ipcmem.global_partition)
+		return -EPROBE_DEFER;
 	global_partition = ipclite->ipcmem.global_partition;
-	global_ipcmem->virt_base = (void *)((char *)global_partition +
-							global_partition->hdr.region_offset);
-	global_ipcmem->size = (size_t)(global_partition->hdr.region_size);
-	global_ipcmem->custom_value = global_partition->hdr.custom_value;
+	offset = READ_ONCE(global_partition->hdr.region_offset);
+	size = READ_ONCE(global_partition->hdr.region_size);
+	if (offset < sizeof(global_partition->hdr) || offset > GLOBAL_PARTITION_SIZE ||
+	    !size || size > GLOBAL_PARTITION_SIZE - offset)
+		return -EINVAL;
+	global_ipcmem->virt_base = (u8 *)global_partition + offset;
+	global_ipcmem->size = size;
+	global_ipcmem->custom_value = READ_ONCE(global_partition->hdr.custom_value);
 
 	IPCLITE_LOG(LOW, "base = %p, size= %u ", global_ipcmem->virt_base,
 									global_ipcmem->size);
@@ -2047,6 +2074,10 @@ static int ipclite_version_setup(struct device_node *pn)
 }
 /* IPCLite Version setup related functions end */
 
+#if IS_ENABLED(CONFIG_QCOM_CANOE_SOCCP)
+static const struct mfd_cell ipclite_synx_cell = { .name = "ipclite-synx" };
+#endif
+
 /* Start of IPCLite Init*/
 static int ipclite_probe(struct platform_device *pdev)
 {
@@ -2073,7 +2104,17 @@ static int ipclite_probe(struct platform_device *pdev)
 		goto error;
 	}
 
+#if IS_ENABLED(CONFIG_QCOM_CANOE_SOCCP)
+	/* The global partition is valid only after IPCLite has initialized it. */
+	ret = devm_mfd_add_devices(&pdev->dev, PLATFORM_DEVID_NONE, &ipclite_synx_cell,
+				   1, NULL, 0, NULL);
+	if (ret)
+		dev_err(&pdev->dev, "failed to publish SYNX service: %d\n", ret);
+	/* Other IPCLite users can still use their initialized channels. */
+	return 0;
+#else
 	return ret;
+#endif
 
 error:
 	IPCLITE_LOG(ERR, "IPCLite probe failed\n");

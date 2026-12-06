@@ -5,11 +5,13 @@
 
 #include <linux/of_platform.h>
 #include <linux/of_address.h>
+#include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/iommu.h>
+#include <linux/version.h>
+#ifndef HW_FENCE_CANOE_SOCCP
 #include <linux/gunyah/gh_rm_drv.h>
 #include <linux/gunyah/gh_dbl.h>
-#include <linux/version.h>
 #if (KERNEL_VERSION(6, 3, 0) <= LINUX_VERSION_CODE)
 #include <linux/firmware/qcom/qcom_scm.h>
 #else
@@ -19,6 +21,7 @@
 #include <linux/gh_cpusys_vm_mem_access.h>
 #endif
 #include <soc/qcom/secure_buffer.h>
+#endif
 #include <linux/kthread.h>
 #include <uapi/linux/sched/types.h>
 #if (KERNEL_VERSION(6, 1, 25) <= LINUX_VERSION_CODE)
@@ -230,8 +233,8 @@ static void _lock(uint64_t *wait)
 		"CBNZ W5, 1b\n\t"               // If cannot set it, goto 1
 		:
 		: [i_lock] "r" (wait)
-		: "memory");
-#elif
+		: "w5", "w7", "memory");
+#else
 	HWFNC_ERR("cannot lock\n");
 #endif
 }
@@ -250,8 +253,8 @@ static void _unlock_vm(struct hw_fence_driver_data *drv_data, uint64_t *lock)
 		"CBNZ W5, 2b\n\t"                       // If cannot store exclusive, goto 2
 		:
 		: [i_out] "r" (lock)
-		: "memory");
-#elif
+		: "w5", "w6", "memory");
+#else
 	HWFNC_ERR("cannot unlock\n");
 #endif
 	mb(); /* Make sure the memory is updated */
@@ -283,7 +286,7 @@ static void _unlock_soccp(uint64_t *lock)
 		:
 		: [i_out] "r" (lock)
 		: "memory");
-#elif
+#else
 	HWFNC_ERR("cannot unlock\n");
 #endif
 }
@@ -527,7 +530,7 @@ void hw_fence_utils_process_signaled_clients_mask(struct hw_fence_driver_data *d
 	for (signaled_client_id = HW_FENCE_CLIENT_ID_CTRL_QUEUE;
 			signaled_client_id <= HW_FENCE_SIGNALED_CLIENTS_LAST;
 			signaled_client_id++) {
-		mask = 1 << signaled_client_id;
+		mask = BIT_ULL(signaled_client_id);
 		if (mask & signaled_clients_mask) {
 			HWFNC_DBG_H("received signaled_client:%d mask:0x%llx\n", signaled_client_id,
 				signaled_clients_mask);
@@ -546,6 +549,7 @@ void hw_fence_utils_process_signaled_clients_mask(struct hw_fence_driver_data *d
 	}
 }
 
+#ifndef HW_FENCE_CANOE_SOCCP
 /* doorbell callback */
 static void _hw_fence_cb(int irq, void *data)
 {
@@ -575,13 +579,14 @@ int hw_fence_utils_init_virq(struct hw_fence_driver_data *drv_data)
 	const char *compat = "qcom,msm-hw-fence-db";
 	int ret;
 
-	node_compat = of_find_compatible_node(node, NULL, compat);
+	node_compat = of_find_compatible_node(of_node_get(node), NULL, compat);
 	if (!node_compat) {
 		HWFNC_ERR("Failed to find dev node with compat:%s\n", compat);
 		return -EINVAL;
 	}
 
 	ret = of_property_read_u32(node_compat, "gunyah-label", &drv_data->db_label);
+	of_node_put(node_compat);
 	if (ret) {
 		HWFNC_ERR("failed to find label info %d\n", ret);
 		return ret;
@@ -597,6 +602,13 @@ int hw_fence_utils_init_virq(struct hw_fence_driver_data *drv_data)
 
 	return 0;
 }
+
+#else
+int hw_fence_utils_init_virq(struct hw_fence_driver_data *drv_data)
+{
+	return -EOPNOTSUPP;
+}
+#endif
 
 static irqreturn_t hw_fence_soccp_irq_handler(int irq, void *data)
 {
@@ -615,9 +627,11 @@ static int hw_fence_soccp_listener(void *data)
 	struct hw_fence_driver_data *drv_data = (struct hw_fence_driver_data *)data;
 	u32 mask;
 
-	while (drv_data->has_soccp) {
-		wait_event(drv_data->soccp_wait_queue,
+	while (!kthread_should_stop()) {
+		wait_event(drv_data->soccp_wait_queue, kthread_should_stop() ||
 			atomic_read(&drv_data->signaled_clients_mask) != 0);
+		if (kthread_should_stop())
+			break;
 		mask = atomic_xchg(&drv_data->signaled_clients_mask, 0);
 		if (mask)
 			hw_fence_utils_process_signaled_clients_mask(drv_data, mask);
@@ -678,6 +692,8 @@ int hw_fence_utils_init_soccp_irq(struct hw_fence_driver_data *drv_data)
 		return ret;
 	}
 
+	drv_data->soccp_irq = irq;
+	drv_data->soccp_irq_requested = true;
 	thread = kthread_run(hw_fence_soccp_listener, (void *)drv_data,
 		"msm_hw_fence_soccp_listener");
 	if (IS_ERR(thread)) {
@@ -745,7 +761,11 @@ static int _set_soccp_fw_state_v1(struct hw_fence_driver_data *drv_data, u32 cli
 			HWFNC_DBG_SSR("Cannot set power vote before after_powerup notification\n");
 			return -EINVAL;
 		}
+#ifdef HW_FENCE_CANOE_SOCCP
+		return -EOPNOTSUPP;
+#else
 		ret = rproc_set_state(soccp_props->rproc, enable);
+#endif
 	}
 
 	if (ret) {
@@ -1168,6 +1188,7 @@ int hw_fence_utils_register_soccp_ssr_notifier(struct hw_fence_driver_data *drv_
 	return 0;
 }
 
+#ifndef HW_FENCE_CANOE_SOCCP
 static int hw_fence_gunyah_share_mem(struct hw_fence_driver_data *drv_data,
 				gh_vmid_t self, gh_vmid_t peer)
 {
@@ -1346,10 +1367,18 @@ static int _register_vm_mem_with_hyp(struct hw_fence_driver_data *drv_data,
 	return 0;
 }
 
+#else
+static int _register_vm_mem_with_hyp(struct hw_fence_driver_data *drv_data,
+	struct device_node *node)
+{
+	return -EOPNOTSUPP;
+}
+#endif
+
 static int _init_soccp_mem(struct hw_fence_driver_data *drv_data)
 {
 	struct iommu_domain *domain;
-	u32 shbuf_soccp_va;
+	u32 shbuf_soccp_va = 0;
 	int ret;
 
 	if (!drv_data) {
@@ -1371,7 +1400,7 @@ static int _init_soccp_mem(struct hw_fence_driver_data *drv_data)
 	domain = iommu_get_domain_for_dev(drv_data->dev);
 	if (IS_ERR_OR_NULL(domain)) {
 		HWFNC_ERR("failed to get iommu domain for device ret:%ld\n", PTR_ERR(domain));
-		return PTR_ERR(domain);
+		return domain ? PTR_ERR(domain) : -EPROBE_DEFER;
 	}
 
 #if (KERNEL_VERSION(6, 3, 0) <= LINUX_VERSION_CODE)
@@ -1384,9 +1413,12 @@ static int _init_soccp_mem(struct hw_fence_driver_data *drv_data)
 	if (ret)
 		HWFNC_ERR("failed to map for soccp smmu phys_addr:0x%llx va:0x%x sz:%lx ret:%d\n",
 			drv_data->res.start, shbuf_soccp_va, drv_data->size, ret);
-	else
+	else {
+		drv_data->soccp_domain = domain;
+		drv_data->soccp_iova = shbuf_soccp_va;
 		HWFNC_DBG_INIT("mapped for soccp smmu phys_addr:0x%llx va:0x%x sz:%lx ret:%d\n",
 			drv_data->res.start, shbuf_soccp_va, drv_data->size, ret);
+	}
 
 	return ret;
 }
@@ -1466,7 +1498,24 @@ static int _alloc_mem_dynamic(struct hw_fence_driver_data *drv_data)
 	return 0;
 }
 
-/* Allocates carved-out mapped memory */
+/* Release the SOCCP mapping before returning its backing memory. */
+void hw_fence_utils_release_mem(struct hw_fence_driver_data *drv_data)
+{
+	if (drv_data->soccp_domain &&
+	    iommu_unmap(drv_data->soccp_domain, drv_data->soccp_iova, drv_data->size) !=
+		    drv_data->size) {
+		/* Retain pages that firmware may still access through the remaining mapping. */
+		dev_err(drv_data->dev, "incomplete SOCCP unmap at %#lx\n", drv_data->soccp_iova);
+		return;
+	}
+	drv_data->soccp_domain = NULL;
+	if (drv_data->uses_dynamic_allocation && drv_data->io_mem_base)
+		free_pages_exact(drv_data->io_mem_base, drv_data->size);
+	else if (drv_data->has_soccp && drv_data->io_mem_base)
+		memunmap(drv_data->io_mem_base);
+	drv_data->io_mem_base = NULL;
+}
+
 int hw_fence_utils_alloc_mem(struct hw_fence_driver_data *drv_data)
 {
 	struct device_node *node = drv_data->dev->of_node;
@@ -1474,7 +1523,7 @@ int hw_fence_utils_alloc_mem(struct hw_fence_driver_data *drv_data)
 	const char *compat = "qcom,msm-hw-fence-mem";
 	int ret;
 
-	node_compat = of_find_compatible_node(node, NULL, compat);
+	node_compat = of_find_compatible_node(of_node_get(node), NULL, compat);
 	if (!node_compat && !drv_data->has_soccp) {
 		HWFNC_ERR("Failed to find dev node with compat:%s\n", compat);
 		return -EINVAL;
@@ -1487,14 +1536,15 @@ int hw_fence_utils_alloc_mem(struct hw_fence_driver_data *drv_data)
 
 	if (ret) {
 		HWFNC_ERR("failed to allocate static or dynamic memory ret:%d\n", ret);
-		return ret;
+		goto out;
 	}
 
 	drv_data->size = resource_size(&drv_data->res);
 	if (drv_data->size < drv_data->used_mem_size) {
 		HWFNC_ERR("0x%lx size of carved-out memory region less than required size:0x%x\n",
 			drv_data->size, drv_data->used_mem_size);
-		return -ENOMEM;
+		ret = -ENOMEM;
+		goto out;
 	}
 
 	if (!drv_data->drv_id)
@@ -1509,7 +1559,7 @@ int hw_fence_utils_alloc_mem(struct hw_fence_driver_data *drv_data)
 
 	/* primary vm is responsible for sharing memory with soccp */
 	if (drv_data->drv_id)
-		return 0;
+		goto out;
 
 	if (drv_data->has_soccp)
 		ret = _init_soccp_mem(drv_data);
@@ -1521,10 +1571,12 @@ int hw_fence_utils_alloc_mem(struct hw_fence_driver_data *drv_data)
 			drv_data->has_soccp ? "soccp" : "vm", drv_data->io_mem_base,
 			drv_data->res.start, drv_data->size, drv_data->res.name);
 
+out:
+	of_node_put(node_compat);
 	return ret;
 }
 
-char *_get_mem_reserve_type(enum hw_fence_mem_reserve type)
+static const char *_get_mem_reserve_type(enum hw_fence_mem_reserve type)
 {
 	switch (type) {
 	case HW_FENCE_MEM_RESERVE_CTRL_QUEUE:
@@ -1946,6 +1998,10 @@ int hw_fence_utils_parse_dt_props(struct hw_fence_driver_data *drv_data)
 #if (IS_ENABLED(CONFIG_QCOM_Q6V5_PAS_SOCCP_V1))
 	drv_data->is_soccp_v1 = true;
 #endif /* IS_ENABLED(CONFIG_QCOM_Q6V5_PAS_SOCCP_V1) */
+#ifdef HW_FENCE_CANOE_SOCCP
+	if (!drv_data->has_soccp || drv_data->drv_id || drv_data->is_soccp_v1)
+		return -EOPNOTSUPP;
+#endif
 
 	ret = of_property_read_u32(drv_data->dev->of_node, "qcom,hw-fence-table-entries", &val);
 	if (ret || !val) {

@@ -7,6 +7,9 @@ ccflags-y += -I$(src)/../sync_fence/include/uapi -I$(src)/../config
 ccflags-y += -I$(src)/../../synx-kernel/msm/synx
 ccflags-y += -I$(src)/../../synx-kernel/include/uapi/synx
 ccflags-y += -I$(src)/../../synx-kernel/include/uapi/synx/media
+ifneq ($(filter y m,$(CONFIG_QCOM_CANOE_SOCCP)),)
+ccflags-y += -DHW_FENCE_CANOE_SOCCP
+endif
 ccflags-y += -DCONFIG_QTI_HW_FENCE=1
 ccflags-y += -DCONFIG_QTI_HW_FENCE_USE_SYNX=1
 ccflags-y += -DCONFIG_QTI_ENABLE_HW_FENCE_DEFAULT=1

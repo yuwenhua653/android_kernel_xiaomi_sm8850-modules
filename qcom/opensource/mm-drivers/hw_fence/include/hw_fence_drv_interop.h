@@ -9,7 +9,7 @@
 #include <synx_api.h>
 
 extern struct hw_fence_driver_data *hw_fence_drv_data;
-extern struct synx_hwfence_interops synx_interops;
+void *hw_fence_interop_get_synx_fence(u32 handle);
 
 /**
  * hw_fence_interop_add_cb() - if Synx is enabled, adds callback without calling enable_signaling;

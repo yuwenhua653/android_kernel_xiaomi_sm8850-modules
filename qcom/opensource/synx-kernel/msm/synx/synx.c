@@ -10,6 +10,7 @@
 #include <linux/fs.h>
 #include <linux/module.h>
 #include <linux/poll.h>
+#include <linux/platform_device.h>
 #include <linux/random.h>
 #include <linux/remoteproc/qcom_rproc.h>
 #include <linux/slab.h>
@@ -26,7 +27,7 @@
 #include "synx_interop.h"
 #include "synx_ioctl.h"
 
-static bool synx_nosupport_flag;
+bool synx_service_ready;
 
 struct synx_hwfence_interops hwfence_shared_ops = { NULL };
 struct synx_hwfence_interops synx_shared_ops = { NULL };
@@ -2876,8 +2877,8 @@ struct synx_session *synx_internal_initialize(
 		params->id >= SYNX_CLIENT_END)
 		return ERR_PTR(-SYNX_NOSUPPORT);
 
-	if (!synx_dev)
-		return ERR_PTR(-SYNX_INVALID);
+	if (!smp_load_acquire(&synx_service_ready))
+		return ERR_PTR(-EPROBE_DEFER);
 
 	client = vzalloc(sizeof(*client));
 	if (IS_ERR_OR_NULL(client)) {
@@ -3001,6 +3002,12 @@ int synx_deregister_ops(
 	const struct synx_register_params *params)
 {
 	struct synx_registered_ops *client_ops;
+
+	if (!smp_load_acquire(&synx_service_ready))
+		return -EPROBE_DEFER;
+
+	if (!smp_load_acquire(&synx_service_ready))
+		return -EPROBE_DEFER;
 
 	if (IS_ERR_OR_NULL(params) || params->name ||
 		!synx_util_is_valid_bind_type(params->type)) {
@@ -3392,13 +3399,17 @@ static int synx_dt_get_array(void)
 		goto out;
 	}
 
-	for (int i = 0; i < elems; i++) {
+	/* msm-id contains (SoC, revision) pairs. */
+	if (elems % 2) {
+		ret = -EINVAL;
+		goto out;
+	}
+	for (int i = 0; i < elems; i += 2) {
 		switch (arr[i]) {
 		case QCOM_ID_RAVELINP:
 		case QCOM_ID_RAVELIN:
 		case QCOM_ID_BOURTZI:
 		case QCOM_ID_BOURTZIP:
-			synx_nosupport_flag = true;
 			ret = -EOPNOTSUPP;
 			goto out;
 		default:
@@ -3412,168 +3423,184 @@ out:
 	return ret;
 }
 
-static int __init synx_init(void)
+static int synx_start(void)
 {
-	int rc, ret;
+	struct device *dev;
+	int rc;
 
-	ret = synx_dt_get_array();
-
-	if (ret == -EOPNOTSUPP) {
-		dprintk(SYNX_ERR, "Driver is not supported\n");
-		return 0;
-	}
-
-	dprintk(SYNX_INFO, "device initialization start\n");
-
+	rc = synx_dt_get_array();
+	if (rc)
+		return rc;
 	synx_dev = kzalloc(sizeof(*synx_dev), GFP_KERNEL);
-	if (IS_ERR_OR_NULL(synx_dev)) {
-		dprintk(SYNX_ERR, "synx_dev allocation failed\n");
-		return -SYNX_NOMEM;
+	if (!synx_dev)
+		return -ENOMEM;
+	synx_dev->native = vzalloc(sizeof(*synx_dev->native));
+	if (!synx_dev->native) {
+		rc = -ENOMEM;
+		goto free_dev;
 	}
-
-	rc = alloc_chrdev_region(&synx_dev->dev, 0, 1, SYNX_DEVICE_NAME);
-	if (rc < 0) {
-		dprintk(SYNX_ERR, "region allocation failed\n");
-		goto alloc_fail;
-	}
-
-	cdev_init(&synx_dev->cdev, &synx_fops);
-	synx_dev->cdev.owner = THIS_MODULE;
-	rc = cdev_add(&synx_dev->cdev, synx_dev->dev, 1);
-	if (rc < 0) {
-		dprintk(SYNX_ERR, "device registation failed\n");
-		goto reg_fail;
-	}
-
-#if (KERNEL_VERSION(6, 4, 0) <= LINUX_VERSION_CODE)
-	synx_dev->class = class_create("SYNX_DEVICE_NAME");
-#else
-	synx_dev->class = class_create(THIS_MODULE, "SYNX_DEVICE_NAME");
-#endif
-
-	if (IS_ERR(synx_dev->class)) {
-		rc = PTR_ERR(synx_dev->class);
-		goto err_class_create;
-	}
-	device_create(synx_dev->class, NULL, synx_dev->dev,
-		NULL, SYNX_DEVICE_NAME);
-
+	mutex_init(&synx_dev->vtbl_lock);
+	mutex_init(&synx_dev->error_lock);
+	INIT_LIST_HEAD(&synx_dev->error_list);
+	synx_local_mem_init();
 	synx_dev->wq_cb = alloc_workqueue(SYNX_WQ_CB_NAME,
 		WQ_HIGHPRI | WQ_UNBOUND, SYNX_WQ_CB_THREADS);
 	synx_dev->wq_cleanup = alloc_workqueue(SYNX_WQ_CLEANUP_NAME,
 		WQ_HIGHPRI | WQ_UNBOUND, SYNX_WQ_CLEANUP_THREADS);
 	if (!synx_dev->wq_cb || !synx_dev->wq_cleanup) {
-		dprintk(SYNX_ERR,
-			"high priority work queue creation failed\n");
-		rc = -SYNX_INVALID;
-		goto fail;
+		rc = -ENOMEM;
+		goto destroy_queues;
 	}
 
-	synx_dev->native = vzalloc(sizeof(*synx_dev->native));
-	if (IS_ERR_OR_NULL(synx_dev->native))
-		goto fail;
-
-	mutex_init(&synx_dev->vtbl_lock);
-	mutex_init(&synx_dev->error_lock);
-	INIT_LIST_HEAD(&synx_dev->error_list);
+	rc = synx_global_mem_init();
+	if (rc)
+		goto destroy_queues;
+	rc = synx_internal_init_ops(&synx_internal_ops);
+	if (rc)
+		goto free_hwlock;
+	rc = synx_hwfence_init_ops(&synx_hwfence_ops);
+	if (!rc) {
+		synx_shared_ops.share_handle_status = synx_internal_share_handle_status;
+		synx_shared_ops.get_fence = synx_internal_get_dma_fence;
+		synx_shared_ops.notify_recover = synx_internal_notify_recover;
+		synx_shared_ops.signal_fence = synx_internal_signal_fence;
+		synx_shared_ops.dma_add_cb_no_enable_sig = synx_dma_add_cb_no_enable_sig;
+		rc = synx_hwfence_init_interops(&synx_shared_ops, &hwfence_shared_ops);
+	}
+#if IS_ENABLED(CONFIG_QTI_HW_FENCE)
+	if (rc)
+		goto free_hwlock;
+#endif
+	synx_dev->cdsp_ssr.nb.notifier_call = synx_cdsp_restart_notifier;
+	synx_dev->cdsp_ssr.handle = qcom_register_ssr_notifier("cdsp", &synx_dev->cdsp_ssr.nb);
+	if (IS_ERR_OR_NULL(synx_dev->cdsp_ssr.handle)) {
+		rc = synx_dev->cdsp_ssr.handle ? PTR_ERR(synx_dev->cdsp_ssr.handle) : -ENODEV;
+		goto remove_interops;
+	}
+	rc = register_pm_notifier(&qcom_synx_notif_block);
+	if (rc)
+		goto remove_ssr;
+	rc = ipclite_register_client(synx_ipc_callback, NULL);
+	if (rc)
+		goto remove_pm;
+	rc = alloc_chrdev_region(&synx_dev->dev, 0, 1, SYNX_DEVICE_NAME);
+	if (rc)
+		goto remove_client;
+#if (KERNEL_VERSION(6, 4, 0) <= LINUX_VERSION_CODE)
+	synx_dev->class = class_create("SYNX_DEVICE_NAME");
+#else
+	synx_dev->class = class_create(THIS_MODULE, "SYNX_DEVICE_NAME");
+#endif
+	if (IS_ERR(synx_dev->class)) {
+		rc = PTR_ERR(synx_dev->class);
+		goto free_chrdev;
+	}
+	cdev_init(&synx_dev->cdev, &synx_fops);
+	synx_dev->cdev.owner = THIS_MODULE;
+	rc = cdev_add(&synx_dev->cdev, synx_dev->dev, 1);
+	if (rc)
+		goto destroy_class;
+	dev = device_create(synx_dev->class, NULL, synx_dev->dev, NULL, SYNX_DEVICE_NAME);
+	if (IS_ERR(dev)) {
+		rc = PTR_ERR(dev);
+		goto delete_cdev;
+	}
 #if IS_ENABLED(CONFIG_DEBUG_FS)
 	synx_dev->debugfs_root = synx_init_debugfs_dir(synx_dev);
 #endif
-	rc = synx_global_mem_init();
-	if (rc) {
-		dprintk(SYNX_ERR, "shared mem init failed, err=%d\n", rc);
-		goto err;
-	}
-
-	synx_dev->cdsp_ssr.ssrcnt = 0;
-	synx_dev->cdsp_ssr.nb.notifier_call = synx_cdsp_restart_notifier;
-	synx_dev->cdsp_ssr.handle =
-		qcom_register_ssr_notifier("cdsp", &synx_dev->cdsp_ssr.nb);
-	if (synx_dev->cdsp_ssr.handle == NULL) {
-		dprintk(SYNX_ERR, "SSR registration failed\n");
-		goto err;
-	}
-
-	rc = synx_internal_init_ops(&synx_internal_ops);
-	if (rc) {
-		dprintk(SYNX_ERR, "synx_ops init failed, err=%d\n", rc);
-		goto err;
-	}
-
-	rc = synx_hwfence_init_ops(&synx_hwfence_ops);
-	if (rc)
-		dprintk(SYNX_DBG, "hwfence is not supported through synx api, err=%d\n", rc);
-
-	synx_shared_ops.share_handle_status = synx_internal_share_handle_status;
-	synx_shared_ops.get_fence = synx_internal_get_dma_fence;
-	synx_shared_ops.notify_recover = synx_internal_notify_recover;
-	synx_shared_ops.signal_fence = synx_internal_signal_fence;
-	synx_shared_ops.dma_add_cb_no_enable_sig = synx_dma_add_cb_no_enable_sig;
-	rc  = synx_hwfence_init_interops(&synx_shared_ops, &hwfence_shared_ops);
-	if (rc) {
-		dprintk(SYNX_ERR, "Hw fence inter-op mapping failed, err %d\n", rc);
-	}
-
-	ipclite_register_client(synx_ipc_callback, NULL);
-	synx_local_mem_init();
-
-	rc = register_pm_notifier(&qcom_synx_notif_block);
-	if (rc) {
-		dprintk(SYNX_ERR, "SYNX pm registration failed, err %d\n", rc);
-		goto err;
-	}
-
-	dprintk(SYNX_INFO, "device initialization success\n");
-
+	smp_store_release(&synx_service_ready, true);
 	return 0;
 
-err:
-	vfree(synx_dev->native);
-fail:
-	device_destroy(synx_dev->class, synx_dev->dev);
-	class_destroy(synx_dev->class);
-err_class_create:
+delete_cdev:
 	cdev_del(&synx_dev->cdev);
-reg_fail:
+destroy_class:
+	class_destroy(synx_dev->class);
+free_chrdev:
 	unregister_chrdev_region(synx_dev->dev, 1);
-alloc_fail:
+remove_client:
+	ipclite_unregister_client(synx_ipc_callback);
+remove_pm:
+	unregister_pm_notifier(&qcom_synx_notif_block);
+remove_ssr:
+	qcom_unregister_ssr_notifier(synx_dev->cdsp_ssr.handle, &synx_dev->cdsp_ssr.nb);
+remove_interops:
+	synx_hwfence_remove_interops();
+free_hwlock:
+	if (synx_dev->wq_cb)
+		flush_workqueue(synx_dev->wq_cb);
+	if (synx_dev->wq_cleanup)
+		flush_workqueue(synx_dev->wq_cleanup);
+	synx_global_free_synx_hwlock();
+destroy_queues:
+	if (synx_dev->wq_cb)
+		destroy_workqueue(synx_dev->wq_cb);
+	if (synx_dev->wq_cleanup)
+		destroy_workqueue(synx_dev->wq_cleanup);
+	vfree(synx_dev->native);
+free_dev:
 	kfree(synx_dev);
 	synx_dev = NULL;
 	return rc;
 }
 
-static void __exit synx_exit(void)
+static void synx_stop(void)
 {
-	struct error_node *err_node, *err_node_tmp;
+	struct error_node *err_node, *tmp;
 
-	if (synx_nosupport_flag) {
-		dprintk(SYNX_ERR, "Driver is not supported\n");
+	if (!synx_dev)
 		return;
-	}
-
-	flush_workqueue(synx_dev->wq_cb);
-	flush_workqueue(synx_dev->wq_cleanup);
+	smp_store_release(&synx_service_ready, false);
 	device_destroy(synx_dev->class, synx_dev->dev);
-	class_destroy(synx_dev->class);
 	cdev_del(&synx_dev->cdev);
+	class_destroy(synx_dev->class);
 	unregister_chrdev_region(synx_dev->dev, 1);
 	synx_remove_debugfs_dir(synx_dev);
-	/* release uncleared error nodes */
-	list_for_each_entry_safe(
-			err_node, err_node_tmp,
-			&synx_dev->error_list,
-			node) {
+	ipclite_unregister_client(synx_ipc_callback);
+	unregister_pm_notifier(&qcom_synx_notif_block);
+	qcom_unregister_ssr_notifier(synx_dev->cdsp_ssr.handle, &synx_dev->cdsp_ssr.nb);
+	synx_hwfence_remove_interops();
+	destroy_workqueue(synx_dev->wq_cb);
+	destroy_workqueue(synx_dev->wq_cleanup);
+	synx_global_free_synx_hwlock();
+	list_for_each_entry_safe(err_node, tmp, &synx_dev->error_list, node) {
 		list_del(&err_node->node);
 		kfree(err_node);
 	}
-	mutex_destroy(&synx_dev->vtbl_lock);
-	mutex_destroy(&synx_dev->error_lock);
 	vfree(synx_dev->native);
 	kfree(synx_dev);
+	synx_dev = NULL;
 }
 
+#if IS_ENABLED(CONFIG_QCOM_CANOE_SOCCP)
+static int synx_probe(struct platform_device *pdev)
+{
+	int ret = synx_start();
+
+	return ret ? dev_err_probe(&pdev->dev, ret, "SYNX shared service\n") : 0;
+}
+
+static void synx_remove(struct platform_device *pdev)
+{
+	synx_stop();
+}
+
+static struct platform_driver synx_driver = {
+	.probe = synx_probe,
+	.remove = synx_remove,
+	.driver = { .name = "ipclite-synx", .suppress_bind_attrs = true },
+};
+module_platform_driver(synx_driver);
+MODULE_ALIAS("platform:ipclite-synx");
+#else
+static int __init synx_init(void)
+{
+	int ret = synx_start();
+
+	return ret == -EOPNOTSUPP ? 0 : ret;
+}
 module_init(synx_init);
-module_exit(synx_exit);
+module_exit(synx_stop);
+#endif
 
 MODULE_DESCRIPTION("Global Synx Driver");
 MODULE_LICENSE("GPL v2");

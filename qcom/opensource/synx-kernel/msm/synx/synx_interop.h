@@ -62,7 +62,9 @@ struct synx_hwfence_interops {
  */
 int synx_hwfence_init_interops(struct synx_hwfence_interops *synx_ops,
 	struct synx_hwfence_interops *hwfence_ops);
+void synx_hwfence_remove_interops(void);
 #else
+static inline void synx_hwfence_remove_interops(void) { }
 
 static inline int synx_hwfence_init_interops(struct synx_hwfence_interops *synx_ops,
 	struct synx_hwfence_interops *hwfence_ops)

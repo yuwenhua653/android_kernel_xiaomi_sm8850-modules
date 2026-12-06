@@ -116,6 +116,7 @@ void hw_fence_utils_process_signaled_clients_mask(struct hw_fence_driver_data *d
  * Returns zero if success, otherwise returns negative error code.
  */
 int hw_fence_utils_alloc_mem(struct hw_fence_driver_data *hw_fence_drv_data);
+void hw_fence_utils_release_mem(struct hw_fence_driver_data *drv_data);
 
 /**
  * hw_fence_utils_reserve_mem() - Reserves memory from the carved-out memory pool.
