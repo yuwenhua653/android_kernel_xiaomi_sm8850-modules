@@ -24,7 +24,6 @@
 #define IPA_RAMDUMP_MAGIC 0x495041 /* IPA in ASCII */
 #define IPA_RAMDUMP_VERSION 0
 #define TIMEOUT_SAVE_DUMP_MS 30000
-#define IPC_LOG_MAX_CONTEXT_NAME_LEN 32
 
 #define MAX_NUM_OF_SS           10
 #define MAX_REGION_NAME_LENGTH  16
@@ -84,95 +83,6 @@ enum ipa_host_dump_type {
 	IPA_HOST_DUMP_MAX = 4
 };
 
-/** Structures pertaining to ipc logs, and to make the SMC call
- * figure out if minidump enabled or not
- */
-
-/* Structs storing ipc logs */
-struct ipc_log_page_header {
-	uint32_t magic;
-	uint32_t nmagic;
-	uint32_t page_num;
-	uint16_t read_offset;
-	uint16_t write_offset;
-	uint64_t log_id;
-	uint64_t start_time;
-	uint64_t end_time;
-	int64_t ctx_offset;
-
-	/* add local data structures after this point */
-	struct list_head list;
-	uint16_t nd_read_offset;
-};
-
-/**
- * struct ipc_log_page - Individual log page
- *
- * @hdr: Log page header
- * @data: Log data
- *
- * Each log consists of 1 to N log pages.  Data size is adjusted to always fit
- * the structure into a single kernel page.
- */
-struct ipc_log_page {
-	struct ipc_log_page_header hdr;
-	char data[PAGE_SIZE - sizeof(struct ipc_log_page_header)];
-};
-
-/**
- * struct ipc_log_context - main logging context
- *
- * @magic:  Magic number (used for log extraction)
- * @nmagic:  Inverse of magic number (used for log extraction)
- * @version:  IPC Logging version of log format
- * @user_version:  Version number for user-defined messages
- * @header_size:  Size of the log header which is used to determine the offset
- *                of ipc_log_page::data
- * @log_id:  Log ID (assigned when log is created)
- * @name:  Name of the log used to uniquely identify the log during extraction
- *
- * @list:  List of log contexts (struct ipc_log_context)
- * @page_list:  List of log pages (struct ipc_log_page)
- * @first_page:  First page in list of logging pages
- * @last_page:  Last page in list of logging pages
- * @write_page:  Current write page
- * @read_page:  Current read page (for internal reads)
- * @nd_read_page:  Current debugfs extraction page (non-destructive)
- *
- * @write_avail:  Number of bytes available to write in all pages
- * @dent:  Debugfs node for run-time log extraction
- * @dfunc_info_list:  List of deserialization functions
- * @context_lock_lhb1:  Lock for entire structure
- * @read_avail:  Completed when new data is added to the log
- */
-struct ipc_log_context {
-	uint32_t magic;
-	uint32_t nmagic;
-	uint32_t version;
-	uint16_t user_version;
-	uint16_t header_size;
-	uint64_t log_id;
-	char name[IPC_LOG_MAX_CONTEXT_NAME_LEN];
-
-	/* add local data structures after this point */
-	struct list_head list;
-	struct list_head page_list;
-	struct ipc_log_page *first_page;
-	struct ipc_log_page *last_page;
-	struct ipc_log_page *write_page;
-	struct ipc_log_page *read_page;
-	struct ipc_log_page *nd_read_page;
-
-	uint32_t write_avail;
-	struct dentry *dent;
-	struct list_head dfunc_info_list;
-	spinlock_t context_lock_lhb1;
-	struct completion read_avail;
-	struct kref refcount;
-	bool destroyed;
-};
-
-
 /**
  * struct minidump_region - Minidump region
  * @name		: Name of the region to be dumped
@@ -224,8 +134,6 @@ struct minidump_global_toc {
 
 
 bool ipa_minidump_enabled(void);
-struct ipc_log_page *get_next_page(struct ipc_log_context *ilctxt,
-		struct ipc_log_page *cur_pg);
 int elf_ssr_driver_dump_retrieve_regions(
 	struct elf_ssr_driver_dump_entry *input_array,
 	size_t *num_entries_retrieved);
@@ -233,7 +141,7 @@ int ipa_retrieve_and_dump(void);
 int ipa_do_host_ramdump(
 	struct elf_ssr_driver_dump_entry *ssr_entry,
 	size_t num_entries_loaded);
-int ipa_ssr_driver_dump_init(void);
+void ipa_ssr_driver_dump_init(struct ipa3_context *ipa, struct gsi_ctx *gsi);
 int ipa_ssr_driver_dump_deinit(void);
 int get_ipc_and_dmesg_logs(void);
 int ipa_dmesg_logs_register_each_page(char *region_name);

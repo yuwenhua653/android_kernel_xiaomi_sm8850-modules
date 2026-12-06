@@ -15,14 +15,13 @@
 #define minidump_id 3
 
 
-static struct mutex region_list_mutex;
+static DEFINE_MUTEX(region_list_mutex);
 char *dmesg_buf[DMESG_BUF_CHUNKS];
 char *ipc_buf[IPC_BUF_CHUNKS];
 static struct elf_ssr_driver_dump_entry
 dump_entry_list[MAX_ELF_REGIONS];
 
 static size_t num_of_regions_registered;
-struct ipc_log_context *ipc_ctxt;
 
 
 static void ipa_host_ramdump_dev_release(struct device *dev)
@@ -82,24 +81,16 @@ stop:
  * the buffers we need to be dumped, so that they can be given to
  * the qcom_elf_dump API
  */
-int ipa_ssr_driver_dump_init(void)
+void ipa_ssr_driver_dump_init(struct ipa3_context *ipa, struct gsi_ctx *gsi)
 {
-	int i;
-	mutex_init(&region_list_mutex);
-	num_of_regions_registered = 0;
-	memset(dump_entry_list, 0, sizeof(dump_entry_list));
-	for (i = 0; i < DMESG_BUF_CHUNKS; i++)
-		dmesg_buf[i] = NULL;
-	for (i = 0; i < IPC_BUF_CHUNKS; i++)
-		ipc_buf[i] = NULL;
-
-	return 0;
+	ipa_ssr_driver_dump_register_region("ipa_ctx", ipa, sizeof(*ipa));
+	if (gsi)
+		ipa_ssr_driver_dump_register_region("gsi_ctx", gsi, sizeof(*gsi));
 }
 
 int ipa_ssr_driver_dump_deinit(void)
 {
 	int i;
-	mutex_destroy(&region_list_mutex);
 	for (i = 0; i < DMESG_BUF_CHUNKS; i++)
 		kfree(dmesg_buf[i]);
 	for (i = 0; i < IPC_BUF_CHUNKS; i++)
@@ -144,7 +135,11 @@ int ipa_ipc_logs_register_each_page(char *region_name)
 	struct elf_ssr_driver_dump_entry *entry;
 	int total_size = IPC_BUF_SIZE;
 	int entry_num = 1;
-	int len_out = 0;
+	int len_out;
+	void *logbuf = ipa3_get_ipc_logbuf();
+
+	if (!logbuf)
+		return 0;
 
 	do {
 		mutex_lock(&region_list_mutex);
@@ -159,8 +154,12 @@ int ipa_ipc_logs_register_each_page(char *region_name)
 		if (!ipc_buf[entry_num - 1])
 			ipc_buf[entry_num - 1] = kmalloc(IPA_ELF_CHUNK_SIZE, GFP_KERNEL);
 		if (ipc_buf[entry_num - 1]) {
-			len_out = ipc_log_extract(ipc_ctxt, ipc_buf[entry_num - 1],
-			IPA_ELF_CHUNK_SIZE);
+			len_out = ipc_log_extract(logbuf, ipc_buf[entry_num - 1],
+						  IPA_ELF_CHUNK_SIZE);
+			if (len_out <= 0 || len_out > IPA_ELF_CHUNK_SIZE) {
+				mutex_unlock(&region_list_mutex);
+				return len_out > IPA_ELF_CHUNK_SIZE ? -EOVERFLOW : len_out;
+			}
 			entry->buffer_pointer = ipc_buf[entry_num - 1];
 			entry->buffer_size = len_out;
 			strscpy(entry->region_name, region_name, sizeof(entry->region_name));
@@ -263,10 +262,6 @@ int ipa_ssr_driver_dump_register_region(char *region_name,
 	if (!region_buffer || !region_name) {
 		IPAERR("null region pointer or region_name");
 		return -EFAULT;
-	}
-	if (strcmp("ipc_logs", region_name) == 0) {
-		ipc_ctxt = (struct ipc_log_context *)region_buffer;
-		return 0;
 	}
 	mutex_lock(&region_list_mutex);
 

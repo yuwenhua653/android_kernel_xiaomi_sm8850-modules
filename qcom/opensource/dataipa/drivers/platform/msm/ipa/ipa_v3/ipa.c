@@ -8734,6 +8734,8 @@ static int ipa3_post_init(const struct ipa3_plat_drv_res *resource_p,
 	else
 		IPADBG_BOOTUP(":mpm init init ok\n");
 
+	ipa_ssr_driver_dump_init(ipa3_ctx, gsi_ctx);
+
 	mutex_lock(&ipa3_ctx->lock);
 	ipa3_ctx->ipa_initialization_complete = true;
 	mutex_unlock(&ipa3_ctx->lock);
@@ -8751,15 +8753,9 @@ static int ipa3_post_init(const struct ipa3_plat_drv_res *resource_p,
 	if (ipa3_ctx->gsi_msi_addr)
 		ipa_gsi_map_unmap_gsi_msi_addr(true);
 
-	if(!ipa_tlpd_stats_init())
-		IPAERR_BOOTUP("Fail to init tlpd ipa lnx module");
-
-	ipa_ssr_driver_dump_init();
-	ipa_ssr_driver_dump_register_region("ipa_ctx", ipa3_ctx,
-	 sizeof(struct ipa3_context));
-	ipa_ssr_driver_dump_register_region("ipc_logs", ipa3_ctx->logbuf,
-	((struct ipc_log_context *)(ipa3_ctx->logbuf))->write_avail);
-	ipa_ssr_driver_dump_register_region("gsi_ctx", gsi_ctx, sizeof(struct gsi_ctx));
+	result = ipa_tlpd_stats_init();
+	if (result)
+		IPAERR_BOOTUP("TLPD stats init failed: %d\n", result);
 
 #ifdef CONFIG_IPA_RTP
 	if (ipa3_ctx->platform_type == IPA_PLAT_TYPE_XR) {
