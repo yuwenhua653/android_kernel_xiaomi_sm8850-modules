@@ -63,4 +63,6 @@ void cam_hw_cdm_dump_core_debug_registers(
 	struct cam_hw_info *cdm_hw, bool pause_core);
 int cam_cdm_util_cpas_start(struct cam_hw_info *cdm_hw);
 
+void cam_hw_cdm_dump_scratch_registors(struct cam_hw_info *cdm_hw);
+
 #endif /* _CAM_CDM_CORE_COMMON_H_ */

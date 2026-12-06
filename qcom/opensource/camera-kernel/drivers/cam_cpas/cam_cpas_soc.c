@@ -10,6 +10,9 @@
 #include <linux/kernel.h>
 #include <linux/platform_device.h>
 #include <linux/slab.h>
+#if IS_ENABLED(CONFIG_SPECTRA_USE_RPMH_DRV_API)
+#include <soc/qcom/rpmh.h>
+#endif
 
 #include <dt-bindings/msm-camera.h>
 
@@ -25,6 +28,109 @@ static uint cpas_dump;
 module_param(cpas_dump, uint, 0644);
 
 #define CAM_ICP_CLK_NAME "cam_icp_clk"
+
+#if IS_ENABLED(CONFIG_SPECTRA_USE_RPMH_DRV_API)
+#define CAM_RSC_DRV_IDENTIFIER "cam_rsc"
+
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 18, 0) && IS_ENABLED(CONFIG_TARGET_PRODUCT_MYRON)
+static void cam_cpas_put_rsc(void *dev)
+{
+	put_device(dev);
+}
+#endif
+
+static const struct device *cam_cpas_get_rsc_dev_for_drv(struct device *consumer, uint32_t index)
+{
+	const struct device *rsc_dev;
+
+	rsc_dev = rpmh_get_device(CAM_RSC_DRV_IDENTIFIER, index);
+	if (IS_ERR(rsc_dev))
+		return rsc_dev;
+	if (!rsc_dev)
+		return ERR_PTR(-ENODEV);
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 18, 0) && IS_ENABLED(CONFIG_TARGET_PRODUCT_MYRON)
+	if (devm_add_action_or_reset(consumer, cam_cpas_put_rsc, (void *)rsc_dev))
+		return ERR_PTR(-ENOMEM);
+#endif
+
+	return rsc_dev;
+}
+
+int cam_cpas_start_drv_for_dev(const struct device *dev)
+{
+	int rc = 0;
+
+	if (!dev) {
+		CAM_ERR(CAM_CPAS, "Invalid dev for DRV enable");
+		return -EINVAL;
+	}
+
+	rc = rpmh_drv_start(dev);
+	if (rc) {
+		CAM_ERR(CAM_CPAS, "[%s] Failed in DRV start", dev_name(dev));
+		return rc;
+	}
+
+	return rc;
+}
+
+int cam_cpas_stop_drv_for_dev(const struct device *dev)
+{
+	int rc = 0;
+
+	if (!dev) {
+		CAM_ERR(CAM_CPAS, "Invalid dev for DRV disable");
+		return -EINVAL;
+	}
+
+	rc = rpmh_drv_stop(dev);
+	if (rc) {
+		CAM_ERR(CAM_CPAS, "[%s] Failed in DRV stop", dev_name(dev));
+		return rc;
+	}
+
+	return rc;
+}
+
+int cam_cpas_drv_channel_switch_for_dev(const struct device *dev)
+{
+	int rc = 0;
+
+	if (!dev) {
+		CAM_ERR(CAM_CPAS, "Invalid dev for DRV channel switch");
+		return -EINVAL;
+	}
+
+	rc = rpmh_write_sleep_and_wake_no_child(dev);
+	if (rc) {
+		CAM_ERR(CAM_CPAS, "[%s] Failed in DRV channel switch", dev_name(dev));
+		return rc;
+	}
+
+	return rc;
+}
+
+#else
+static const struct device *cam_cpas_get_rsc_dev_for_drv(struct device *consumer, uint32_t index)
+{
+	return NULL;
+}
+
+int cam_cpas_start_drv_for_dev(const struct device *dev)
+{
+	return 0;
+}
+
+int cam_cpas_stop_drv_for_dev(const struct device *dev)
+{
+	return 0;
+}
+
+int cam_cpas_drv_channel_switch_for_dev(const struct device *dev)
+{
+	return 0;
+}
+#endif
 
 void cam_cpas_dump_tree_vote_info(struct cam_hw_info *cpas_hw,
 	const struct cam_cpas_tree_node *tree_node,
@@ -367,7 +473,7 @@ static int cam_cpas_update_camnoc_node(struct cam_cpas *cpas_core,
 	return 0;
 }
 
-static int cam_cpas_parse_mnoc_node(struct cam_cpas *cpas_core,
+static int cam_cpas_parse_mnoc_node(struct device *dev, struct cam_cpas *cpas_core,
 	struct cam_cpas_private_soc *soc_private, struct cam_cpas_tree_node *curr_node_ptr,
 	struct device_node *mnoc_node, int *mnoc_idx)
 {
@@ -479,12 +585,13 @@ static int cam_cpas_parse_mnoc_node(struct cam_cpas *cpas_core,
 				curr_axi_port->curr_bw.vote_type = CAM_CPAS_VOTE_TYPE_DRV;
 				curr_axi_port->applied_bw.vote_type = CAM_CPAS_VOTE_TYPE_DRV;
 				curr_axi_port->cam_rsc_dev =
-					cam_cpas_get_rsc_dev_for_drv(i - CAM_CPAS_PORT_DRV_0);
-				if (!curr_axi_port->cam_rsc_dev) {
+					cam_cpas_get_rsc_dev_for_drv(dev, i - CAM_CPAS_PORT_DRV_0);
+				if (IS_ERR_OR_NULL(curr_axi_port->cam_rsc_dev)) {
 					CAM_ERR(CAM_CPAS,
 						"Port[%s][%d] Failed to get rsc device drv_idx:%d",
 						curr_axi_port->axi_port_name, *mnoc_idx, i);
-					rc = -ENODEV;
+					rc = curr_axi_port->cam_rsc_dev ?
+						PTR_ERR(curr_axi_port->cam_rsc_dev) : -ENODEV;
 					goto err;
 				}
 			}
@@ -540,7 +647,7 @@ err:
 	return rc;
 }
 
-static int cam_cpas_parse_node_tree(struct cam_cpas *cpas_core,
+static int cam_cpas_parse_node_tree(struct device *dev, struct cam_cpas *cpas_core,
 	struct device_node *of_node, struct cam_cpas_private_soc *soc_private)
 {
 	struct device_node *camera_bus_node;
@@ -703,7 +810,7 @@ static int cam_cpas_parse_node_tree(struct cam_cpas *cpas_core,
 
 			mnoc_node = of_get_child_by_name(curr_node, "qcom,axi-port-mnoc");
 			if (mnoc_node) {
-				rc = cam_cpas_parse_mnoc_node(cpas_core, soc_private, curr_node_ptr,
+				rc = cam_cpas_parse_mnoc_node(dev, cpas_core, soc_private, curr_node_ptr,
 					mnoc_node, &mnoc_idx);
 				if (rc) {
 					CAM_ERR(CAM_CPAS, "failed to parse mnoc node info rc=%d",
@@ -866,7 +973,7 @@ static int cam_cpas_parse_node_tree(struct cam_cpas *cpas_core,
 	return 0;
 }
 
-int cam_cpas_get_hw_features(struct platform_device *pdev,
+static int cam_cpas_get_hw_features(struct platform_device *pdev,
 	struct cam_cpas_private_soc *soc_private)
 {
 	struct device_node *of_node;
@@ -1328,7 +1435,7 @@ err:
 	return rc;
 }
 
-int cam_cpas_get_custom_dt_info(struct cam_hw_info *cpas_hw,
+static int cam_cpas_get_custom_dt_info(struct cam_hw_info *cpas_hw,
 	struct platform_device *pdev, struct cam_cpas_private_soc *soc_private)
 {
 	struct device_node *of_node;
@@ -1784,7 +1891,7 @@ parse_ahb_table:
 		soc_private->enable_cam_ddr_drv, soc_private->enable_cam_clk_drv,
 		cam_drv_en_mask_val);
 
-	rc = cam_cpas_parse_node_tree(cpas_core, of_node, soc_private);
+	rc = cam_cpas_parse_node_tree(&pdev->dev, cpas_core, of_node, soc_private);
 	if (rc) {
 		CAM_ERR(CAM_CPAS, "Node tree parsing failed rc: %d", rc);
 		goto cleanup_tree;

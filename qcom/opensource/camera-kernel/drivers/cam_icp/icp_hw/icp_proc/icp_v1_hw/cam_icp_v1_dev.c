@@ -9,6 +9,7 @@
 #include <linux/mod_devicetable.h>
 #include <linux/of_device.h>
 #include <linux/timer.h>
+#include "cam_icp_proc.h"
 #include "cam_icp_v1_core.h"
 #include "cam_io_util.h"
 #include "cam_hw.h"
@@ -63,7 +64,7 @@ static bool cam_icp_v1_cpas_cb(uint32_t client_handle, void *userdata,
 	return error_handled;
 }
 
-int cam_icp_v1_register_cpas(struct cam_hw_soc_info *soc_info,
+static int cam_icp_v1_register_cpas(struct cam_hw_soc_info *soc_info,
 	struct cam_icp_v1_device_core_info *core_info, uint32_t hw_idx)
 {
 	struct cam_cpas_register_params cpas_register_params;
@@ -245,7 +246,7 @@ static const struct component_ops cam_icp_v1_component_ops = {
 	.unbind = cam_icp_v1_component_unbind,
 };
 
-int cam_icp_v1_probe(struct platform_device *pdev)
+static int cam_icp_v1_probe(struct platform_device *pdev)
 {
 	int rc = 0;
 

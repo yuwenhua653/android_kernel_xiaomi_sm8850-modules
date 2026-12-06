@@ -30,10 +30,6 @@
 #include <smmu-proxy/linux/qti-smmu-proxy.h>
 #endif
 
-#if IS_REACHABLE(CONFIG_SPECTRA_DMA_MAP_ATTRS)
-#include <linux/qcom-dma-mapping.h>
-#endif
-
 #if LINUX_VERSION_CODE < KERNEL_VERSION(5, 10, 0)
 #include <linux/ion.h>
 #include <linux/msm_ion.h>
@@ -112,14 +108,6 @@ void cam_compat_dmabuf_unmap_attach(struct dma_buf_attachment *attach,
 	struct sg_table *table, enum dma_data_direction dma_dir);
 void cam_smmu_util_iommu_custom(struct device *dev,
 	dma_addr_t discard_start, size_t discard_length);
-
-const struct device *cam_cpas_get_rsc_dev_for_drv(uint32_t index);
-
-int cam_cpas_start_drv_for_dev(const struct device *dev);
-
-int cam_cpas_stop_drv_for_dev(const struct device *dev);
-
-int cam_cpas_drv_channel_switch_for_dev(const struct device *dev);
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 15, 0)
 int cam_req_mgr_ordered_list_cmp(void *priv,

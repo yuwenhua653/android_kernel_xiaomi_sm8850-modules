@@ -427,4 +427,7 @@ int cam_mem_mgr_dump_user(struct cam_dump_req_cmd *dump_req);
 void cam_mem_mgr_set_svm_heap_sizes(uint32_t device_heap_size,
 	uint32_t session_heap_size);
 #endif
+int cam_mem_mgr_alloc_presil_copy_buf(uint32_t presil_copy_buffer_len,
+	struct dma_buf **p_retrieve_buffer_dma_buf, uint32_t *p_buf_handle, uintptr_t *p_kvaddr);
+
 #endif /* _CAM_MEM_MGR_H_ */

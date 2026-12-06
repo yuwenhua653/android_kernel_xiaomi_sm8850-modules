@@ -6,6 +6,9 @@
 
 #include <linux/dma-mapping.h>
 #include <linux/dma-buf.h>
+#if IS_REACHABLE(CONFIG_SPECTRA_DMA_MAP_ATTRS)
+#include <linux/qcom-dma-mapping.h>
+#endif
 #include <linux/of_address.h>
 #include <linux/slab.h>
 #include <linux/of.h>
@@ -25,101 +28,6 @@
 #include "camera_main.h"
 #include "cam_eeprom_dev.h"
 #include "cam_eeprom_core.h"
-
-#if IS_ENABLED(CONFIG_SPECTRA_USE_RPMH_DRV_API)
-#include <soc/qcom/rpmh.h>
-
-#define CAM_RSC_DRV_IDENTIFIER "cam_rsc"
-
-const struct device *cam_cpas_get_rsc_dev_for_drv(uint32_t index)
-{
-	const struct device *rsc_dev;
-
-	rsc_dev = rpmh_get_device(CAM_RSC_DRV_IDENTIFIER, index);
-	if (!rsc_dev) {
-		CAM_ERR(CAM_CPAS, "Invalid dev for index: %u", index);
-		return NULL;
-	}
-
-	return rsc_dev;
-}
-
-int cam_cpas_start_drv_for_dev(const struct device *dev)
-{
-	int rc = 0;
-
-	if (!dev) {
-		CAM_ERR(CAM_CPAS, "Invalid dev for DRV enable");
-		return -EINVAL;
-	}
-
-	rc = rpmh_drv_start(dev);
-	if (rc) {
-		CAM_ERR(CAM_CPAS, "[%s] Failed in DRV start", dev_name(dev));
-		return rc;
-	}
-
-	return rc;
-}
-
-int cam_cpas_stop_drv_for_dev(const struct device *dev)
-{
-	int rc = 0;
-
-	if (!dev) {
-		CAM_ERR(CAM_CPAS, "Invalid dev for DRV disable");
-		return -EINVAL;
-	}
-
-	rc = rpmh_drv_stop(dev);
-	if (rc) {
-		CAM_ERR(CAM_CPAS, "[%s] Failed in DRV stop", dev_name(dev));
-		return rc;
-	}
-
-	return rc;
-}
-
-int cam_cpas_drv_channel_switch_for_dev(const struct device *dev)
-{
-	int rc = 0;
-
-	if (!dev) {
-		CAM_ERR(CAM_CPAS, "Invalid dev for DRV channel switch");
-		return -EINVAL;
-	}
-
-	rc = rpmh_write_sleep_and_wake_no_child(dev);
-	if (rc) {
-		CAM_ERR(CAM_CPAS, "[%s] Failed in DRV channel switch", dev_name(dev));
-		return rc;
-	}
-
-	return rc;
-}
-
-#else
-const struct device *cam_cpas_get_rsc_dev_for_drv(uint32_t index)
-{
-	return NULL;
-}
-
-int cam_cpas_start_drv_for_dev(const struct device *dev)
-
-{
-	return 0;
-}
-
-int cam_cpas_stop_drv_for_dev(const struct device *dev)
-{
-	return 0;
-}
-
-int cam_cpas_drv_channel_switch_for_dev(const struct device *dev)
-{
-	return 0;
-}
-#endif
 
 int cam_smmu_fetch_csf_version(struct cam_csf_version *csf_version)
 {

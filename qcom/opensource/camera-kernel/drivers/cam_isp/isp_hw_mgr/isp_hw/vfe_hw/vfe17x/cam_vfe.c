@@ -5,6 +5,7 @@
  */
 
 #include <linux/module.h>
+#include "cam_vfe.h"
 #if IS_ENABLED(CONFIG_ARCH_NAPALI)
 #include "cam_vfe170.h"
 #endif

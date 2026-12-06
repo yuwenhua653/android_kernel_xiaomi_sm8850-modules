@@ -373,7 +373,7 @@ static int cam_mem_trace_new_record_page(void)
 	return 0;
 }
 
-void cam_mem_trace_record_mass_mem(
+static void cam_mem_trace_record_mass_mem(
 	struct cam_mem_trace_header *trace_header)
 {
 	ktime_t now;

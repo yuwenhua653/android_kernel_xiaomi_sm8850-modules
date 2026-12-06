@@ -109,4 +109,6 @@ int cam_csiphy_dump_status_reg(struct csiphy_device *csiphy_dev);
  *
  */
 int cam_csiphy_util_update_aon_registration(uint32_t phy_idx, uint32_t aon_camera_id);
+void cam_csiphy_cphy_irq_disable(struct csiphy_device *csiphy_dev);
+
 #endif /* _CAM_CSIPHY_CORE_H_ */

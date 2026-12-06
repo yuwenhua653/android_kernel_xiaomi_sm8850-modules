@@ -8,6 +8,8 @@
 #include <linux/mod_devicetable.h>
 #include <linux/of_device.h>
 
+#include "cam_icp_proc.h"
+#include "cam_icp_v2_dev.h"
 #include "camera_main.h"
 #include "cam_debug_util.h"
 #include "cam_hw.h"

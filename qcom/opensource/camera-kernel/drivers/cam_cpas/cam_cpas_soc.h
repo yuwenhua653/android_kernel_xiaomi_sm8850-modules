@@ -353,4 +353,8 @@ int cam_cpas_soc_disable_resources(struct cam_hw_soc_info *soc_info,
 	bool disable_clocks, bool disable_irq);
 int cam_cpas_soc_disable_irq(struct cam_hw_soc_info *soc_info);
 int cam_cpas_vmrm_callback_handler(void *cb_data, void *msg, uint32_t size);
+int cam_cpas_start_drv_for_dev(const struct device *dev);
+int cam_cpas_stop_drv_for_dev(const struct device *dev);
+int cam_cpas_drv_channel_switch_for_dev(const struct device *dev);
+
 #endif /* _CAM_CPAS_SOC_H_ */
