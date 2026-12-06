@@ -384,3 +384,11 @@ CFLAGS_rotator/sde_rotator_sync.o += -include $(src)/config/canoe/msm_drm.h
 CFLAGS_rotator/sde_rotator_debug.o += -include $(src)/config/canoe/msm_drm.h
 CFLAGS_rotator/sde_rotator_r1_debug.o += -include $(src)/config/canoe/msm_drm.h
 CFLAGS_rotator/sde_rotator_r3_debug.o += -include $(src)/config/canoe/msm_drm.h
+
+# Internal DSI, writeback and CESTA for the ACK myron bring-up.
+ifeq ($(MYRON_PRIMARY_DISPLAY),y)
+ccflags-y += -DMYRON_PRIMARY_DISPLAY
+msm_drm-y += msm/myron_panel_trial.o
+msm_drm-y += msm/myron_system_heap.o
+msm_drm-y := $(filter-out hdcp/% msm/dp/% msm/sde_hdcp% msm/sde/sde_vm% msm/sde_rsc% rotator/%,$(msm_drm-y))
+endif

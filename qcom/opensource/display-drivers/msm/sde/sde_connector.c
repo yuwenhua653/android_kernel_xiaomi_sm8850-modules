@@ -1243,7 +1243,7 @@ static int _sde_connector_update_bl_scale(struct sde_connector *c_conn)
 	return rc;
 }
 
-void sde_connector_set_colorspace(struct sde_connector *c_conn)
+static void sde_connector_set_colorspace(struct sde_connector *c_conn)
 {
 	int rc = 0;
 
@@ -1556,7 +1556,7 @@ static bool sde_connector_power_on_off_frame(struct drm_connector *connector)
 	return false;
 }
 
-int sde_connector_check_update_vhm_cmd(struct drm_connector *connector)
+static int sde_connector_check_update_vhm_cmd(struct drm_connector *connector)
 {
 	struct sde_connector *c_conn;
 	struct sde_connector_state *c_state;
@@ -3677,6 +3677,12 @@ static int sde_connector_fill_modes(struct drm_connector *connector,
 		return 0;
 	}
 
+#ifdef MYRON_PRIMARY_DISPLAY
+	if (connector->connector_type == DRM_MODE_CONNECTOR_DSI)
+		pr_notice_ratelimited("MYRON23 DSI connected=%d modes=%d tgid=%d\n",
+			connector->status == connector_status_connected,
+			mode_count, task_tgid_nr(current));
+#endif
 	return mode_count;
 }
 

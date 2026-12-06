@@ -17,11 +17,12 @@
  * this program.  If not, see <http://www.gnu.org/licenses/>.
  */
 
+#if __has_include(<linux/qcom-dma-mapping.h>)
 #include <linux/qcom-dma-mapping.h>
+#endif
 #include <linux/spinlock.h>
 #include <linux/shmem_fs.h>
 #include <linux/dma-buf.h>
-#include <linux/pfn_t.h>
 #include <linux/version.h>
 #include <linux/vmalloc.h>
 #include <linux/module.h>
@@ -311,7 +312,7 @@ vm_fault_t msm_gem_fault(struct vm_fault *vmf)
 	VERB("Inserting %pK pfn %lx, pa %lx", (void *)vmf->address,
 			pfn, pfn << PAGE_SHIFT);
 
-	ret = vmf_insert_mixed(vma, vmf->address, __pfn_to_pfn_t(pfn, PFN_DEV));
+	ret = vmf_insert_mixed(vma, vmf->address, pfn);
 out_unlock:
 	mutex_unlock(&msm_obj->lock);
 out:
@@ -809,7 +810,7 @@ int msm_gem_madvise(struct drm_gem_object *obj, unsigned madv)
 
 	mutex_lock(&msm_obj->lock);
 
-	WARN_ON(!mutex_is_locked(&obj->dev->struct_mutex));
+	WARN_ON(!mutex_is_locked(msm_gem_lock(obj->dev)));
 
 	if (msm_obj->madv != __MSM_MADV_PURGED)
 		msm_obj->madv = madv;
@@ -1184,7 +1185,9 @@ int msm_gem_delayed_import(struct drm_gem_object *obj)
 	}
 
 	attach = obj->import_attach;
+#ifdef DMA_ATTR_DELAYED_UNMAP
 	attach->dma_map_attrs |= DMA_ATTR_DELAYED_UNMAP;
+#endif
 
 	/*
 	 * dma_buf_map_attachment will call dma_map_sg for ion buffer

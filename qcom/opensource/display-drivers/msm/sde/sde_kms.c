@@ -46,6 +46,9 @@
 #include "hdmi_drm.h"
 
 #include "sde_kms.h"
+#ifdef MYRON_PRIMARY_DISPLAY
+#include "myron_panel_trial.h"
+#endif
 #include "sde_core_irq.h"
 #include "sde_formats.h"
 #include "sde_hw_vbif.h"
@@ -67,9 +70,16 @@
 #else
 #include <linux/qcom_scm.h>
 #endif
+#ifdef MYRON_PRIMARY_DISPLAY
+#include <dt-bindings/firmware/qcom,scm.h>
+#define VMID_CP_PIXEL QCOM_SCM_VMID_CP_PIXEL
+#define VMID_CP_SEC_DISPLAY QCOM_SCM_VMID_CP_SEC_DISPLAY
+#define VMID_CP_CAMERA_PREVIEW QCOM_SCM_VMID_CP_CAMERA_PREVIEW
+#else
 #include <linux/qcom-iommu-util.h>
 #include "soc/qcom/secure_buffer.h"
 #include <linux/qtee_shmbridge.h>
+#endif
 #ifdef CONFIG_DRM_SDE_VM
 #include <linux/gunyah/gh_irq_lend.h>
 #endif
@@ -329,6 +339,9 @@ static int _sde_kms_secure_ctrl_xin_clients(struct sde_kms *sde_kms,
  */
 static int _sde_kms_scm_call(struct sde_kms *sde_kms, int vmid)
 {
+#ifdef MYRON_PRIMARY_DISPLAY
+	return -EOPNOTSUPP;
+#else
 	struct device dummy = {};
 	dma_addr_t dma_handle;
 	uint32_t num_sids;
@@ -409,6 +422,7 @@ map_error:
 		kfree(sec_sid);
 
 	return ret;
+#endif
 }
 
 static int _sde_kms_detach_all_cb(struct sde_kms *sde_kms, u32 vmid)
@@ -839,6 +853,11 @@ static int _sde_kms_release_shared_buffer(unsigned long mem_addr,
 		return -EINVAL;
 	}
 
+#ifdef MYRON_PRIMARY_DISPLAY
+	/* The emergency scanout domain retains its read-only pool mapping. */
+	if (mem_addr == 0xfc800000UL)
+		return 0;
+#endif
 	/* leave ramdump memory only if base address matches */
 	if (ramdump_base == mem_addr &&
 			ramdump_buffer_size <= splash_buffer_size) {
@@ -926,8 +945,10 @@ static int _sde_kms_splash_mem_get(struct sde_kms *sde_kms,
 				splash->splash_buf_base,
 				splash->splash_buf_size,
 				IOMMU_READ | IOMMU_NOEXEC);
-		if (ret)
+		if (ret) {
 			SDE_ERROR("splash memory smmu map failed:%d\n", ret);
+			return ret;
+		}
 	}
 
 	splash->ref_cnt++;
@@ -1015,16 +1036,18 @@ static int _sde_kms_unmap_all_splash_regions(struct sde_kms *sde_kms)
 
 	for (i = 0; i < sde_kms->splash_data.num_splash_displays; i++) {
 		region = sde_kms->splash_data.splash_display[i].splash;
-		ret = _sde_kms_splash_mem_put(sde_kms, region);
-		if (ret) {
-			failure = 1;
-			pr_err("Error unmapping splash mem for display %d\n",
-					i);
+		/* The catalog may fail before a splash mapping is acquired. */
+		if (region && region->ref_cnt) {
+			ret = _sde_kms_splash_mem_put(sde_kms, region);
+			if (ret) {
+				failure = 1;
+				pr_err("Error unmapping splash mem for display %d\n", i);
+			}
 		}
 
 		/* Demura is optional and need not exist */
 		region = sde_kms->splash_data.splash_display[i].demura;
-		if (region) {
+		if (region && region->ref_cnt) {
 			ret = _sde_kms_splash_mem_put(sde_kms, region);
 			if (ret) {
 				failure = 1;
@@ -1305,7 +1328,7 @@ int sde_kms_vm_primary_prepare_commit(struct sde_kms *sde_kms,
 	return rc;
 }
 
-void sde_kms_vm_set_sid(struct sde_kms *sde_kms, u32 vm)
+static void sde_kms_vm_set_sid(struct sde_kms *sde_kms, u32 vm)
 {
 	struct drm_plane *plane;
 	struct drm_device *ddev;
@@ -1460,6 +1483,9 @@ static void sde_kms_commit(struct msm_kms *kms,
 	for_each_old_crtc_in_state(old_state, crtc, old_crtc_state, i) {
 		if (crtc->state->active) {
 			SDE_EVT32(DRMID(crtc), old_state);
+#ifdef MYRON_PRIMARY_DISPLAY
+			pr_notice_once("MYRON23 first active crtc kickoff\n");
+#endif
 			sde_crtc_commit_kickoff(crtc, old_crtc_state);
 		}
 	}
@@ -1589,7 +1615,7 @@ static void sde_kms_vm_force_disable_idle_pc(struct sde_kms *sde_kms, enum sde_c
 	}
 }
 
-int sde_kms_vm_pre_release(struct sde_kms *sde_kms,
+static int sde_kms_vm_pre_release(struct sde_kms *sde_kms,
 	struct drm_atomic_state *state, bool is_primary)
 {
 	struct drm_crtc *crtc;
@@ -1773,6 +1799,10 @@ static void sde_kms_complete_commit(struct msm_kms *kms,
 
 	for_each_old_crtc_in_state(old_state, crtc, old_crtc_state, i) {
 		sde_crtc_complete_commit(crtc, old_crtc_state);
+#ifdef MYRON_PRIMARY_DISPLAY
+		if (crtc->state && crtc->state->active)
+			pr_notice_once("MYRON23 first active commit callback returned\n");
+#endif
 
 		/* complete secure transitions if any */
 		if (sde_kms->smmu_state.transition_type == POST_COMMIT)
@@ -2154,7 +2184,7 @@ static void _sde_kms_release_displays(struct sde_kms *sde_kms)
 	sde_kms->dsi_display_count = 0;
 }
 
-int setup_hdmi_displays(struct drm_device *dev,
+static int setup_hdmi_displays(struct drm_device *dev,
 						struct msm_drm_private *priv,
 						struct sde_kms *sde_kms,
 						int max_encoders,
@@ -2261,7 +2291,7 @@ int setup_hdmi_displays(struct drm_device *dev,
 	return 0;
 }
 
-void setup_loopback_displays(struct drm_device *dev,
+static void setup_loopback_displays(struct drm_device *dev,
 	struct msm_drm_private *priv, struct sde_kms *sde_kms,
 	int max_encoders)
 {
@@ -2749,7 +2779,7 @@ static void _sde_kms_drm_obj_destroy(struct sde_kms *sde_kms)
 	_sde_kms_release_displays(sde_kms);
 }
 
-int sde_kms_setup_hfi(struct msm_drm_private *priv, struct drm_device *dev)
+static int sde_kms_setup_hfi(struct msm_drm_private *priv, struct drm_device *dev)
 {
 	int rc = 0;
 
@@ -3238,6 +3268,11 @@ static void _sde_kms_hw_destroy(struct sde_kms *sde_kms,
 int sde_kms_mmu_detach(struct sde_kms *sde_kms, bool secure_only)
 {
 	int i;
+
+#ifdef MYRON_PRIMARY_DISPLAY
+	/* The default DMA domain cannot be lent to another VM. */
+	return -EOPNOTSUPP;
+#endif
 
 	if (!sde_kms)
 		return -EINVAL;
@@ -4975,7 +5010,7 @@ end:
 }
 
 
-void sde_kms_display_early_wakeup(struct drm_device *dev,
+static void sde_kms_display_early_wakeup(struct drm_device *dev,
 				const int32_t connector_id)
 {
 	struct drm_connector_list_iter conn_iter;
@@ -5001,7 +5036,7 @@ void sde_kms_display_early_wakeup(struct drm_device *dev,
 	drm_connector_list_iter_end(&conn_iter);
 }
 
-void sde_kms_display_early_ept_hint(struct drm_device *dev,
+static void sde_kms_display_early_ept_hint(struct drm_device *dev,
 	const int32_t connector_id, u64 frame_interval, u64 ept_ns)
 {
 	struct drm_connector_list_iter conn_iter;
@@ -5133,7 +5168,7 @@ static void _sde_kms_pm_suspend_idle_helper(struct sde_kms *sde_kms,
 	msm_atomic_flush_display_threads(priv);
 }
 
-int sde_kms_idle_timer_control(struct msm_kms *kms, bool timer_state)
+static int sde_kms_idle_timer_control(struct msm_kms *kms, bool timer_state)
 {
 	struct sde_kms *sde_kms = to_sde_kms(kms);
 	int ret = 0;
@@ -5150,7 +5185,7 @@ int sde_kms_idle_timer_control(struct msm_kms *kms, bool timer_state)
 	return ret;
 }
 
-void sde_kms_cancel_vrr_timers(struct msm_kms *kms)
+static void sde_kms_cancel_vrr_timers(struct msm_kms *kms)
 {
 	struct sde_kms *sde_kms;
 	struct drm_device *dev;
@@ -5173,7 +5208,7 @@ void sde_kms_cancel_vrr_timers(struct msm_kms *kms)
 	}
 }
 
-struct msm_display_mode *sde_kms_get_msm_mode(struct drm_connector_state *conn_state)
+static struct msm_display_mode *sde_kms_get_msm_mode(struct drm_connector_state *conn_state)
 {
 	struct sde_connector_state *sde_conn_state;
 
@@ -5560,6 +5595,8 @@ static int _sde_kms_mmu_init(struct sde_kms *sde_kms)
 		mmu = msm_smmu_new(sde_kms->dev->dev, i);
 		if (IS_ERR(mmu)) {
 			ret = PTR_ERR(mmu);
+			if (i == MSM_SMMU_DOMAIN_UNSECURE)
+				return ret;
 			SDE_DEBUG("failed to init iommu id %d: rc:%d\n",
 								i, ret);
 			continue;
@@ -5586,6 +5623,8 @@ static int _sde_kms_mmu_init(struct sde_kms *sde_kms)
 			}
 		}
 
+		if (!IS_ENABLED(CONFIG_QTI_HW_FENCE))
+			sde_kms->catalog->hw_fence_rev = 0;
 		if (i == MSM_SMMU_DOMAIN_UNSECURE && sde_kms->catalog->hw_fence_rev) {
 			pdev = to_platform_device(sde_kms->dev->dev);
 			res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "ipcc_reg");
@@ -6263,6 +6302,9 @@ static int _sde_kms_hw_init_blocks(struct sde_kms *sde_kms,
 	int i, rc = -EINVAL;
 	struct sde_qultivate_config_v1 *config_v1 = NULL;
 
+#ifdef MYRON_PRIMARY_DISPLAY
+	myron_panel_checkpoint("catalog");
+#endif
 	sde_kms->catalog = sde_hw_catalog_init(dev);
 	if (IS_ERR_OR_NULL(sde_kms->catalog)) {
 		rc = PTR_ERR(sde_kms->catalog);
@@ -6284,6 +6326,11 @@ static int _sde_kms_hw_init_blocks(struct sde_kms *sde_kms,
 	sde_kms->core_rev = sde_kms->catalog->hw_rev;
 
 	pr_info("sde hardware revision:0x%x\n", sde_kms->core_rev);
+#ifdef MYRON_PRIMARY_DISPLAY
+	pr_notice("MYRON23 catalog-ok rev=%#x mixers=%u intfs=%u\n",
+		  sde_kms->core_rev, sde_kms->catalog->mixer_count,
+		  sde_kms->catalog->intf_count);
+#endif
 
 	/* initialize power domain if defined */
 	rc = _sde_kms_hw_init_power_helper(dev, sde_kms);
@@ -6292,6 +6339,9 @@ static int _sde_kms_hw_init_blocks(struct sde_kms *sde_kms,
 		goto genpd_err;
 	}
 
+#ifdef MYRON_PRIMARY_DISPLAY
+	myron_panel_checkpoint("splash-map");
+#endif
 	rc = _sde_kms_mmu_init(sde_kms);
 	if (rc) {
 		SDE_ERROR("sde_kms_mmu_init failed: %d\n", rc);
@@ -6310,6 +6360,9 @@ static int _sde_kms_hw_init_blocks(struct sde_kms *sde_kms,
 	sde_dbg_init_dbg_buses(sde_kms->core_rev);
 
 	pr_info("MYRON_R21 stage=kms_rm_stage phase=enter type=-1 id=-1 rc=0\n");
+#ifdef MYRON_PRIMARY_DISPLAY
+	myron_panel_checkpoint("resources");
+#endif
 	rc = _sde_kms_hw_init_rm(sde_kms, priv);
 	pr_info("MYRON_R21 stage=kms_rm_stage phase=return type=-1 id=-1 rc=%d\n", rc);
 	if (rc)
@@ -6427,7 +6480,7 @@ power_error:
 	return rc;
 }
 
-int _sde_kms_get_tvm_inclusion_mem(struct sde_mdss_cfg *catalog, struct list_head *mem_list)
+static __maybe_unused int _sde_kms_get_tvm_inclusion_mem(struct sde_mdss_cfg *catalog, struct list_head *mem_list)
 {
 	struct list_head temp_head;
 	struct msm_io_mem_entry *io_mem;
@@ -6594,7 +6647,12 @@ static int sde_kms_hw_init(struct msm_kms *kms)
 	return 0;
 error:
 	pr_info("MYRON_R21 stage=kms_cleanup phase=enter type=-1 id=-1 rc=%d\n", rc);
+#ifndef MYRON_PRIMARY_DISPLAY
 	_sde_kms_hw_destroy(sde_kms, platformdev);
+#else
+	/* msm_drm_uninit will call sde_kms_destroy after this error. */
+	pr_err("MYRON23 hw init failed %d, unwinding via MDP\n", rc);
+#endif
 	pr_info("MYRON_R21 stage=kms_cleanup phase=return type=-1 id=-1 rc=%d\n", rc);
 end:
 	pr_info("MYRON_R21 stage=kms_hw_init phase=return type=-1 id=-1 rc=%d\n", rc);

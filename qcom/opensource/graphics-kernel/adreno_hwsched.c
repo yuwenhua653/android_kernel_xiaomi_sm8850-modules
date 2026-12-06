@@ -5,6 +5,9 @@
  */
 
 #include "adreno.h"
+#ifdef MYRON_KGSL
+#include <linux/qcom-smmu-context.h>
+#endif
 #include "adreno_hfi.h"
 #include "adreno_snapshot.h"
 #include "adreno_sysfs.h"
@@ -335,10 +338,91 @@ void adreno_hwsched_retire_cmdlist_obj(struct adreno_device *adreno_dev,
 	hwsched->inflight--;
 }
 
+#ifdef MYRON_KGSL
+/*
+ * HFI requests one protected record even when preemption is disabled.
+ * Keep it out of the global and per-process allocators. HFI first boot
+ * and teardown are serialized by KGSL, and retries may reuse only the
+ * same request. Never send a successful ACK before SCM and SID2 mapping.
+ */
+static int myron_hfi_secure_csw(struct adreno_device *adreno_dev,
+				struct hfi_mem_alloc_desc *mad)
+{
+	const u32 flags = HFI_MEMFLAG_GFX_SECURE | HFI_MEMFLAG_GFX_ACC |
+		HFI_MEMFLAG_GFX_PRIV | HFI_MEMFLAG_GFX_WRITEABLE;
+	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
+	struct kgsl_iommu *iommu = KGSL_IOMMU(device);
+	struct iommu_domain *domain = iommu->secure_context.domain;
+	u64 base = KGSL_IOMMU_SECURE_BASE(&device->mmu);
+
+	if (mad->flags != flags || !mad->size || mad->size > SZ_256M)
+		return -EINVAL;
+	if (IS_ERR_OR_NULL(domain) || !adreno_is_gen8(adreno_dev))
+		return -EOPNOTSUPP;
+
+	/* align encodes GMU VA/size constraints, but this record has
+	 * neither a GMU mapping nor an HLOS mapping.
+	 */
+	if (!iommu->secure_csw) {
+		dev_info(GMU_PDEV_DEV(device),
+			 "myron: KGSL secure CSW request %u bytes flags=%#x align=%#x\n",
+			 mad->size, mad->flags, mad->align);
+		iommu->secure_csw = qcom_kgsl_csw_alloc(domain, base, PAGE_ALIGN(mad->size));
+		if (!IS_ERR(iommu->secure_csw)) {
+			iommu->csw_handle = mad->gmu_mem_handle;
+			iommu->csw_size = mad->size;
+			iommu->csw_align = mad->align;
+			dev_info(GMU_PDEV_DEV(device),
+				 "myron: KGSL secure CSW mapped via SID2 CP_PIXEL\n");
+		}
+	}
+	/* Latch failure for this bind, including ambiguous SCM ownership. */
+	if (IS_ERR(iommu->secure_csw))
+		return PTR_ERR(iommu->secure_csw);
+	if (iommu->csw_handle != mad->gmu_mem_handle || iommu->csw_size != mad->size ||
+	    iommu->csw_align != mad->align)
+		return -EINVAL;
+
+	mad->gpu_addr = base;
+	mad->gmu_addr = 0;
+	mad->host_mem_handle = mad->gmu_mem_handle;
+	return 0;
+}
+#endif
+
 int adreno_hwsched_process_mem_alloc(struct adreno_device *adreno_dev,
 	struct hfi_mem_alloc_desc *mad)
 {
 	struct hfi_mem_alloc_entry *entry;
+
+#ifdef MYRON_KGSL
+	if (mad->mem_kind == HFI_MEMKIND_CSW_PRIV_SECURE) {
+		int ret = myron_hfi_secure_csw(adreno_dev, mad);
+
+		if (ret)
+			dev_err_ratelimited(GMU_PDEV_DEV(KGSL_DEVICE(adreno_dev)),
+				"myron: KGSL secure CSW failed %d size=%u flags=%#x\n",
+				ret, mad->size, mad->flags);
+		return ret;
+	}
+#endif
+	/* Reject the request before looking up cached handles or consuming
+	 * slots in gmu_globals. Never back a secure record with normal RAM.
+	 */
+	if ((mad->flags & HFI_MEMFLAG_GFX_SECURE) ||
+	    mad->mem_kind == HFI_MEMKIND_CSW_PRIV_SECURE) {
+		struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
+
+		if (!(mad->flags & HFI_MEMFLAG_GFX_SECURE))
+			return -EINVAL;
+		if (!device->mmu.secured ||
+		    IS_ERR_OR_NULL(device->mmu.securepagetable)) {
+			dev_err_ratelimited(GMU_PDEV_DEV(device),
+				"KGSL: secure HFI allocation unavailable kind=%u flags=%#x\n",
+				mad->mem_kind, mad->flags);
+			return -EOPNOTSUPP;
+		}
+	}
 
 	entry = get_mem_alloc_entry(adreno_dev, mad);
 	if (IS_ERR(entry))
@@ -1540,7 +1624,20 @@ void adreno_hwsched_retire_cmdobj(struct adreno_hwsched *hwsched,
 		!!(drawobj->flags & KGSL_DRAWOBJ_END_OF_FRAME));
 
 	if (drawobj->flags & KGSL_DRAWOBJ_END_OF_FRAME) {
+#ifdef MYRON_KGSL
+		struct kgsl_process_private *proc = context->proc_priv;
+		s64 frames = atomic64_inc_return_relaxed(&proc->frame_count);
+
+		if ((frames == 1 || frames == 8 || frames == 64 ||
+		     frames == 256 || frames == 1024) &&
+		    (!strcmp(proc->comm, "bootanimation") ||
+		     !strcmp(proc->comm, "surfaceflinger")))
+			dev_info(context->device->dev,
+				 "MYRON24 GPU retired %s pid=%d ctx=%u frames=%lld\n",
+				 proc->comm, pid_nr(proc->pid), context->id, frames);
+#else
 		atomic64_inc(&drawobj->context->proc_priv->frame_count);
+#endif
 		atomic_inc(&drawobj->context->proc_priv->period->frames);
 	}
 
@@ -1723,7 +1820,7 @@ static unsigned int _preempt_count_show(struct adreno_device *adreno_dev)
 	return count;
 }
 
-ssize_t _preempt_info_show(struct device *dev, struct device_attribute *attr, char *buf)
+static ssize_t _preempt_info_show(struct device *dev, struct device_attribute *attr, char *buf)
 {
 	struct adreno_device *adreno_dev = ADRENO_DEVICE(dev_get_drvdata(dev));
 	const struct adreno_hwsched_ops *hwsched_ops = adreno_dev->hwsched.hwsched_ops;
@@ -2266,8 +2363,7 @@ static void _print_syncobj(struct adreno_device *adreno_dev, struct kgsl_drawobj
 		bool signaled = test_bit(DMA_FENCE_FLAG_SIGNALED_BIT, &fence->flags);
 		char value[32] = "unknown";
 
-		if (fence->ops->timeline_value_str)
-			fence->ops->timeline_value_str(fence, value, sizeof(value));
+		kgsl_sync_timeline_value_str(fence, value, sizeof(value));
 
 		dev_err(device->dev,
 			"dma fence[%d] signaled:%d kgsl:%d ctx:%llu seqno:%llu value:%s\n",

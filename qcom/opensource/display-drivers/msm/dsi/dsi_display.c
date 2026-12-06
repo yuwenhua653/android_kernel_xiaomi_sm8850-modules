@@ -20,6 +20,9 @@
 #include "sde_vm.h"
 #include "msm_mmu.h"
 #include "dsi_display.h"
+#ifdef MYRON_PRIMARY_DISPLAY
+#include "myron_panel_trial.h"
+#endif
 #include "dsi_panel.h"
 #include "dsi_ctrl.h"
 #include "dsi_ctrl_hw.h"
@@ -567,9 +570,10 @@ static int dsi_host_alloc_cmd_tx_buffer(struct dsi_display *display)
 			SZ_4K,
 			MSM_BO_UNCACHED);
 
-	if ((display->tx_cmd_buf) == NULL) {
-		DSI_ERR("Failed to allocate cmd tx buf memory\n");
-		rc = -ENOMEM;
+	if (IS_ERR_OR_NULL(display->tx_cmd_buf)) {
+		rc = PTR_ERR(display->tx_cmd_buf) ?: -ENOMEM;
+		DSI_ERR("Failed to allocate cmd tx buf memory, rc=%d\n", rc);
+		display->tx_cmd_buf = NULL;
 		goto error;
 	}
 
@@ -582,7 +586,7 @@ static int dsi_host_alloc_cmd_tx_buffer(struct dsi_display *display)
 		display->aspace = NULL;
 		DSI_DEBUG("IOMMU not present, relying on VRAM\n");
 	} else if (IS_ERR_OR_NULL(display->aspace)) {
-		rc = PTR_ERR(display->aspace);
+		rc = PTR_ERR(display->aspace) ?: -EINVAL;
 		display->aspace = NULL;
 		DSI_ERR("failed to get aspace %d\n", rc);
 		goto free_gem;
@@ -628,9 +632,18 @@ free_aspace_cb:
 	msm_gem_address_space_unregister_cb(display->aspace,
 			dsi_display_aspace_cb_locked, display);
 free_gem:
-	mutex_lock(&display->drm_dev->struct_mutex);
+#ifdef MYRON_PRIMARY_DISPLAY
+	drm_gem_object_put(display->tx_cmd_buf);
+#else
+	mutex_lock(msm_gem_lock(display->drm_dev));
 	msm_gem_free_object(display->tx_cmd_buf);
-	mutex_unlock(&display->drm_dev->struct_mutex);
+	mutex_unlock(msm_gem_lock(display->drm_dev));
+#endif
+	display->tx_cmd_buf = NULL;
+	display->vaddr = NULL;
+	display->aspace = NULL;
+	display->cmd_buffer_size = 0;
+	display->cmd_buffer_iova = 0;
 error:
 	return rc;
 }
@@ -1006,7 +1019,7 @@ static int dsi_display_status_check_te(struct dsi_display *display,
 	return rc;
 }
 
-void dsi_display_toggle_error_interrupt_status(struct dsi_display * display, bool enable)
+static void dsi_display_toggle_error_interrupt_status(struct dsi_display * display, bool enable)
 {
 	int i = 0;
 	struct dsi_display_ctrl *ctrl;
@@ -2743,6 +2756,31 @@ end:
 	display->cmdline_timing = cmdline_timing;
 }
 
+#ifdef MYRON_PRIMARY_DISPLAY
+/* Some Android loaders do not forward module options from /chosen. */
+static void myron_import_panel_selection(void)
+{
+	const char key[] = "msm_drm.dsi_display0=";
+	const char *args, *p;
+	size_t len;
+
+	if (*dsi_display_primary ||
+	    of_property_read_string(of_chosen, "bootargs", &args))
+		return;
+	p = strstr(args, key);
+	if (!p || (p != args && p[-1] != ' '))
+		return;
+	p += sizeof(key) - 1;
+	if (*p == '"')
+		p++;
+	len = strcspn(p, " \t\n\"");
+	if (!len || len >= sizeof(dsi_display_primary))
+		return;
+	memcpy(dsi_display_primary, p, len);
+	dsi_display_primary[len] = '\0';
+}
+#endif
+
 /**
  * dsi_display_parse_boot_display_selection()- Parse DSI boot display name
  *
@@ -2760,6 +2798,10 @@ static int dsi_display_parse_boot_display_selection(void)
 
 		pos = strnstr(disp_buf, ":", strlen(disp_buf));
 
+#ifdef MYRON_PRIMARY_DISPLAY
+		if (!pos && i == DSI_PRIMARY && *disp_buf)
+			pos = disp_buf + strlen(disp_buf);
+#endif
 		/* Use ':' as a delimiter to retrieve the display name */
 		if (!pos) {
 			DSI_DEBUG("display name[%s]is not valid\n", disp_buf);
@@ -4677,7 +4719,7 @@ static bool dsi_display_is_seamless_dfps_possible(
 	return true;
 }
 
-void dsi_display_update_byte_intf_div(struct dsi_display *display)
+static void dsi_display_update_byte_intf_div(struct dsi_display *display)
 {
 	struct dsi_host_common_cfg *config;
 	struct dsi_display_ctrl *m_ctrl;
@@ -6376,6 +6418,20 @@ static int dsi_display_prepare_dt_parser(struct dsi_display *display)
 			DSI_INFO("%s default panel not found\n", display->display_type);
 	}
 
+#ifdef MYRON_PRIMARY_DISPLAY
+	if (!strcmp(display->display_type, "primary")) {
+		if (!panel_node ||
+		    !str_has_prefix(panel_node->name, "qcom,mdss_dsi_p11u_42_0d_0a_")) {
+			dev_err(&display->pdev->dev,
+				"myron: incompatible primary selector=%s panel=%pOF\n",
+				dsi_display_primary, panel_node);
+			of_node_put(panel_node);
+			return -ENODEV;
+		}
+		dev_info(&display->pdev->dev, "myron: primary DSI panel %pOFn\n",
+			 panel_node);
+	}
+#endif
 	display->panel_node = panel_node;
 	if (panel_node)
 		display->name = panel_node->name;
@@ -6396,6 +6452,9 @@ static int dsi_display_init(struct dsi_display *display)
 
 	mutex_init(&display->display_lock);
 
+#ifdef MYRON_PRIMARY_DISPLAY
+	myron_panel_checkpoint("panel-init");
+#endif
 	rc = _dsi_display_dev_init(display);
 	if (rc) {
 		DSI_ERR("device init failed, rc=%d\n", rc);
@@ -6440,9 +6499,22 @@ static int dsi_display_init(struct dsi_display *display)
 		display->panel->post_power_enable_status = true;
 	}
 
+#ifdef MYRON_PRIMARY_DISPLAY
+	myron_panel_checkpoint("panel-votes-ok");
+#endif
 	rc = component_add(&pdev->dev, &dsi_display_comp_ops);
-	if (rc)
+	if (rc) {
 		DSI_ERR("component add failed, rc=%d\n", rc);
+#ifdef MYRON_PRIMARY_DISPLAY
+		/*
+		 * A failed master bind returns here before devres puts the
+		 * primary panel supplies. Only undo a remaining probe vote.
+		 */
+		if (display->panel && display->panel->power_info.refcount)
+			dsi_display_cont_splash_res_disable(display);
+#endif
+		goto end;
+	}
 
 	DSI_DEBUG("component add success: %s\n", display->name);
 end:
@@ -6462,6 +6534,11 @@ int dsi_display_dev_probe(struct platform_device *pdev)
 		goto end;
 	}
 
+#ifdef MYRON_PRIMARY_DISPLAY
+	if (of_node_name_eq(pdev->dev.of_node, "qcom,dsi-display-primary") &&
+	    !myron_panel_ready())
+		return dev_err_probe(&pdev->dev, -EPROBE_DEFER, "myron panel trial\n");
+#endif
 	display = devm_kzalloc(&pdev->dev, sizeof(*display), GFP_KERNEL);
 	if (!display) {
 		rc = -ENOMEM;
@@ -6534,8 +6611,14 @@ end:
 		boot_disp->node = NULL;
 	}
 
-	if (display)
+	if (display) {
+#ifdef MYRON_PRIMARY_DISPLAY
+		platform_set_drvdata(pdev, NULL);
+		if (display->post_cmd_tx_workq)
+			destroy_workqueue(display->post_cmd_tx_workq);
+#endif
 		devm_kfree(&pdev->dev, display);
+	}
 
 	return rc;
 }
@@ -6694,8 +6777,15 @@ int dsi_display_drm_bridge_init(struct dsi_display *display,
 
 	if (display->tx_cmd_buf == NULL) {
 		rc = dsi_host_alloc_cmd_tx_buffer(display);
-		if (rc)
-			DSI_ERR("failed to allocate cmd tx buffer memory\n");
+		if (rc) {
+			DSI_ERR("failed to allocate cmd tx buffer memory, rc=%d\n", rc);
+#ifdef MYRON_PRIMARY_DISPLAY
+			/* Encoder cleanup and devres own the bridge references. */
+			priv->bridges[--priv->num_bridges] = NULL;
+			display->bridge = NULL;
+			goto error;
+#endif
+		}
 	}
 
 	/* cache SDE CESTA client with ctrl for AOSS VCD voting */
@@ -7342,7 +7432,7 @@ int dsi_display_get_mode_count(struct dsi_display *display,
 	return 0;
 }
 
-void dsi_display_adjust_mode_timing(struct dsi_display *display,
+static void dsi_display_adjust_mode_timing(struct dsi_display *display,
 			struct dsi_display_mode *dsi_mode,
 			int lanes, int bpp)
 {
@@ -7692,7 +7782,7 @@ static int _dsi_display_check_dms_caps(struct dsi_display *display,
 	return 0;
 }
 
-int dsi_display_get_modes_helper(struct dsi_display *display,
+static int dsi_display_get_modes_helper(struct dsi_display *display,
 	struct dsi_display_ctrl *ctrl, u32 timing_mode_count,
 	struct dsi_dfps_capabilities dfps_caps, struct dsi_qsync_capabilities *qsync_caps,
 	struct dsi_dyn_clk_caps *dyn_clk_caps, struct dsi_avr_capabilities *avr_caps,
@@ -10220,9 +10310,15 @@ void __init dsi_display_register(void)
 	dsi_phy_drv_register();
 	dsi_ctrl_drv_register();
 
+#ifdef MYRON_PRIMARY_DISPLAY
+	myron_import_panel_selection();
+#endif
 	dsi_display_parse_boot_display_selection();
 
 	platform_driver_register(&dsi_display_driver);
+#ifdef MYRON_PRIMARY_DISPLAY
+	myron_panel_arm(boot_displays[DSI_PRIMARY].name);
+#endif
 }
 
 void __exit dsi_display_unregister(void)

@@ -8,8 +8,10 @@
 #include <linux/err.h>
 #include <linux/io.h>
 #include <linux/regulator/consumer.h>
+#ifndef MYRON_PRIMARY_DISPLAY
 #include <linux/soc/qcom/spmi-pmic-arb.h>
 #include <linux/pinctrl/qcom-pinctrl.h>
+#endif
 #include <linux/delay.h>
 #include <linux/sde_io_util.h>
 #include <linux/sde_vm_event.h>
@@ -139,6 +141,10 @@ EXPORT_SYMBOL_GPL(msm_dss_iounmap);
 
 int msm_dss_get_gpio_io_mem(const int gpio_pin, struct list_head *mem_list)
 {
+#ifdef MYRON_PRIMARY_DISPLAY
+	/* No raw register lending to a guest on ACK. */
+	return -EOPNOTSUPP;
+#else
 	struct msm_io_mem_entry *io_mem;
 	struct resource res;
 	bool gpio_pin_status = false;
@@ -168,12 +174,17 @@ parse_fail:
 	kfree(io_mem);
 
 	return rc;
+#endif
 }
 EXPORT_SYMBOL_GPL(msm_dss_get_gpio_io_mem);
 
 int msm_dss_get_pmic_io_mem(struct platform_device *pdev,
 		struct list_head *mem_list)
 {
+#ifdef MYRON_PRIMARY_DISPLAY
+	/* No raw register lending to a guest on ACK. */
+	return -EOPNOTSUPP;
+#else
 	struct list_head temp_head;
 	struct msm_io_mem_entry *io_mem;
 	struct resource *res = NULL;
@@ -223,6 +234,7 @@ parse_fail:
 end:
 	kfree(res);
 	return rc;
+#endif
 }
 EXPORT_SYMBOL_GPL(msm_dss_get_pmic_io_mem);
 

@@ -216,6 +216,13 @@ static inline struct dsi_pll_clk *to_pll_clk_hw(struct clk_hw *hw)
 	return container_of(hw, struct dsi_pll_clk, hw);
 }
 
+int dsi_pll_5nm_configure(void *pll, bool commit);
+int dsi_pll_5nm_toggle(void *pll, bool prepare);
+int dsi_pll_4nm_configure(void *pll, bool commit);
+int dsi_pll_4nm_toggle(void *pll, bool prepare);
+int dsi_pll_3nm_configure(void *pll, bool commit);
+int dsi_pll_3nm_toggle(void *pll, bool prepare);
+int dsi_pll_3nm_program_slave(struct dsi_pll_resource *pll, bool skip_op);
 int dsi_pll_clock_register_5nm(struct platform_device *pdev,
 				  struct dsi_pll_resource *pll_res);
 int dsi_pll_clock_register_4nm(struct platform_device *pdev, struct dsi_pll_resource *pll_res);

@@ -22,6 +22,7 @@
 #include "sde_encoder_phys.h"
 #include "sde_power_handle.h"
 #include "sde_hw_dsc.h"
+#include "sde_encoder_dce.h"
 #include "sde_hw_vdc.h"
 #include "sde_crtc.h"
 #include "sde_trace.h"
@@ -855,7 +856,7 @@ static void _dce_vdc_disable(struct sde_encoder_virt *sde_enc)
 	 */
 }
 
-bool _dce_dsc_is_dirty(struct sde_encoder_virt *sde_enc)
+static __maybe_unused bool _dce_dsc_is_dirty(struct sde_encoder_virt *sde_enc)
 {
 	int i;
 
@@ -871,7 +872,7 @@ bool _dce_dsc_is_dirty(struct sde_encoder_virt *sde_enc)
 	return false;
 }
 
-bool _dce_vdc_is_dirty(struct sde_encoder_virt *sde_enc)
+static __maybe_unused bool _dce_vdc_is_dirty(struct sde_encoder_virt *sde_enc)
 {
 	int i;
 

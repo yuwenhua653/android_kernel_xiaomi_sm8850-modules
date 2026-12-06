@@ -1564,7 +1564,7 @@ static int kgsl_genpd_disable_wait(struct device *dev, u32 timeout)
 	}
 }
 
-int kgsl_regulator_disable_wait(struct regulator *reg, u32 timeout)
+static int kgsl_regulator_disable_wait(struct regulator *reg, u32 timeout)
 {
 	ktime_t tout = ktime_add_us(ktime_get(), timeout * USEC_PER_MSEC);
 	int ret;
@@ -1674,13 +1674,8 @@ int kgsl_pwrctrl_enable_cx_gdsc(struct kgsl_device *device)
 
 	ret = wait_for_completion_timeout(&pwr->cx_gdsc_gate, msecs_to_jiffies(5000));
 	if (!ret) {
-		/* Dump the cx regulator consumer list */
-		if (pwr->cx_regulator) {
-			dev_err(device->dev, "GPU CX wait timeout. Dumping CX votes:\n");
-			qcom_clk_dump(NULL, pwr->cx_regulator, false);
-		} else {
-			dev_err(device->dev, "GPU CX wait timeout\n");
-		}
+		dev_err(device->dev, "GPU CX wait timeout, enabled=%d\n",
+			pwr->cx_regulator ? regulator_is_enabled(pwr->cx_regulator) : -ENODEV);
 		KGSL_GMU_CORE_FORCE_PANIC(device->gmu_core.gf_panic,
 			GMU_PDEV(device), 0ULL, GMU_FAULT_CX_WAIT_TIMEOUT);
 		skip_tlb_flush = false;
@@ -2404,6 +2399,14 @@ void kgsl_pwrctrl_close(struct kgsl_device *device)
 		dev_pm_qos_remove_request(&pwr->sysfs_thermal_req);
 
 	pm_runtime_disable(&device->pdev->dev);
+
+#ifdef MYRON_KGSL
+	/* Drop the stateless link before unregistering the virtual consumer. */
+	if (device->mmu.iommu.cx_smmu_link) {
+		device_link_del(device->mmu.iommu.cx_smmu_link);
+		device->mmu.iommu.cx_smmu_link = NULL;
+	}
+#endif
 
 	if (pwr->gmu_cx_pd && (pwr->gmu_cx_pd != pwr->cx_pd))
 		dev_pm_domain_detach(pwr->gmu_cx_pd, false);

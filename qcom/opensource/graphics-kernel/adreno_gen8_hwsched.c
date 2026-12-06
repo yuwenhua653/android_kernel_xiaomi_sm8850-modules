@@ -839,39 +839,71 @@ static int gen8_hwsched_first_boot(struct adreno_device *adreno_dev)
 	if (test_bit(GMU_PRIV_FIRST_BOOT_DONE, &gmu->flags))
 		return gen8_hwsched_boot(adreno_dev);
 
+#ifdef MYRON_KGSL
+	dev_info_once(&device->pdev->dev,
+		"MYRON24 Gen8 first boot, HWSCHED preemption=%u\n",
+		adreno_is_preemption_enabled(adreno_dev));
+#endif
 	adreno_hwsched_start(adreno_dev);
 
 	ret = gen8_microcode_read(adreno_dev);
-	if (ret)
+	if (ret) {
+#ifdef MYRON_KGSL
+		dev_err_ratelimited(&device->pdev->dev, "myron: SQE firmware failed %d\n", ret);
+#endif
 		return ret;
+	}
 
 	ret = gen8_aqe_microcode_read(adreno_dev);
-	if (ret)
+	if (ret) {
+#ifdef MYRON_KGSL
+		dev_err_ratelimited(&device->pdev->dev, "myron: AQE firmware failed %d\n", ret);
+#endif
 		return ret;
+	}
 
 	ret = gen8_init(adreno_dev);
-	if (ret)
+	if (ret) {
+#ifdef MYRON_KGSL
+		dev_err_ratelimited(&device->pdev->dev, "myron: GPU init failed %d\n", ret);
+#endif
 		return ret;
+	}
 
 	ret = gen8_hwsched_gmu_init(adreno_dev);
-	if (ret)
+	if (ret) {
+#ifdef MYRON_KGSL
+		dev_err_ratelimited(&device->pdev->dev, "myron: GMU init failed %d\n", ret);
+#endif
 		return ret;
+	}
 
 	kgsl_pwrctrl_request_state(device, KGSL_STATE_ACTIVE);
 
 	ret = gen8_hwsched_gmu_first_boot(adreno_dev);
-	if (ret)
+	if (ret) {
+#ifdef MYRON_KGSL
+		dev_err_ratelimited(&device->pdev->dev, "myron: GMU first boot failed %d\n", ret);
+#endif
 		return ret;
+	}
 
 	ret = gen8_hwsched_gpu_boot(adreno_dev);
-	if (ret)
+	if (ret) {
+#ifdef MYRON_KGSL
+		dev_err_ratelimited(&device->pdev->dev, "myron: GPU boot failed %d\n", ret);
+#endif
 		return ret;
+	}
 
 	adreno_dev->cooperative_reset = ADRENO_FEATURE(adreno_dev,
 						 ADRENO_COOP_RESET);
 
 	set_bit(GMU_PRIV_FIRST_BOOT_DONE, &gmu->flags);
 	set_bit(GMU_PRIV_GPU_STARTED, &gmu->flags);
+#ifdef MYRON_KGSL
+	dev_info(&device->pdev->dev, "myron: Gen8 GMU and GPU first boot OK\n");
+#endif
 
 	/*
 	 * BCL needs respective Central Broadcast register to
@@ -1600,7 +1632,7 @@ done:
 	return ret;
 }
 
-ssize_t gen8_hwsched_preempt_info_get(struct adreno_device *adreno_dev, char *buf)
+static ssize_t gen8_hwsched_preempt_info_get(struct adreno_device *adreno_dev, char *buf)
 {
 	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
 	u32 preempt_count_l0, preempt_count_l1a, preempt_count_l1b;

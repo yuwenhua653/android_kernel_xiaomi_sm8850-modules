@@ -8,6 +8,7 @@
 #include <linux/bitops.h>
 #include <linux/jiffies.h>
 #include <linux/panic_notifier.h>
+#include <linux/of.h>
 
 #include "hfi_interface.h"
 #include "hfi_core.h"
@@ -81,6 +82,7 @@ static void hfi_core_smem_deinit(struct hfi_core_drv_data *drv_data)
 static int hfi_ipc_core_cb(void *data, enum hfi_core_client_id client_idx,
 	enum ipc_notification_type ipc_notify)
 {
+	struct hfi_core_drv_data *drv_data = data;
 	struct client_data *client_data;
 	int ret = 0;
 
@@ -261,120 +263,131 @@ static int hfi_core_ssr_deregister(struct hfi_core_drv_data *drv_data)
 	return ret;
 }
 
-int hfi_core_init(struct hfi_core_drv_data *init_drv_data)
+int hfi_core_init(struct hfi_core_drv_data *core)
 {
 	int ret = 0;
 
 	HFI_CORE_DBG_H("+\n");
 
-	if (!init_drv_data) {
-		HFI_CORE_ERR("invalid params\n");
-		ret = -EINVAL;
-		goto exit;
-	}
-	drv_data = init_drv_data;
+	if (!core)
+		return -EINVAL;
 
-	ret = init_smmu(drv_data);
-	if (ret) {
-		HFI_CORE_ERR("failed to init smmu ret :%d\n", ret);
-		goto exit;
+	if (of_property_match_string(core->dev->of_node,
+				     "qcom,smem-state-names", "stop") >= 0) {
+		ret = hfi_core_smem_init(core);
+		if (ret)
+			return dev_err_probe(core->dev, ret, "DCP stop state\n");
 	}
 
-	ret = init_swi(drv_data);
+	ret = init_smmu(core);
 	if (ret) {
-		HFI_CORE_ERR("failed to init swi ret :%d\n", ret);
-		goto exit;
+		dev_err_probe(core->dev, ret, "HFI SMMU\n");
+		goto free_smmu;
 	}
 
-	ret = init_resources(drv_data);
+	ret = init_swi(core);
 	if (ret) {
-		HFI_CORE_ERR("failed to init queues ret :%d\n", ret);
-		goto exit;
+		dev_err_probe(core->dev, ret, "HFI software interface\n");
+		goto free_swi;
 	}
 
-	ret = init_ipc(drv_data, hfi_ipc_core_cb);
+	ret = init_resources(core);
 	if (ret) {
-		HFI_CORE_ERR("failed to init ipc ret :%d\n", ret);
-		goto exit;
+		dev_err_probe(core->dev, ret, "HFI queues\n");
+		goto free_swi;
+	}
+
+	ret = init_ipc(core, hfi_ipc_core_cb);
+	if (ret) {
+		dev_err_probe(core->dev, ret, "HFI mailbox or IRQ\n");
+		goto free_queues;
 	}
 
 	/* initialize ping smem info */
-	ret = hfi_core_smem_init(drv_data);
-	if (ret) {
-		HFI_CORE_DBG_INFO("failed to init smem, ret: %d\n", ret);
-	} else {
-		ret = hfi_core_panic_notifier_init(drv_data);
+	if (core->smem_info.smem_state) {
+		ret = hfi_core_panic_notifier_init(core);
 		if (ret)
 			HFI_CORE_DBG_INFO("failed to init panic notifier, ret: %d\n", ret);
 	}
 
-	atomic_set(&drv_data->disable_ssr_handling, 0);
-	ret = hfi_core_ssr_register(drv_data);
+	atomic_set(&core->disable_ssr_handling, 0);
+	ret = hfi_core_ssr_register(core);
 	if (ret) {
 		HFI_CORE_DBG_INFO("failed to register ssr ret :%d\n", ret);
-		atomic_set(&drv_data->disable_ssr_handling, 1);
+		atomic_set(&core->disable_ssr_handling, 1);
 	}
 
-	ret = hfi_core_dbg_debugfs_register(drv_data);
+	ret = hfi_core_dbg_debugfs_register(core);
 	if (ret) {
 		HFI_CORE_ERR("failed to register debugfs ret :%d\n", ret);
 		goto exit;
 	}
 
+	smp_store_release(&drv_data, core);
 	HFI_CORE_DBG_H("-\n");
-	return ret;
+	return 0;
 
 exit:
-	hfi_core_deinit(drv_data);
+	hfi_core_deinit(core);
+	return ret;
+
+free_queues:
+	deinit_resources(core);
+free_swi:
+	deinit_swi(core);
+free_smmu:
+	if (core->smmu_info.data)
+		deinit_smmu(core);
 	return ret;
 }
 
-int hfi_core_deinit(struct hfi_core_drv_data *drv_data)
+int hfi_core_deinit(struct hfi_core_drv_data *core)
 {
 	int ret = 0;
 	bool deinit_failed = false;
 
 	HFI_CORE_DBG_H("+\n");
 
-	if (!drv_data) {
+	if (!core) {
 		HFI_CORE_ERR("invalid params\n");
 		return -EINVAL;
 	}
 
-	hfi_core_dbg_debugfs_unregister(drv_data);
+	cmpxchg(&drv_data, core, NULL);
+	hfi_core_dbg_debugfs_unregister(core);
 
 	/* Deinitialize ssr info */
-	ret = hfi_core_ssr_deregister(drv_data);
+	ret = hfi_core_ssr_deregister(core);
 	if (ret) {
 		HFI_CORE_ERR("failed to deregister ssr, ret: %d\n", ret);
 		deinit_failed = true;
 	}
 
 	/* Deinitialize panic notifier callback */
-	hfi_core_panic_notifier_deinit(drv_data);
+	hfi_core_panic_notifier_deinit(core);
 
 	/* Deinitialize smem */
-	hfi_core_smem_deinit(drv_data);
+	hfi_core_smem_deinit(core);
 
-	ret = deinit_ipc(drv_data);
+	ret = deinit_ipc(core);
 	if (ret) {
 		HFI_CORE_ERR("failed to deinit ipc ret :%d\n", ret);
 		deinit_failed = true;
 	}
 
-	ret = deinit_resources(drv_data);
+	ret = deinit_resources(core);
 	if (ret) {
 		HFI_CORE_ERR("failed to deinit resources ret :%d\n", ret);
 		deinit_failed = true;
 	}
 
-	ret = deinit_swi(drv_data);
+	ret = deinit_swi(core);
 	if (ret) {
 		HFI_CORE_ERR("failed to deinit swi ret :%d\n", ret);
 		deinit_failed = true;
 	}
 
-	ret = deinit_smmu(drv_data);
+	ret = deinit_smmu(core);
 	if (ret) {
 		HFI_CORE_ERR("failed to deinit smmu ret :%d\n", ret);
 		deinit_failed = true;
@@ -394,8 +407,8 @@ int hfi_core_ping_dcp(struct hfi_core_drv_data *drv_data)
 
 	HFI_CORE_DBG_H("+\n");
 
-	if (!drv_data) {
-		HFI_CORE_ERR("null driver data\n");
+	if (!drv_data || IS_ERR_OR_NULL(drv_data->smem_info.smem_state)) {
+		HFI_CORE_ERR("no DCP SMEM state\n");
 		return -EINVAL;
 	}
 
@@ -430,7 +443,7 @@ struct hfi_core_session *hfi_core_open_session(
 
 	HFI_CORE_DBG_H("+\n");
 
-	if (!params || !params->ops ||
+	if (!smp_load_acquire(&drv_data) || !params || !params->ops ||
 		params->client_id >= HFI_CORE_CLIENT_ID_MAX) {
 		HFI_CORE_ERR("invalid hfi open params or client id\n");
 		return NULL;
@@ -698,6 +711,9 @@ int hfi_core_allocate_shared_mem(struct hfi_core_mem_alloc_info *alloc_info,
 
 	HFI_CORE_DBG_H("+\n");
 
+	if (!smp_load_acquire(&drv_data))
+		return -ENODEV;
+
 	if (!alloc_info || !size) {
 		HFI_CORE_ERR("invalid params\n");
 		return -EINVAL;
@@ -746,6 +762,9 @@ int hfi_core_deallocate_shared_mem(struct hfi_core_mem_alloc_info *alloc_info)
 
 	HFI_CORE_DBG_H("+\n");
 
+	if (!smp_load_acquire(&drv_data))
+		return -ENODEV;
+
 	if (!alloc_info || !alloc_info->size_allocated) {
 		HFI_CORE_ERR("invalid params\n");
 		return -EINVAL;
@@ -773,6 +792,9 @@ int hfi_core_map_sg_table(struct sg_table *sgt, size_t size, unsigned long *mapp
 	int ret = 0;
 
 	HFI_CORE_DBG_H("+\n");
+
+	if (!smp_load_acquire(&drv_data))
+		return -ENODEV;
 
 	if (!sgt || !mapped_iova || !size) {
 		HFI_CORE_ERR("invalid params\n");
@@ -805,6 +827,9 @@ int hfi_core_unmap_iova(unsigned long iova, size_t size)
 
 	HFI_CORE_DBG_H("+\n");
 
+	if (!smp_load_acquire(&drv_data))
+		return -ENODEV;
+
 	if (!iova || !size) {
 		HFI_CORE_ERR("invalid params\n");
 		return -EINVAL;
@@ -824,6 +849,9 @@ EXPORT_SYMBOL_GPL(hfi_core_unmap_iova);
 int hfi_core_notify_rsp_timeout(struct hfi_core_session *hfi_session)
 {
 	HFI_CORE_DBG_H("+\n");
+
+	if (!smp_load_acquire(&drv_data))
+		return -ENODEV;
 
 	if (!hfi_session) {
 		HFI_CORE_ERR("invalid params\n");

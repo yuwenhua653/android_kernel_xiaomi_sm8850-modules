@@ -842,7 +842,7 @@ struct sde_cesta_client *sde_cesta_create_client(u32 cesta_index, char *client_n
 	return client;
 }
 
-void sde_cesta_destroy_client(struct sde_cesta_client *client)
+static __maybe_unused void sde_cesta_destroy_client(struct sde_cesta_client *client)
 {
 	struct sde_cesta *cesta;
 
@@ -1097,7 +1097,7 @@ static int sde_cesta_get_io_resources(struct msm_io_res *io_res, void *data)
 	return 0;
 }
 
-int sde_cesta_bind(struct device *dev, struct device *master, void *data)
+static int sde_cesta_bind(struct device *dev, struct device *master, void *data)
 {
 	struct platform_device *pdev = to_platform_device(dev);
 	struct sde_cesta *cesta;
@@ -1142,7 +1142,7 @@ int sde_cesta_bind(struct device *dev, struct device *master, void *data)
 	return 0;
 }
 
-void sde_cesta_unbind(struct device *dev, struct device *master, void *data)
+static void sde_cesta_unbind(struct device *dev, struct device *master, void *data)
 {
 	struct platform_device *pdev = to_platform_device(dev);
 	struct sde_cesta *cesta;
@@ -1232,7 +1232,6 @@ static int sde_cesta_probe(struct platform_device *pdev)
 	if (!cesta)
 		return -ENOMEM;
 
-	platform_set_drvdata(pdev, cesta);
 	cesta->dev = &pdev->dev;
 
 	ret = of_property_read_u32(pdev->dev.of_node, "cell-index", &index);
@@ -1297,6 +1296,7 @@ static int sde_cesta_probe(struct platform_device *pdev)
 
 		path = of_icc_get(&pdev->dev, bus_name);
 		if (IS_ERR_OR_NULL(path)) {
+			ret = path ? PTR_ERR(path) : -ENODEV;
 			SDE_ERROR_CESTA("of_icc_get failed for %s, ret:%ld\n",
 					bus_name, PTR_ERR(path));
 			goto fail;
@@ -1305,6 +1305,7 @@ static int sde_cesta_probe(struct platform_device *pdev)
 
 		path = of_icc_get(&pdev->dev, bus_name);
 		if (IS_ERR_OR_NULL(path)) {
+			ret = path ? PTR_ERR(path) : -ENODEV;
 			SDE_ERROR_CESTA("of_icc_get for idle failed for %s, ret:%ld\n",
 					bus_name, PTR_ERR(path));
 			goto fail;
@@ -1323,6 +1324,7 @@ static int sde_cesta_probe(struct platform_device *pdev)
 
 	path = of_icc_get(&pdev->dev, DATA_BUS_SW_CLIENT_0_NAME);
 	if (IS_ERR_OR_NULL(path)) {
+		ret = path ? PTR_ERR(path) : -ENODEV;
 		SDE_ERROR_CESTA("of_icc_get failed for %s, ret:%ld\n",
 					DATA_BUS_SW_CLIENT_0_NAME, PTR_ERR(path));
 		goto fail;
@@ -1332,6 +1334,7 @@ static int sde_cesta_probe(struct platform_device *pdev)
 	cesta->crm_dev = crm_get_device("disp_crm");
 	if (IS_ERR_OR_NULL(cesta->crm_dev)) {
 		SDE_ERROR_CESTA("get crm_dev failed:%ld\n", PTR_ERR(cesta->crm_dev));
+		ret = -EPROBE_DEFER;
 		cesta->crm_dev = NULL;
 		goto fail;
 	}
@@ -1377,6 +1380,7 @@ static int sde_cesta_probe(struct platform_device *pdev)
 
 	xo_clk = devm_clk_get(dev, "xo");
 	if (IS_ERR(xo_clk)) {
+		ret = PTR_ERR(xo_clk);
 		SDE_ERROR_CESTA("failed to get xo clock");
 		goto fail;
 	}
@@ -1391,6 +1395,7 @@ static int sde_cesta_probe(struct platform_device *pdev)
 	pr_info("sde cesta index:%d, hw_drv_ver:0x%x probed successfully\n",
 			index, cesta->hw_drv_ver);
 
+	platform_set_drvdata(pdev, cesta);
 	ret = component_add(&pdev->dev, &sde_cesta_comp_ops);
 	if (ret) {
 		SDE_ERROR_CESTA("component add failed, ret:%d\n", ret);
@@ -1400,6 +1405,9 @@ static int sde_cesta_probe(struct platform_device *pdev)
 	return 0;
 
 fail:
+	if (cesta_list[index] == cesta)
+		cesta_list[index] = NULL;
+	platform_set_drvdata(pdev, NULL);
 	sde_cesta_deinit(pdev, cesta);
 
 	return ret;

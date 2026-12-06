@@ -1889,7 +1889,7 @@ static void ipclite_recover_v0(enum ipcmem_host_type core_id)
 /* API Definition End - Minor Version 0*/
 
 /* Versioned Functions Start */
-int ipclite_init(struct platform_device *pdev)
+static int ipclite_init(struct platform_device *pdev)
 {
 	if (api_list_t.init == NULL) {
 		IPCLITE_LOG(ERR, "Unassigned function : %s", __func__);
@@ -2040,8 +2040,8 @@ static int ipclite_version_setup(struct device_node *pn)
 		return ret;
 	}
 
-	/* Verify IPCLite Version - if version does not match crash the system */
-	BUG_ON(major_ver != MAJOR_VERSION || minor_ver > MINOR_VERSION);
+	if (major_ver != MAJOR_VERSION || minor_ver > MINOR_VERSION)
+		return -EPROTONOSUPPORT;
 
 	return ret;
 }

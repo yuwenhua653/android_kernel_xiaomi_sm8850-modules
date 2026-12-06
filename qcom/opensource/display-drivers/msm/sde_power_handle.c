@@ -633,7 +633,7 @@ exit:
 	return ret;
 }
 
-int sde_power_mmrm_callback(
+static int sde_power_mmrm_callback(
 	struct mmrm_client_notifier_data *notifier_data)
 {
 	struct dss_clk_mmrm_cb *mmrm_cb_data =
@@ -709,7 +709,11 @@ static int sde_power_parse_dt_hwfence_soccp(struct platform_device *pdev,
 	if (rc || !soccp_ph)
 		return 0; /* target does not have soccp */
 
+#ifdef MYRON_PRIMARY_DISPLAY
+	phandle->hw_fence_enable = IS_ENABLED(CONFIG_QTI_HW_FENCE);
+#else
 	phandle->hw_fence_enable = true;
+#endif
 
 	return rc;
 }

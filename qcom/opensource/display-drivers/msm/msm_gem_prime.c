@@ -25,9 +25,13 @@
 
 #include <drm/drm_drv.h>
 
+#include <linux/dma-heap-system.h>
+#if __has_include(<linux/qcom-dma-mapping.h>)
 #include <linux/qcom-dma-mapping.h>
+#endif
 #include <linux/dma-buf.h>
 #include <linux/version.h>
+#if __has_include(<linux/mem-buf.h>)
 #include <linux/mem-buf.h>
 #include <soc/qcom/secure_buffer.h>
 #if (KERNEL_VERSION(6, 1, 0) <= LINUX_VERSION_CODE)
@@ -35,6 +39,7 @@
 #elif (KERNEL_VERSION(5, 15, 0) > LINUX_VERSION_CODE)
 #include <linux/ion.h>
 #include <linux/msm_ion.h>
+#endif
 #endif
 
 struct msm_gem_prime_vmid_flags {
@@ -119,6 +124,10 @@ static int msm_gem_prime_get_vmid_flags(struct dma_buf *dma_buf, struct msm_kms 
 					struct msm_gem_prime_vmid_flags *vmid_flags,
 					unsigned long *dma_map_attrs)
 {
+	if (dma_heap_is_system_buffer(dma_buf))
+		return 0;
+
+#if __has_include(<linux/mem-buf.h>)
 	int *vmid_list, *perms_list;
 	int nelems = 0, ret = 0, i;
 
@@ -155,8 +164,11 @@ static int msm_gem_prime_get_vmid_flags(struct dma_buf *dma_buf, struct msm_kms 
 	/* mem_buf_dma_buf_copy_vmperm uses kmemdup, do kfree to free up the memory */
 	kfree(vmid_list);
 	kfree(perms_list);
-
 	return ret;
+#else
+	/* A foreign export requires the owning hypervisor's VM permission list. */
+	return -EOPNOTSUPP;
+#endif
 }
 
 struct drm_gem_object *msm_gem_prime_import(struct drm_device *dev,
@@ -169,7 +181,7 @@ struct drm_gem_object *msm_gem_prime_import(struct drm_device *dev,
 	struct msm_drm_private *priv;
 	struct msm_kms *kms;
 	struct msm_gem_prime_vmid_flags vmid_flags = {0};
-	bool lazy_unmap = true;
+	bool __maybe_unused lazy_unmap = true;
 	int ret;
 	unsigned long dma_map_attrs = 0;
 
@@ -179,16 +191,10 @@ struct drm_gem_object *msm_gem_prime_import(struct drm_device *dev,
 	priv = dev->dev_private;
 	kms = priv->kms;
 
-	if (dma_buf->priv && !dma_buf->ops->begin_cpu_access) {
+	if (drm_gem_is_prime_exported_dma_buf(dev, dma_buf)) {
 		obj = dma_buf->priv;
-		if (obj->dev == dev) {
-			/*
-			 * Importing dmabuf exported from out own gem increases
-			 * refcount on gem itself instead of f_count of dmabuf.
-			 */
-			drm_gem_object_get(obj);
-			return obj;
-		}
+		drm_gem_object_get(obj);
+		return obj;
 	}
 
 	if (!dev->driver->gem_prime_import_sg_table) {
@@ -247,7 +253,8 @@ struct drm_gem_object *msm_gem_prime_import(struct drm_device *dev,
 	attach = dma_buf_attach(dma_buf, attach_dev);
 	if (IS_ERR(attach)) {
 		DRM_ERROR("dma_buf_attach failure, err=%ld\n", PTR_ERR(attach));
-		return ERR_CAST(attach);
+		ret = PTR_ERR(attach);
+		goto fail_put;
 	}
 
 	/*
@@ -255,8 +262,10 @@ struct drm_gem_object *msm_gem_prime_import(struct drm_device *dev,
 	 * must be called now to allow user-space to perform cpu sync begin/end
 	 * otherwise do delayed mapping during the commit.
 	 */
+#ifdef DMA_ATTR_DELAYED_UNMAP
 	if (lazy_unmap)
 		attach->dma_map_attrs |= DMA_ATTR_DELAYED_UNMAP;
+#endif
 
 	attach->dma_map_attrs |= dma_map_attrs;
 

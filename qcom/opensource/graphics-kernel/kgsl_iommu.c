@@ -10,8 +10,8 @@
 #include <linux/of_device.h>
 #include <linux/of_platform.h>
 #include <linux/scatterlist.h>
-#include <linux/qcom-iommu-util.h>
-#include <linux/qcom-io-pgtable.h>
+#include <linux/qcom-smmu-context.h>
+#include <linux/io-pgtable.h>
 #include <linux/seq_file.h>
 #include <linux/delay.h>
 #include <linux/pm_runtime.h>
@@ -23,7 +23,9 @@
 #endif
 #include <linux/random.h>
 #include <linux/regulator/consumer.h>
+#if IS_ENABLED(CONFIG_QCOM_SECURE_BUFFER)
 #include <soc/qcom/secure_buffer.h>
+#endif
 
 #include "adreno.h"
 #include "kgsl_device.h"
@@ -62,6 +64,23 @@ static struct kmem_cache *addr_entry_cache;
 
 /* These are dummy TLB ops for the io-pgtable instances */
 
+static_assert(KGSL_IOMMU_PAGEFAULT_TYPES == ilog2(IOMMU_FAULT_TRANSACTION_STALLED) + 1);
+
+/*
+ * struct kgsl_iommu_pt - Iommu pagetable structure private to kgsl driver
+ * @base: Container of the base kgsl pagetable
+ * @ttbr0: register value to set when using this pagetable
+ * @pgtbl_ops: Pagetable operations for mapping/unmapping buffers
+ * @cfg: Stage-1 configuration for the per-process TTBR0 table
+ */
+struct kgsl_iommu_pt {
+	struct kgsl_pagetable base;
+	u64 ttbr0;
+
+	struct io_pgtable_ops *pgtbl_ops;
+	struct io_pgtable_cfg cfg;
+};
+
 static void _tlb_flush_all(void *cookie)
 {
 }
@@ -87,14 +106,57 @@ static struct kgsl_iommu_pt *to_iommu_pt(struct kgsl_pagetable *pagetable)
 	return container_of(pagetable, struct kgsl_iommu_pt, base);
 }
 
+#ifdef MYRON_KGSL
+/*
+ * The ARM SMMU's runtime_resume restores cb->ttbr[0] (the boot table).
+ * HWSCHED switches TTBR0 directly, so the cached value can differ from
+ * the current process table. A resume halfway through a command stream
+ * can restore the default TTBR0 while leaving CONTEXTIDR unchanged.
+ *
+ * The gfx3d_* DT clients do not vote for runtime PM as KGSL runs jobs.
+ * Link the virtual gmu_cx device that KGSL actually resumes to the real
+ * SMMU, not the qcom,kgsl-smmu-v2 frontend. Let the PM core release the
+ * supplier at slumber and unwind failed resumes.
+ */
+int kgsl_iommu_link_cx(struct kgsl_device *device)
+{
+	struct kgsl_iommu *iommu = KGSL_IOMMU(device);
+	struct kgsl_pagetable *pt = device->mmu.defaultpagetable;
+	struct device *cx = device->pwrctrl.gmu_cx_pd;
+	struct device *smmu;
+	u32 flags = DL_FLAG_STATELESS | DL_FLAG_PM_RUNTIME;
+
+	if (IS_ERR_OR_NULL(pt) || IS_ERR_OR_NULL(cx) ||
+	    !test_bit(KGSL_MMU_IOPGTABLE, &device->mmu.features))
+		return -ENODEV;
+	smmu = to_iommu_pt(pt)->cfg.iommu_dev;
+	if (!smmu || smmu == cx || !pm_runtime_enabled(cx))
+		return -ENODEV;
+	if (iommu->cx_smmu_link)
+		return -EALREADY;
+
+	if (pm_runtime_active(cx))
+		flags |= DL_FLAG_RPM_ACTIVE;
+	iommu->cx_smmu_link = device_link_add(cx, smmu, flags);
+	if (!iommu->cx_smmu_link)
+		return -EINVAL;
+
+	dev_info(device->dev, "MYRON24 GPU PM %s -> %s provider_rpm=%u\n",
+		 dev_name(cx), dev_name(smmu), pm_runtime_enabled(smmu));
+	return 0;
+}
+#endif
+
 static u32 get_llcc_flags(struct kgsl_mmu *mmu)
 {
 	if (!test_bit(KGSL_MMU_LLCC_ENABLE, &mmu->features))
 		return 0;
 
 	/* Return no-write-allocate if mmu feature for no-write-allocate is set */
+#ifdef IOMMU_SYS_CACHE_NWA
 	if (test_bit(KGSL_MMU_FORCE_LLCC_NWA, &mmu->features))
 		return IOMMU_SYS_CACHE_NWA;
+#endif
 
 	/* Return 0 as default llcc allocation policy */
 	return 0;
@@ -252,17 +314,11 @@ static int _iopgtbl_unmap_pages(struct kgsl_iommu_pt *pt, u64 gpuaddr,
 		size_t ret, size_to_unmap, remaining, pgcount;
 
 		remaining = (size - unmapped);
-		size_to_unmap = iommu_pgsize(pt->info.cfg.pgsize_bitmap,
+		size_to_unmap = iommu_pgsize(pt->cfg.pgsize_bitmap,
 				gpuaddr, gpuaddr, remaining, &pgcount);
 		if (size_to_unmap == 0)
 			break;
-#if (KERNEL_VERSION(6, 1, 0) <= LINUX_VERSION_CODE)
-		ret = qcom_arm_lpae_unmap_pages(ops, gpuaddr, size_to_unmap,
-				pgcount, NULL);
-#else
-		ret = ops->unmap_pages(ops, gpuaddr, size_to_unmap,
-				pgcount, NULL);
-#endif
+		ret = ops->unmap_pages(ops, gpuaddr, size_to_unmap, pgcount, NULL);
 		if (ret == 0)
 			break;
 
@@ -321,65 +377,44 @@ static size_t _iopgtbl_map_sg(struct kgsl_iommu_pt *pt, u64 gpuaddr,
 	u64 addr = gpuaddr;
 	int ret, i;
 
-#if (KERNEL_VERSION(6, 1, 0) <= LINUX_VERSION_CODE)
-	if (IS_ENABLED(CONFIG_IOMMU_IO_PGTABLE_LPAE)) {
-		ret = qcom_arm_lpae_map_sg(ops, addr, sgt->sgl, sgt->nents, prot,
-			GFP_KERNEL, &mapped);
-#else
-	if (ops->map_sg) {
-		ret = ops->map_sg(ops, addr, sgt->sgl, sgt->nents, prot,
-			GFP_KERNEL, &mapped);
-#endif
-		if (ret) {
-			_iopgtbl_unmap(pt, gpuaddr, mapped);
-			return 0;
-		}
-		return mapped;
-	}
-
-	for_each_sg(sgt->sgl, sg, sgt->nents, i) {
-		size_t size = sg->length, map_size = 0;
+	/* map_pages can stop at a table boundary even on success. */
+	for_each_sg(sgt->sgl, sg, sgt->orig_nents, i) {
+		size_t left = sg->length;
 		phys_addr_t phys = sg_phys(sg);
 
-		ret = ops->map_pages(ops, addr, phys, PAGE_SIZE, size >> PAGE_SHIFT,
-				     prot, GFP_KERNEL, &map_size);
-		if (ret) {
-			_iopgtbl_unmap(pt, gpuaddr, mapped);
-			return 0;
+		if (!IS_ALIGNED(phys | addr | left, PAGE_SIZE))
+			goto rollback;
+		while (left) {
+			size_t done = 0;
+			size_t count;
+			size_t page_size = iommu_pgsize(pt->cfg.pgsize_bitmap, addr,
+							phys, left, &count);
+
+			if (!page_size || !count)
+				goto rollback;
+			ret = ops->map_pages(ops, addr, phys, page_size, count, prot,
+					     GFP_KERNEL, &done);
+			mapped += done;
+			if (ret || !done || done > left)
+				goto rollback;
+			addr += done;
+			phys += done;
+			left -= done;
 		}
-		addr += size;
-		mapped += map_size;
 	}
 
 	return mapped;
+
+rollback:
+	if (mapped)
+		_iopgtbl_unmap(pt, gpuaddr, mapped);
+	return 0;
 }
 
 static void kgsl_iommu_send_tlb_hint(struct kgsl_mmu *mmu, u32 tlb_hint)
 {
-	struct kgsl_device *device = KGSL_MMU_DEVICE(mmu);
-	struct kgsl_iommu *iommu = &mmu->iommu;
-	bool skip_tlb_mgnt = tlb_hint & KGSL_MMU_TLB_HINT_SKIP_MGNT;
-	bool skip_tlb_flush = tlb_hint & KGSL_MMU_TLB_HINT_SKIP_FLUSH;
-
-	/*
-	 * Send skip TLB hints for user context, LPAC context, and GMU domains
-	 * to the SMMU driver to skip TLB operations during slumber. This will
-	 * help avoid unnecessary CX GDSC toggling.
-	 */
-	qcom_skip_tlb_management(&iommu->user_context.pdev->dev,
-		skip_tlb_mgnt);
-	if (iommu->lpac_context.domain)
-		qcom_skip_tlb_management(&iommu->lpac_context.pdev->dev,
-			skip_tlb_mgnt);
-	if (device->gmu_core.domain)
-		qcom_skip_tlb_management(&device->gmu_core.pdev->dev,
-			skip_tlb_mgnt);
-	/*
-	 * TLB operations are skipped during slumber. Incase CX doesn't
-	 * go down, it can result in incorrect translations due to stale
-	 * TLB entries. Flush TLB before boot up to ensure fresh start.
-	 */
-	if (!skip_tlb_mgnt && !skip_tlb_flush)
+	/* ACK keeps invalidations enabled throughout slumber. */
+	if (!(tlb_hint & (KGSL_MMU_TLB_HINT_SKIP_MGNT | KGSL_MMU_TLB_HINT_SKIP_FLUSH)))
 		kgsl_iommu_flush_tlb(mmu);
 }
 
@@ -646,8 +681,14 @@ _kgsl_iommu_map(struct kgsl_mmu *mmu, struct iommu_domain *domain,
 static int kgsl_iommu_secure_map(struct kgsl_pagetable *pagetable,
 		struct kgsl_memdesc *memdesc)
 {
-	struct kgsl_iommu *iommu = &pagetable->mmu->iommu;
-	struct iommu_domain *domain = to_iommu_domain(&iommu->secure_context);
+	struct iommu_domain *domain;
+
+	if (IS_ERR_OR_NULL(pagetable) || !pagetable->mmu ||
+	    !pagetable->mmu->secured || pagetable->name != KGSL_MMU_SECURE_PT)
+		return -EOPNOTSUPP;
+	domain = to_iommu_domain(&pagetable->mmu->iommu.secure_context);
+	if (IS_ERR_OR_NULL(domain))
+		return -ENODEV;
 
 	return _kgsl_iommu_map(pagetable->mmu, domain, memdesc);
 }
@@ -849,12 +890,13 @@ static int kgsl_iommu_reserve_global_gpuaddr(struct kgsl_mmu *mmu,
 		return -EINVAL;
 
 	if (memdesc->flags & KGSL_MEMFLAGS_SECURE) {
-		int ret = kgsl_iommu_get_gpuaddr(mmu->securepagetable, memdesc);
-
-		WARN_ON(ret);
-
-		return ret;
+		if (!mmu->secured || IS_ERR_OR_NULL(mmu->securepagetable))
+			return -EOPNOTSUPP;
+		return kgsl_iommu_get_gpuaddr(mmu->securepagetable, memdesc);
 	}
+
+	if (IS_ERR_OR_NULL(mmu->defaultpagetable))
+		return -ENODEV;
 
 	offset = global_get_offset(device, memdesc->size + padding, &memdesc->priv);
 
@@ -1117,6 +1159,20 @@ static void kgsl_iommu_print_fault(struct kgsl_mmu *mmu,
 		ctxt->name, ptbase,
 		(flags & IOMMU_FAULT_WRITE) ? "write" : "read", fault_type);
 
+#ifdef MYRON_KGSL
+	if (context && context->proc_priv && mmu->iommu.cx_smmu_link) {
+		u64 expected = kgsl_mmu_pagetable_get_ttbr0(context->proc_priv->pagetable);
+		u64 boot = kgsl_mmu_pagetable_get_ttbr0(mmu->defaultpagetable);
+		struct device *smmu = mmu->iommu.cx_smmu_link->supplier;
+
+		dev_err(device->dev,
+			"MYRON24 GPU fault ctx=%u process_pt=%u default_pt=%u smmu_active=%u pm_refs=%d\n",
+			contextid, MMU_SW_PT_BASE(ptbase) == expected,
+			MMU_SW_PT_BASE(ptbase) == boot, pm_runtime_active(smmu),
+			atomic_read(&smmu->power.usage_count));
+	}
+#endif
+
 	if (gpudev->iommu_fault_block) {
 		u32 fsynr1 = KGSL_IOMMU_GET_CTX_REG(ctxt,
 			KGSL_IOMMU_CTX_FSYNR1);
@@ -1301,7 +1357,7 @@ static int kgsl_iommu_lpac_fault_handler(struct iommu_domain *domain,
 		addr, flags);
 }
 
-static int kgsl_iommu_secure_fault_handler(struct iommu_domain *domain,
+static __maybe_unused int kgsl_iommu_secure_fault_handler(struct iommu_domain *domain,
 	struct device *dev, unsigned long addr, int flags, void *token)
 {
 	struct kgsl_mmu *mmu = token;
@@ -1365,21 +1421,21 @@ static u64 kgsl_iommu_get_ttbr0(struct kgsl_pagetable *pagetable)
 }
 
 /* Set TTBR0 for the given context with the specific configuration */
-static void kgsl_iommu_set_ttbr0(struct kgsl_iommu_context *context,
+static int kgsl_iommu_set_ttbr0(struct kgsl_iommu_context *context,
 		struct kgsl_mmu *mmu, const struct io_pgtable_cfg *pgtbl_cfg)
 {
-	struct adreno_smmu_priv *adreno_smmu;
+	struct adreno_smmu_priv *priv = &context->adreno_smmu;
+	int ret;
 
-	/* Quietly return if the context doesn't have a domain */
 	if (!context->domain)
-		return;
+		return 0;
+	if (!priv->cookie || !priv->set_ttbr0_cfg)
+		return -ENODEV;
 
-	adreno_smmu = dev_get_drvdata(&context->pdev->dev);
-
-	/* Enable CX and clocks before we call into SMMU to setup registers */
 	kgsl_iommu_enable_clk(mmu);
-	adreno_smmu->set_ttbr0_cfg(adreno_smmu->cookie, pgtbl_cfg);
+	ret = priv->set_ttbr0_cfg(priv->cookie, pgtbl_cfg);
 	kgsl_iommu_disable_clk(mmu);
+	return ret;
 }
 
 static int kgsl_iommu_get_context_bank(struct kgsl_pagetable *pt, struct kgsl_context *context)
@@ -1428,21 +1484,8 @@ static void kgsl_iommu_destroy_pagetable(struct kgsl_pagetable *pagetable)
 {
 	struct kgsl_iommu_pt *pt = to_iommu_pt(pagetable);
 
-	qcom_free_io_pgtable_ops(pt->pgtbl_ops);
+	free_io_pgtable_ops(pt->pgtbl_ops);
 	kfree(pt);
-}
-
-static void _enable_gpuhtw_llc(struct kgsl_mmu *mmu, struct iommu_domain *domain)
-{
-	if (!test_bit(KGSL_MMU_LLCC_ENABLE, &mmu->features))
-		return;
-
-	if (mmu->subtype == KGSL_IOMMU_SMMU_V500) {
-		if (!test_bit(KGSL_MMU_IO_COHERENT, &mmu->features))
-			iommu_set_pgtable_quirks(domain,
-					IO_PGTABLE_QUIRK_QCOM_USE_LLC_NWA);
-	} else
-		iommu_set_pgtable_quirks(domain, IO_PGTABLE_QUIRK_ARM_OUTER_WBWA);
 }
 
 int kgsl_set_smmu_aperture(struct kgsl_device *device,
@@ -1453,9 +1496,9 @@ int kgsl_set_smmu_aperture(struct kgsl_device *device,
 	if (!test_bit(KGSL_MMU_SMMU_APERTURE, &device->mmu.features))
 		return 0;
 
-	ret = qcom_scm_kgsl_set_smmu_aperture(context->cb_num);
+	ret = qcom_scm_set_gpu_smmu_aperture(context->cb_num);
 	if (ret == -EBUSY)
-		ret = qcom_scm_kgsl_set_smmu_aperture(context->cb_num);
+		ret = qcom_scm_set_gpu_smmu_aperture(context->cb_num);
 
 	if (ret)
 		dev_err(&device->pdev->dev, "Unable to set the SMMU aperture: %d. The aperture needs to be set to use per-process pagetables\n",
@@ -1501,23 +1544,25 @@ static int kgsl_iopgtbl_alloc(struct kgsl_iommu_context *ctx, struct kgsl_iommu_
 {
 	struct adreno_smmu_priv *adreno_smmu = dev_get_drvdata(&ctx->pdev->dev);
 	const struct io_pgtable_cfg *cfg = NULL;
-	void *domain = (void *)adreno_smmu->cookie;
+	void *domain;
 
-	if (adreno_smmu->cookie)
+	if (adreno_smmu && adreno_smmu->cookie && adreno_smmu->get_ttbr1_cfg)
 		cfg = adreno_smmu->get_ttbr1_cfg(adreno_smmu->cookie);
 	if (!cfg)
 		return -ENODEV;
 
-	pt->info = adreno_smmu->pgtbl_info;
-	pt->info.cfg = *cfg;
-	pt->info.cfg.quirks &= ~IO_PGTABLE_QUIRK_ARM_TTBR1;
-	pt->info.cfg.tlb = &kgsl_iopgtbl_tlb_ops;
-	pt->pgtbl_ops = qcom_alloc_io_pgtable_ops(QCOM_ARM_64_LPAE_S1, &pt->info, domain);
+	if (!(cfg->quirks & IO_PGTABLE_QUIRK_ARM_TTBR1))
+		return -EINVAL;
+	domain = (void *)adreno_smmu->cookie;
+	pt->cfg = *cfg;
+	pt->cfg.quirks &= ~IO_PGTABLE_QUIRK_ARM_TTBR1;
+	pt->cfg.tlb = &kgsl_iopgtbl_tlb_ops;
+	pt->pgtbl_ops = alloc_io_pgtable_ops(ARM_64_LPAE_S1, &pt->cfg, domain);
 
 	if (!pt->pgtbl_ops)
 		return -ENOMEM;
 
-	pt->ttbr0 = pt->info.cfg.arm_lpae_s1_cfg.ttbr;
+	pt->ttbr0 = pt->cfg.arm_lpae_s1_cfg.ttbr;
 
 	return 0;
 }
@@ -1577,7 +1622,7 @@ static struct kgsl_pagetable *kgsl_iommu_default_pagetable(struct kgsl_mmu *mmu)
 }
 
 #if IS_ENABLED(CONFIG_QCOM_SECURE_BUFFER)
-static struct kgsl_pagetable *kgsl_iommu_secure_pagetable(struct kgsl_mmu *mmu)
+static __maybe_unused struct kgsl_pagetable *kgsl_iommu_secure_pagetable(struct kgsl_mmu *mmu)
 {
 	struct kgsl_iommu_pt *iommu_pt;
 
@@ -1602,7 +1647,7 @@ static struct kgsl_pagetable *kgsl_iommu_secure_pagetable(struct kgsl_mmu *mmu)
 	return &iommu_pt->base;
 }
 #else
-static struct kgsl_pagetable *kgsl_iommu_secure_pagetable(struct kgsl_mmu *mmu)
+static __maybe_unused struct kgsl_pagetable *kgsl_iommu_secure_pagetable(struct kgsl_mmu *mmu)
 {
 	return ERR_PTR(-EPERM);
 }
@@ -1733,6 +1778,10 @@ static void kgsl_iommu_close(struct kgsl_mmu *mmu)
 	/* Next, detach the context banks */
 	kgsl_iommu_detach_context(&iommu->user_context);
 	kgsl_iommu_detach_context(&iommu->lpac_context);
+#ifdef MYRON_KGSL
+	qcom_kgsl_csw_free(iommu->secure_csw);
+	iommu->secure_csw = NULL;
+#endif
 	kgsl_iommu_detach_context(&iommu->secure_context);
 
 	kgsl_free_secure_page(kgsl_secure_guard_page);
@@ -1867,6 +1916,16 @@ static int kgsl_iommu_start(struct kgsl_mmu *mmu)
 	struct kgsl_iommu *iommu = &mmu->iommu;
 
 	kgsl_iommu_enable_clk(mmu);
+
+#ifdef MYRON_KGSL
+	if (iommu->cx_smmu_link) {
+		struct device *smmu = iommu->cx_smmu_link->supplier;
+
+		dev_info_once(smmu, "MYRON24 GPU start smmu_active=%u pm_refs=%d\n",
+			      pm_runtime_active(smmu),
+			      atomic_read(&smmu->power.usage_count));
+	}
+#endif
 
 	/* Set the following registers only when the MMU type is QSMMU */
 	if (mmu->subtype != KGSL_IOMMU_SMMU_V500) {
@@ -2464,6 +2523,11 @@ static int kgsl_iommu_get_gpuaddr(struct kgsl_pagetable *pagetable,
 	int ret = 0;
 	u64 start, end, size, align;
 
+	if (!memdesc)
+		return -EINVAL;
+	if (IS_ERR_OR_NULL(pagetable))
+		return -ENODEV;
+
 	if (WARN_ON(kgsl_memdesc_use_cpu_map(memdesc)))
 		return -EINVAL;
 
@@ -2557,7 +2621,7 @@ static int kgsl_iommu_setup_context(struct kgsl_mmu *mmu,
 		struct kgsl_iommu_context *context, const char *name,
 		iommu_fault_handler_t handler)
 {
-	struct device_node *node = of_find_node_by_name(parent, name);
+	struct device_node *node = of_get_child_by_name(parent, name);
 	struct platform_device *pdev;
 	struct kgsl_device *device = KGSL_MMU_DEVICE(mmu);
 	int ret;
@@ -2566,11 +2630,17 @@ static int kgsl_iommu_setup_context(struct kgsl_mmu *mmu,
 		return -ENOENT;
 
 	pdev = of_find_device_by_node(node);
+	if (!pdev) {
+		of_node_put(node);
+		return -EPROBE_DEFER;
+	}
 	ret = of_dma_configure(&pdev->dev, node, true);
 	of_node_put(node);
 
-	if (ret)
+	if (ret) {
+		put_device(&pdev->dev);
 		return ret;
+	}
 
 	context->cb_num = -1;
 	context->name = name;
@@ -2583,40 +2653,40 @@ static int kgsl_iommu_setup_context(struct kgsl_mmu *mmu,
 
 	/* Create a new context */
 	context->domain = kgsl_iommu_domain_alloc(&context->pdev->dev);
-	if (!context->domain) {
-		/*FIXME: Put back the pdev here? */
-		return -ENODEV;
+	if (IS_ERR_OR_NULL(context->domain)) {
+		ret = PTR_ERR(context->domain) ?: -ENODEV;
+		goto release_device;
 	}
-
-	qcom_iommu_set_fault_model(context->domain, QCOM_IOMMU_FAULT_MODEL_NON_FATAL);
-
-	_enable_gpuhtw_llc(mmu, context->domain);
 
 	ret = iommu_attach_device(context->domain, &context->pdev->dev);
-	if (ret) {
-		/* FIXME: put back the device here? */
-		iommu_domain_free(context->domain);
-		context->domain = NULL;
-		return ret;
-	}
+	if (ret)
+		goto free_domain;
 
 	iommu_set_fault_handler(context->domain, handler, mmu);
 
 	context->cb_num = qcom_iommu_get_context_bank_nr(context->domain);
 
-	if (context->cb_num >= 0)
+	if (context->cb_num >= 0) {
+#ifdef MYRON_KGSL
+		dev_info(&pdev->dev, "myron: KGSL %s attached to CB%d\n",
+			 name, context->cb_num);
+#endif
 		return 0;
+	}
 
 	dev_err(&device->pdev->dev, "Couldn't get the context bank for %s: %d\n",
 		context->name, context->cb_num);
 
-	iommu_detach_device(context->domain, &context->pdev->dev);
+	ret = context->cb_num;
+	iommu_detach_device(context->domain, &pdev->dev);
+free_domain:
 	iommu_domain_free(context->domain);
-
-	/* FIXME: put back the device here? */
+release_device:
 	context->domain = NULL;
-
-	return context->cb_num;
+	context->pdev = NULL;
+	dev_set_drvdata(&pdev->dev, NULL);
+	put_device(&pdev->dev);
+	return ret;
 }
 
 static int iommu_probe_user_context(struct kgsl_device *device,
@@ -2672,13 +2742,17 @@ static int iommu_probe_user_context(struct kgsl_device *device,
 	pt = to_iommu_pt(mmu->defaultpagetable);
 
 	/* Enable TTBR0 on the default and LPAC contexts */
-	kgsl_iommu_set_ttbr0(&iommu->user_context, mmu, &pt->info.cfg);
+	ret = kgsl_iommu_set_ttbr0(&iommu->user_context, mmu, &pt->cfg);
+	if (ret)
+		goto err;
 
 	ret = kgsl_set_smmu_aperture(device, &iommu->user_context);
 	if (ret)
 		goto err;
 
-	kgsl_iommu_set_ttbr0(&iommu->lpac_context, mmu, &pt->info.cfg);
+	ret = kgsl_iommu_set_ttbr0(&iommu->lpac_context, mmu, &pt->cfg);
+	if (ret)
+		goto err;
 
 	ret = kgsl_set_smmu_lpac_aperture(device, &iommu->lpac_context);
 	if (ret < 0)
@@ -2687,6 +2761,10 @@ static int iommu_probe_user_context(struct kgsl_device *device,
 	return 0;
 
 err:
+	if (!IS_ERR_OR_NULL(mmu->defaultpagetable)) {
+		kgsl_iommu_set_ttbr0(&iommu->lpac_context, mmu, NULL);
+		kgsl_iommu_set_ttbr0(&iommu->user_context, mmu, NULL);
+	}
 	kgsl_mmu_putpagetable(mmu->defaultpagetable);
 	mmu->defaultpagetable = NULL;
 	kgsl_iommu_detach_context(&iommu->lpac_context);
@@ -2695,6 +2773,26 @@ err:
 	return ret;
 }
 
+/* Secure VMID assignment needs a secure allocator and domain provider. */
+#ifdef MYRON_KGSL
+static int iommu_probe_secure_context(struct kgsl_device *device, struct device_node *parent)
+{
+	struct kgsl_mmu *mmu = &device->mmu;
+	int ret;
+
+	/* The only protected client is the firmware CSW record. In particular
+	 * the public KGSL secure-pagetable allocator remains unavailable.
+	 */
+	mmu->secured = false;
+	if (!adreno_is_gen8(ADRENO_DEVICE(device)))
+		return -EOPNOTSUPP;
+	ret = kgsl_iommu_setup_context(mmu, parent, &mmu->iommu.secure_context,
+				       "gfx3d_secure", kgsl_iommu_secure_fault_handler);
+	if (ret)
+		dev_err(&device->pdev->dev, "myron: KGSL secure SID2 setup failed %d\n", ret);
+	return ret;
+}
+#else
 static int iommu_probe_secure_context(struct kgsl_device *device,
 		struct device_node *parent)
 {
@@ -2771,6 +2869,8 @@ static int iommu_probe_secure_context(struct kgsl_device *device,
 
 	return 0;
 }
+
+#endif
 
 static const char * const kgsl_iommu_clocks[] = {
 	"gcc_gpu_memnoc_gfx",

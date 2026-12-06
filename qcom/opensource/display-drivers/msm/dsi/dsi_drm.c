@@ -185,6 +185,7 @@ static void dsi_convert_to_msm_mode(const struct dsi_display_mode *dsi_mode,
 }
 
 static int dsi_bridge_attach(struct drm_bridge *bridge,
+			struct drm_encoder *encoder,
 			enum drm_bridge_attach_flags flags)
 {
 	struct dsi_bridge *c_bridge = to_dsi_bridge(bridge);
@@ -626,7 +627,7 @@ static bool dsi_bridge_mode_fixup(struct drm_bridge *bridge,
 	return true;
 }
 
-u32 dsi_drm_get_dfps_maxfps(void *display)
+static u32 dsi_drm_get_dfps_maxfps(void *display)
 {
 	u32 dfps_maxfps = 0;
 	struct dsi_display *dsi_display = display;
@@ -1589,11 +1590,19 @@ struct dsi_bridge *dsi_drm_bridge_init(struct dsi_display *display,
 	int rc = 0;
 	struct dsi_bridge *bridge;
 
+#ifdef MYRON_PRIMARY_DISPLAY
+	/* drm_bridge_attach() takes a reference in 6.18. The encoder and
+	 * the host's devres each release their own reference.
+	 */
+	bridge = devm_drm_bridge_alloc(dev->dev, struct dsi_bridge, base,
+					&dsi_bridge_ops);
+	if (IS_ERR(bridge))
+		return bridge;
+#else
 	bridge = kzalloc(sizeof(*bridge), GFP_KERNEL);
-	if (!bridge) {
-		rc = -ENOMEM;
-		goto error;
-	}
+	if (!bridge)
+		return ERR_PTR(-ENOMEM);
+#endif
 
 	bridge->display = display;
 	bridge->base.funcs = &dsi_bridge_ops;
@@ -1608,14 +1617,17 @@ struct dsi_bridge *dsi_drm_bridge_init(struct dsi_display *display,
 
 	return bridge;
 error_free_bridge:
+#ifndef MYRON_PRIMARY_DISPLAY
 	kfree(bridge);
-error:
+#endif
 	return ERR_PTR(rc);
 }
 
 void dsi_drm_bridge_cleanup(struct dsi_bridge *bridge)
 {
+#ifndef MYRON_PRIMARY_DISPLAY
 	kfree(bridge);
+#endif
 }
 
 static bool is_valid_poms_switch(struct dsi_display_mode *mode_a,

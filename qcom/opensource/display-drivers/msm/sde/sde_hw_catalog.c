@@ -12,7 +12,13 @@
 #include <linux/soc/qcom/llcc-qcom.h>
 #include <linux/pm_qos.h>
 #include <soc/qcom/of_common.h>
+#ifdef MYRON_PRIMARY_DISPLAY
+#include <linux/soc/qcom/smem.h>
+#include <linux/soc/qcom/socinfo.h>
+#include <linux/unaligned.h>
+#else
 #include <soc/qcom/socinfo.h>
+#endif
 
 #include "sde_hw_mdss.h"
 #include "sde_hw_catalog.h"
@@ -2857,7 +2863,12 @@ static int sde_wb_parse_dt(struct device_node *np, struct sde_mdss_cfg *sde_cfg)
 
 		if (SDE_HW_MAJOR(sde_cfg->hw_rev) >= SDE_HW_MAJOR(SDE_HW_VER_900)) {
 			set_bit(SDE_WB_PROG_LINE, &wb->features);
+#ifdef MYRON_PRIMARY_DISPLAY
+			if (test_bit(SDE_SYS_CACHE_DISP_WB, sde_cfg->sde_sys_cache_type_map))
+				set_bit(SDE_WB_SYS_CACHE, &wb->features);
+#else
 			set_bit(SDE_WB_SYS_CACHE, &wb->features);
+#endif
 		}
 
 		if (SDE_HW_MAJOR(sde_cfg->hw_rev) >= SDE_HW_MAJOR(SDE_HW_VER_B00))
@@ -4119,11 +4130,26 @@ static int sde_cache_parse_dt(struct device_node *np,
 		return -EINVAL;
 	}
 
+#ifdef MYRON_PRIMARY_DISPLAY
+	/*
+	 * Canoe DT describes LLCC even when this ACK build has no provider.
+	 * llcc_slice_getd() then returns NULL. Remove the optional use cases
+	 * before SSPP and WB derive their caps. Keep real provider errors.
+	 */
+	if (!IS_REACHABLE(CONFIG_QCOM_LLCC)) {
+		bitmap_zero(sde_cfg->sde_sys_cache_type_map, SDE_SYS_CACHE_MAX);
+		clear_bit(SDE_FEATURE_SYS_CACHE_NSE, sde_cfg->features);
+		clear_bit(SDE_FEATURE_SYS_CACHE_STALING, sde_cfg->features);
+		pr_notice("MYRON23 LLCC unavailable: SDE display/writeback cache disabled\n");
+		return 0;
+	}
+#endif
 	llcc_node = of_find_node_by_name(NULL, "cache-controller");
 	if (!llcc_node) {
 		SDE_DEBUG("cache controller missing, will disable img cache\n");
 		return 0;
 	}
+	of_node_put(llcc_node);
 
 	for (i = 0; i < SDE_SYS_CACHE_MAX; i++) {
 		struct sde_sc_cfg *sc_cfg = &sde_cfg->sc_cfg[i];
@@ -7044,6 +7070,45 @@ static int sde_hw_check_ssip_fuse(struct drm_device *dev, struct sde_mdss_cfg *s
 	return rc;
 }
 
+#ifdef MYRON_PRIMARY_DISPLAY
+/* The firmware split feature data from the subset bitmap in SoC info v0.21. */
+static bool sde_display_gdsc2_disabled(void)
+{
+	const unsigned int display = 4;
+	const struct socinfo *info;
+	const u8 *buf;
+	size_t len, offset;
+	u32 format, part;
+
+	info = qcom_smem_get(QCOM_SMEM_HOST_ANY, SMEM_HW_SW_BUILD_ID, &len);
+	if (IS_ERR(info) || len < offsetofend(struct socinfo, nsubset_parts_array_offset))
+		return false;
+
+	format = le32_to_cpu(info->fmt);
+	if (SOCINFO_MAJOR(format) || SOCINFO_MINOR(format) < 14 ||
+	    le32_to_cpu(info->num_subset_parts) <= display)
+		return false;
+
+	buf = (const u8 *)info;
+	offset = le32_to_cpu(info->nsubset_parts_array_offset);
+	if (!offset || offset + (display + 1) * sizeof(u32) > len)
+		return false;
+
+	part = get_unaligned_le32(buf + offset + display * sizeof(u32));
+	if (part & BIT(0))
+		return false;
+	if (SOCINFO_MINOR(format) >= 21) {
+		if (len < offsetofend(struct socinfo, nsubpart_feat_array_offset))
+			return false;
+		offset = le32_to_cpu(info->nsubpart_feat_array_offset);
+		if (!offset || offset + (display + 1) * sizeof(u32) > len)
+			return false;
+		part = get_unaligned_le32(buf + offset + display * sizeof(u32));
+	}
+	return part == QULTIV_DISP_GDSC2_DISABLED || part == QULTIV_DISP_GDSC2_DISABLED_1;
+}
+#endif
+
 static int sde_hw_check_qultivate_fuse(struct drm_device *dev, struct sde_mdss_cfg *sde_cfg)
 {
 	struct platform_device *pdev;
@@ -7051,7 +7116,9 @@ static int sde_hw_check_qultivate_fuse(struct drm_device *dev, struct sde_mdss_c
 	int rc = -EINVAL;
 	uint32_t fuse = 0;
 	bool enable = false;
+#ifndef MYRON_PRIMARY_DISPLAY
 	int disp_part_count = 0;
+#endif
 	u32 *part_info = NULL;
 
 	if (!dev || !dev->dev || !sde_cfg) {
@@ -7066,6 +7133,10 @@ static int sde_hw_check_qultivate_fuse(struct drm_device *dev, struct sde_mdss_c
 		return 0;
 	}
 
+#ifdef MYRON_PRIMARY_DISPLAY
+	if (sde_display_gdsc2_disabled())
+		fuse |= BIT(29);
+#else
 	if (!socinfo_get_part_info(PART_DISPLAY)) {
 		disp_part_count = socinfo_get_part_count(PART_DISPLAY);
 
@@ -7077,6 +7148,7 @@ static int sde_hw_check_qultivate_fuse(struct drm_device *dev, struct sde_mdss_c
 			socinfo_get_subpart_info(PART_DISPLAY, part_info, disp_part_count);
 		}
 	}
+#endif
 
 	if (sde_cfg->qultivate_rev == SDE_QULTIVATE_SW_REV1) {
 		config_v1 = kzalloc(sizeof(struct sde_qultivate_config_v1), GFP_KERNEL);

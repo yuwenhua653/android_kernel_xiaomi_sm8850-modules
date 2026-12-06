@@ -827,7 +827,11 @@ static void kgsl_pwrscale_tz_init(struct kgsl_device *device, struct platform_de
 
 void kgsl_pwrscale_init(struct kgsl_device *device, struct platform_device *pdev)
 {
-	if (device->host_based_dcvs)
+	if (IS_ENABLED(MYRON_KGSL) && device->host_based_dcvs) {
+		dev_err(&pdev->dev, "myron: GMU-managed DCVS required\n");
+		return;
+	}
+	if (device->host_based_dcvs && !IS_ENABLED(MYRON_KGSL))
 		return kgsl_pwrscale_tz_init(device, pdev, CONFIG_QCOM_ADRENO_DEFAULT_GOVERNOR);
 
 	kgsl_pwrscale_passive_init(device, pdev);
@@ -894,7 +898,7 @@ static void kgsl_pwrscale_passive_close(struct kgsl_device *device)
 
 void kgsl_pwrscale_close(struct kgsl_device *device)
 {
-	if (device->host_based_dcvs)
+	if (device->host_based_dcvs && !IS_ENABLED(MYRON_KGSL))
 		return kgsl_pwrscale_tz_close(device);
 
 	return kgsl_pwrscale_passive_close(device);

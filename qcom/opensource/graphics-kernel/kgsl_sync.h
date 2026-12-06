@@ -149,6 +149,7 @@ void kgsl_hw_fence_trigger_cpu(struct kgsl_device *device, struct kgsl_sync_fenc
 bool kgsl_hw_fence_signaled(struct dma_fence *fence);
 
 void kgsl_get_fence_name(struct dma_fence *f, char *name, u32 max_size);
+void kgsl_sync_timeline_value_str(struct dma_fence *fence, char *str, int size);
 
 int kgsl_hw_fence_soccp_vote(bool pwr_on);
 
@@ -288,6 +289,11 @@ void kgsl_hw_fence_trigger_cpu(struct kgsl_device *device, struct kgsl_sync_fenc
 bool kgsl_hw_fence_signaled(struct dma_fence *fence)
 {
 	return false;
+}
+
+static inline void kgsl_sync_timeline_value_str(struct dma_fence *fence, char *str, int size)
+{
+	strscpy(str, "unknown", size);
 }
 
 void kgsl_get_fence_name(struct dma_fence *f, char *name, u32 max_size)

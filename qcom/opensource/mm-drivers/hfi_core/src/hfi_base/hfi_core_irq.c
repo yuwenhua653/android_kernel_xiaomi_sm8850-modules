@@ -10,6 +10,7 @@
 #include <linux/platform_device.h>
 
 #include "hfi_core.h"
+#include "hfi_core_irq.h"
 #include "hfi_core_debug.h"
 
 

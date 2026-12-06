@@ -48,7 +48,7 @@
 #include <drm/drm_drv.h>
 #include <drm/drm_auth.h>
 #include <drm/drm_probe_helper.h>
-#if IS_ENABLED(CONFIG_DRM_CLIENT_LOG) && !IS_ENABLED(CONFIG_DRM_FBDEV_EMULATION)
+#if IS_ENABLED(CONFIG_DRM_CLIENT_LOG) && !IS_ENABLED(CONFIG_DRM_FBDEV_EMULATION) && !defined(MYRON_PRIMARY_DISPLAY)
 #include <drm/clients/drm_client_setup.h>
 #endif
 #include <linux/version.h>
@@ -58,6 +58,10 @@
 #endif
 
 #include "msm_drv.h"
+#ifdef MYRON_PRIMARY_DISPLAY
+#include <linux/aperture.h>
+#include "myron_panel_trial.h"
+#endif
 #include "msm_gem.h"
 #include "msm_kms.h"
 #include "msm_mmu.h"
@@ -154,7 +158,7 @@ static void msm_drm_display_thread_priority_worker(struct kthread_work *work)
  * RETURNS
  * Zero for success or -errorno.
  */
-int msm_atomic_check(struct drm_device *dev,
+static int msm_atomic_check(struct drm_device *dev,
 			    struct drm_atomic_state *state)
 {
 	struct msm_drm_private *priv;
@@ -433,6 +437,9 @@ static int msm_irq_install(struct drm_device *dev, unsigned int irq)
 		return ret;
 	}
 
+#ifdef MYRON_PRIMARY_DISPLAY
+	((struct msm_drm_private *)dev->dev_private)->kms->irq = irq;
+#endif
 	return 0;
 }
 
@@ -441,6 +448,12 @@ static void msm_irq_uninstall(struct drm_device *dev)
 	struct msm_drm_private *priv = dev->dev_private;
 	struct msm_kms *kms = priv->kms;
 
+#ifdef MYRON_PRIMARY_DISPLAY
+	/* Partial hardware setup can fail before request_irq(). */
+	if (!kms || kms->irq < 0)
+		return;
+	irq_set_affinity_notifier(kms->irq, NULL);
+#endif
 	kms->funcs->irq_uninstall(kms);
 	free_irq(kms->irq, dev);
 }
@@ -489,6 +502,7 @@ static int msm_drm_uninit(struct device *dev)
 	struct msm_drm_private *priv = ddev->dev_private;
 	struct msm_kms *kms = priv->kms;
 	struct msm_vm_client_entry *client_entry, *tmp;
+	bool was_registered = priv->registered;
 	int i;
 
 	flush_workqueue(priv->wq);
@@ -526,7 +540,7 @@ static int msm_drm_uninit(struct device *dev)
 		msm_fbdev_free(ddev);
 #endif /* CONFIG_DRM_FBDEV_EMULATION */
 
-	if (ddev->mode_config.num_crtc > 0)
+	if (was_registered && ddev->mode_config.num_crtc > 0)
 		drm_atomic_helper_shutdown(ddev);
 
 	drm_mode_config_cleanup(ddev);
@@ -550,6 +564,15 @@ static int msm_drm_uninit(struct device *dev)
 	}
 
 	component_unbind_all(dev, ddev);
+#ifdef MYRON_PRIMARY_DISPLAY
+	/*
+	 * If bind failed before registration, neither postinit nor an
+	 * atomic commit could drop msm_drm_device_init()'s HWIO splash
+	 * vote. Keep uninit's own vote until the final synchronous put.
+	 */
+	if (!was_registered && IS_DISP_OP_HWIO(priv->disp_op))
+		pm_runtime_put_noidle(dev);
+#endif
 	pm_runtime_put_sync(dev);
 
 	sde_power_resource_deinit(pdev, &priv->phandle);
@@ -622,7 +645,7 @@ static int get_mdp_ver(struct platform_device *pdev)
  * Return: 1 if an IOMMU is mapped for the device (stops iteration),
  * 0 otherwise (continues iteration).
  */
-int msm_check_device_iommu_mapped(struct device *dev, void *data)
+static int msm_check_device_iommu_mapped(struct device *dev, void *data)
 {
 	if (!dev || !data) {
 		pr_err("msm check device iommu_mapped invalid input [%s] is null\n",
@@ -889,6 +912,9 @@ static struct msm_kms *_msm_drm_component_init_helper(
 		return kms;
 	}
 	priv->kms = kms;
+#ifdef MYRON_PRIMARY_DISPLAY
+	kms->irq = -1;
+#endif
 
 	/**
 	 * Since kms->funcs->hw_init(kms) might call
@@ -899,6 +925,9 @@ static struct msm_kms *_msm_drm_component_init_helper(
 	 */
 	ddev->mode_config.funcs = &mode_config_funcs;
 
+#ifdef MYRON_PRIMARY_DISPLAY
+	myron_panel_checkpoint("kms-init");
+#endif
 	ret = (kms)->funcs->hw_init(kms);
 	if (ret) {
 		DISP_DEV_ERR(dev, "kms hw init failed: %d\n", ret);
@@ -931,6 +960,7 @@ static int msm_drm_device_init(struct platform_device *pdev,
 		goto priv_alloc_fail;
 	}
 
+	mutex_init(&priv->gem_lock);
 	ddev->dev_private = priv;
 	priv->dev = ddev;
 
@@ -1028,6 +1058,9 @@ static int msm_drm_component_init(struct device *dev)
 	mutex_init(&priv->fence_error_client_lock);
 
 	/* Bind all our sub-components: */
+#ifdef MYRON_PRIMARY_DISPLAY
+	myron_panel_checkpoint("bind-components");
+#endif
 	ret = msm_component_bind_all(dev, ddev);
 	if (ret == -EPROBE_DEFER) {
 		destroy_workqueue(priv->wq);
@@ -1045,7 +1078,9 @@ static int msm_drm_component_init(struct device *dev)
 
 	kms = _msm_drm_component_init_helper(priv, ddev, dev, pdev);
 	if (IS_ERR_OR_NULL(kms)) {
-		DISP_DEV_ERR(dev, "msm_drm_component_init_helper failed\n");
+		/* Propagate the error before cleanup drops the DRM device. */
+		ret = kms ? PTR_ERR(kms) : -ENODEV;
+		DISP_DEV_ERR(dev, "msm_drm_component_init_helper failed: %d\n", ret);
 		goto fail;
 	}
 
@@ -1054,6 +1089,9 @@ static int msm_drm_component_init(struct device *dev)
 	sde_rotator_register();
 	sde_rotator_smmu_driver_register();
 
+#ifdef MYRON_PRIMARY_DISPLAY
+	myron_panel_checkpoint("crtc-threads");
+#endif
 	ret = msm_drm_display_thread_create(priv, ddev, dev);
 	if (ret) {
 		DISP_DEV_ERR(dev, "msm_drm_display_thread_create failed\n");
@@ -1092,6 +1130,9 @@ static int msm_drm_component_init(struct device *dev)
 		}
 	}
 
+#ifdef MYRON_PRIMARY_DISPLAY
+	myron_panel_checkpoint("modeset-reset");
+#endif
 	drm_mode_config_reset(ddev);
 
 	if (kms && kms->funcs && kms->funcs->cont_splash_config) {
@@ -1102,6 +1143,9 @@ static int msm_drm_component_init(struct device *dev)
 		}
 	}
 
+#ifdef MYRON_PRIMARY_DISPLAY
+	myron_panel_checkpoint("drm-register");
+#endif
 	ret = drm_dev_register(ddev, 0);
 	if (ret)
 		goto fail;
@@ -1141,7 +1185,8 @@ static int msm_drm_component_init(struct device *dev)
 	}
 
 	drm_kms_helper_poll_init(ddev);
-#if IS_ENABLED(CONFIG_DRM_CLIENT_LOG) && !IS_ENABLED(CONFIG_DRM_FBDEV_EMULATION)
+	/* On myron the boot console ends at handoff. Let HWC do the first modeset. */
+#if IS_ENABLED(CONFIG_DRM_CLIENT_LOG) && !IS_ENABLED(CONFIG_DRM_FBDEV_EMULATION) && !defined(MYRON_PRIMARY_DISPLAY)
 	drm_client_setup(ddev, NULL);
 #endif
 
@@ -1209,7 +1254,16 @@ static int context_init(struct drm_device *dev, struct drm_file *file)
 
 static int msm_open(struct drm_device *dev, struct drm_file *file)
 {
+#ifdef MYRON_PRIMARY_DISPLAY
+	int rc = context_init(dev, file);
+
+	if (file->minor == dev->primary)
+		pr_notice_ratelimited("MYRON23 card%d open tgid=%d rc=%d\n",
+			dev->primary->index, task_tgid_nr(current), rc);
+	return rc;
+#else
 	return context_init(dev, file);
+#endif
 }
 
 static void context_close(struct msm_file_private *ctx)
@@ -1330,10 +1384,10 @@ static void msm_postclose(struct drm_device *dev, struct drm_file *file)
 	if (kms->funcs && kms->funcs->postclose)
 		kms->funcs->postclose(kms, file);
 
-	mutex_lock(&dev->struct_mutex);
+	mutex_lock(msm_gem_lock(dev));
 	if (ctx == priv->lastctx)
 		priv->lastctx = NULL;
-	mutex_unlock(&dev->struct_mutex);
+	mutex_unlock(msm_gem_lock(dev));
 
 	mutex_lock(&ctx->power_lock);
 	if (ctx->enable_refcnt) {
@@ -1431,7 +1485,7 @@ static int msm_ioctl_gem_madvise(struct drm_device *dev, void *data,
 		return -EINVAL;
 	}
 
-	ret = mutex_lock_interruptible(&dev->struct_mutex);
+	ret = mutex_lock_interruptible(msm_gem_lock(dev));
 	if (ret)
 		return ret;
 
@@ -1450,7 +1504,7 @@ static int msm_ioctl_gem_madvise(struct drm_device *dev, void *data,
 	drm_gem_object_put(obj);
 
 unlock:
-	mutex_unlock(&dev->struct_mutex);
+	mutex_unlock(msm_gem_lock(dev));
 	return ret;
 }
 
@@ -1859,7 +1913,7 @@ EXPORT_SYMBOL_GPL(msm_ioctl_rmfb2);
  * @file_priv: drm file for the ioctl call
  *
  */
-int msm_ioctl_power_ctrl(struct drm_device *dev, void *data,
+static int msm_ioctl_power_ctrl(struct drm_device *dev, void *data,
 			struct drm_file *file_priv)
 {
 	struct msm_file_private *ctx = file_priv->driver_priv;
@@ -1933,7 +1987,7 @@ int msm_ioctl_power_ctrl(struct drm_device *dev, void *data,
  * @file_priv: drm file for the ioctl call
  *
  */
-int msm_ioctl_display_hint_ops(struct drm_device *dev, void *data,
+static int msm_ioctl_display_hint_ops(struct drm_device *dev, void *data,
 			struct drm_file *file_priv)
 {
 	struct drm_msm_display_hint *display_hint = data;
@@ -1985,7 +2039,7 @@ int msm_ioctl_display_hint_ops(struct drm_device *dev, void *data,
  * @file_priv: drm file for the ioctl call
  *
  */
-int msm_ioctl_display_early_ept(struct drm_device *dev, void *data,
+static int msm_ioctl_display_early_ept(struct drm_device *dev, void *data,
 			struct drm_file *file_priv)
 {
 	struct drm_msm_display_early_ept *early_ept = data;
@@ -2290,7 +2344,15 @@ static int add_display_components(struct device *dev,
 			if (!node)
 				break;
 
-			component_match_add(dev, matchptr, compare_of, node);
+#ifdef MYRON_PRIMARY_DISPLAY
+			if (of_device_is_compatible(node, "qcom,dp-display") ||
+			    of_device_is_compatible(node, "qcom,smmu_sde_sec")) {
+				of_node_put(node);
+				continue;
+			}
+#endif
+			drm_of_component_match_add(dev, matchptr, compare_of, node);
+			of_node_put(node);
 		}
 
 		return 0;
@@ -2476,7 +2538,25 @@ int msm_get_dsc_count(struct msm_drm_private *priv,
 
 static int msm_drm_bind(struct device *dev)
 {
-	return msm_drm_component_init(dev);
+	int ret;
+
+#ifdef MYRON_PRIMARY_DISPLAY
+	if (!dev_get_drvdata(dev))
+		return dev_err_probe(dev, -ENODEV, "MDP already unwound\n");
+	myron_panel_checkpoint("bind");
+#endif
+	ret = msm_drm_component_init(dev);
+
+#ifdef MYRON_PRIMARY_DISPLAY
+	if (!ret) {
+		struct drm_device *ddev = dev_get_drvdata(dev);
+
+		dev_info(dev, "myron: SDE registered card%d\n", ddev->primary->index);
+	} else {
+		dev_err(dev, "myron: SDE bind failed %d\n", ret);
+	}
+#endif
+	return ret;
 }
 
 static void msm_drm_unbind(struct device *dev)
@@ -2489,6 +2569,58 @@ static const struct component_master_ops msm_drm_ops = {
 	.unbind = msm_drm_unbind,
 };
 
+#ifdef MYRON_PRIMARY_DISPLAY
+/* The DSI PHY needs MDP drvdata. Wait for DSI at component bind. */
+static int msm_drm_component_dependency_check(struct device *dev)
+{
+	static const char * const required[] = {
+		"qcom,hfi-core", "qcom,sde_cesta", "qcom,smmu_sde_unsec_cb",
+	};
+	struct device_node *node;
+	struct platform_device *dep;
+	struct resource pool;
+	unsigned int i;
+	int ret;
+
+	if (!of_device_is_compatible(dev->of_node, "qcom,sde-kms"))
+		return -ENODEV;
+	node = of_get_child_by_name(dev->of_node->parent, "qcom,dsi-display-primary");
+	if (!node || !of_device_is_available(node)) {
+		of_node_put(node);
+		return dev_err_probe(dev, -ENODEV, "no primary DSI node\n");
+	}
+	of_node_put(node);
+	for (i = 0; i < ARRAY_SIZE(required); i++) {
+		node = of_get_child_by_name(dev->of_node->parent, required[i]);
+		if (!node || !of_device_is_available(node)) {
+			of_node_put(node);
+			return dev_err_probe(dev, -ENODEV, "missing %s\n", required[i]);
+		}
+		dep = of_find_device_by_node(node);
+		of_node_put(node);
+		ret = dep && platform_get_drvdata(dep) ? 0 : -EPROBE_DEFER;
+		if (dep)
+			put_device(&dep->dev);
+		if (ret) {
+			dev_info_ratelimited(dev, "myron: waiting for %s\n", required[i]);
+			return dev_err_probe(dev, ret, "waiting for %s\n", required[i]);
+		}
+	}
+
+	node = of_find_node_by_path("/reserved-memory/splash_region");
+	if (!node)
+		return dev_err_probe(dev, -ENOENT, "no splash region\n");
+	ret = of_address_to_resource(node, 0, &pool);
+	of_node_put(node);
+	if (ret || pool.start != 0xfc800000 || resource_size(&pool) != 0x02b00000)
+		return dev_err_probe(dev, -EINVAL, "unexpected splash aperture\n");
+
+	/* Release the firmware device before drm_dev_alloc assigns a minor. */
+	dev_info(dev, "myron: MDP suppliers ready, handing splash to SDE before DSI bind\n");
+	return aperture_remove_conflicting_devices(pool.start, resource_size(&pool),
+						  "msm_drm");
+}
+#else
 static int msm_drm_component_dependency_check(struct device *dev)
 {
 	struct device_node *node, *parent_node;
@@ -2535,6 +2667,7 @@ static int msm_drm_component_dependency_check(struct device *dev)
 
 	return 0;
 }
+#endif
 /*
  * Platform driver:
  */
@@ -2645,6 +2778,9 @@ static int __init msm_drm_register(void)
 static void __exit msm_drm_unregister(void)
 {
 	DBG("fini");
+#ifdef MYRON_PRIMARY_DISPLAY
+	myron_panel_stop();
+#endif
 	msm_lease_drm_unregister();
 	sde_wb_unregister();
 	msm_edp_unregister();

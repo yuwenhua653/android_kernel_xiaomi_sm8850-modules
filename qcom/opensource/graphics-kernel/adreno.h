@@ -111,12 +111,24 @@
 		} while (0);\
 	})
 
+/* These services require additional providers outside the myron build. */
+#ifdef MYRON_KGSL
+/* Gen8 preemption requests a secure privileged CSW record even for
+ * a normal display client. Keep HWSCHED and GMU, but don't enable
+ * preemption until the secure allocator and page table are available.
+ */
+#define ADRENO_UNAVAILABLE_FEATURES (ADRENO_HW_FENCE | ADRENO_CONTENT_PROTECTION | \
+		ADRENO_PREEMPTION | ADRENO_DEFER_GMEM_ALLOC)
+#else
+#define ADRENO_UNAVAILABLE_FEATURES 0UL
+#endif
+
 /*
  * ADRENO_FEATURE - return true if the specified feature is supported by the GPU
  * core
  */
 #define ADRENO_FEATURE(_dev, _bit) \
-	((_dev)->gpucore->features & (_bit))
+	((_dev)->gpucore->features & (_bit) & ~ADRENO_UNAVAILABLE_FEATURES)
 
 /**
  * ADRENO_QUIRK - return true if the specified quirk is required by the GPU
@@ -1786,6 +1798,9 @@ static inline void adreno_set_preempt_state(struct adreno_device *adreno_dev,
 static inline bool adreno_is_preemption_enabled(
 				struct adreno_device *adreno_dev)
 {
+	if (ADRENO_UNAVAILABLE_FEATURES & ADRENO_PREEMPTION)
+		return false;
+
 	return test_bit(ADRENO_DEVICE_PREEMPTION, &adreno_dev->priv);
 }
 
@@ -1808,6 +1823,9 @@ static inline bool adreno_is_fast_context_destroy_enabled(
  */
 static inline bool adreno_preemption_feature_set(struct adreno_device *adreno_dev)
 {
+	if (ADRENO_UNAVAILABLE_FEATURES & ADRENO_PREEMPTION)
+		return false;
+
 	return ADRENO_FEATURE(adreno_dev, ADRENO_PREEMPTION) || adreno_dev->preempt_override;
 }
 

@@ -7,6 +7,9 @@
 #ifndef __KGSL_TIMELINE_H
 #define __KGSL_TIMELINE_H
 
+struct dma_fence;
+bool kgsl_timeline_get_value_str(struct dma_fence *f, char *buf, int size);
+
 /**
  * struct kgsl_timeline - Container for a timeline object
  */

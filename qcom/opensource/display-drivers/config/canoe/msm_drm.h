@@ -78,3 +78,17 @@
 #ifndef CONFIG_DRM_MSM
 #define CONFIG_DRM_MSM 1
 #endif
+
+/* The internal panel uses CESTA and the DRM software fence path. */
+#ifdef MYRON_PRIMARY_DISPLAY
+#undef CONFIG_DRM_MSM_DP
+#undef CONFIG_DRM_MSM_DP_MST
+#undef CONFIG_HDCP_QSEECOM
+#undef CONFIG_DRM_SDE_VM
+#undef CONFIG_QCOM_WCD939X_I2C
+#undef CONFIG_DRM_SDE_RSC
+#undef CONFIG_QTI_HW_FENCE
+#undef CONFIG_SMMU_PROXY
+#undef CONFIG_MSM_SDE_ROTATOR
+#undef CONFIG_MSM_SDE_ROTATOR_EVTLOG_DEBUG
+#endif

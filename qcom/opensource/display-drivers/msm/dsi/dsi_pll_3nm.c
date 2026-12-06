@@ -937,6 +937,7 @@ int dsi_pll_clock_register_3nm(struct platform_device *pdev, struct dsi_pll_reso
 	struct clk *clk;
 	struct clk_onecell_data *clk_data;
 	int num_clks = 4, byteclk_idx, dsiclk_idx;
+	bool use_pm = true;
 
 	if (!pdev || !pdev->dev.of_node || !pll_res || !pll_res->pll_base || !pll_res->phy_base) {
 		DSI_PLL_ERR(pll_res, "Invalid params\n");
@@ -976,7 +977,17 @@ int dsi_pll_clock_register_3nm(struct platform_device *pdev, struct dsi_pll_reso
 	dsi_pllcc_3nm[byteclk_idx]->priv = pll_res;
 	dsi_pllcc_3nm[dsiclk_idx]->priv = pll_res;
 
-	pm_runtime_resume_and_get(&pdev->dev);
+#ifdef MYRON_PRIMARY_DISPLAY
+	/* MDP already holds the splash vote. A PHY without runtime PM
+	 * cannot acquire its own runtime reference.
+	 */
+	use_pm = pm_runtime_enabled(&pdev->dev);
+#endif
+	if (use_pm) {
+		rc = pm_runtime_resume_and_get(&pdev->dev);
+		if (rc < 0)
+			return dev_err_probe(&pdev->dev, rc, "DSI PLL power\n");
+	}
 
 	/* byte clk registration */
 	clk = devm_clk_register(&pdev->dev,
@@ -1027,7 +1038,8 @@ int dsi_pll_clock_register_3nm(struct platform_device *pdev, struct dsi_pll_reso
 	if (!rc)
 		DSI_PLL_INFO(pll_res, "Registered clocks successfully\n");
 clk_register_fail:
-	pm_runtime_put_sync(&pdev->dev);
+	if (use_pm)
+		pm_runtime_put_sync(&pdev->dev);
 
 	return rc;
 }
@@ -1608,7 +1620,7 @@ static void dsi_pll_assert_pll_reset(struct dsi_pll_resource *rsc)
 	wmb();
 }
 
-void dsi_pll_3nm_trigger_resets_pre_enable(struct dsi_pll_resource *rsc)
+static void dsi_pll_3nm_trigger_resets_pre_enable(struct dsi_pll_resource *rsc)
 {
 	int i;
 

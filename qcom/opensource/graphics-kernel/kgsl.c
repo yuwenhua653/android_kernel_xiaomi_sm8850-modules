@@ -13,11 +13,17 @@
 #include <linux/dma-map-ops.h>
 #include <linux/fdtable.h>
 #include <linux/io.h>
+#include <linux/dma-heap-system.h>
+#if __has_include(<linux/mem-buf.h>)
 #include <linux/mem-buf.h>
+#include <soc/qcom/secure_buffer.h>
+#endif
 #include <linux/mman.h>
 #include <linux/mm_types.h>
 #include <linux/msm_kgsl.h>
+#if IS_ENABLED(CONFIG_MSM_SYSSTATS)
 #include <linux/msm_sysstats.h>
+#endif
 #include <linux/of.h>
 #include <linux/of_fdt.h>
 #include <linux/pm_runtime.h>
@@ -25,7 +31,6 @@
 #include <linux/sort.h>
 #include <linux/string_helpers.h>
 #include <soc/qcom/of_common.h>
-#include <soc/qcom/secure_buffer.h>
 
 #include "adreno.h"
 
@@ -378,30 +383,18 @@ static const struct kgsl_memdesc_ops kgsl_dmabuf_ops = {
 
 static void kgsl_destroy_anon(struct kgsl_memdesc *memdesc)
 {
-	int i = 0, j;
-	struct scatterlist *sg;
-	struct page *page;
+	struct sg_page_iter iter;
 
 	if (TEST_FLAG(KGSL_MEMDESC_MAPPED, &memdesc->priv))
 		return;
 
-	for_each_sg(memdesc->sgt->sgl, sg, memdesc->sgt->nents, i) {
-		page = sg_page(sg);
-		for (j = 0; j < (sg->length >> PAGE_SHIFT); j++) {
+	for_each_sgtable_page(memdesc->sgt, &iter, 0) {
+		struct page *page = sg_page_iter_page(&iter);
 
-			/*
-			 * Mark the page in the scatterlist as dirty if they
-			 * were writable by the GPU.
-			 */
-			if (!(memdesc->flags & KGSL_MEMFLAGS_GPUREADONLY))
-				set_page_dirty_lock(nth_page(page, j));
-
-			/*
-			 * Put the page reference taken using get_user_pages
-			 * during memdesc_sg_virt.
-			 */
-			put_page(nth_page(page, j));
-		}
+		if (!(memdesc->flags & KGSL_MEMFLAGS_GPUREADONLY))
+			set_page_dirty_lock(page);
+		/* Drop the reference taken by get_user_pages() in memdesc_sg_virt(). */
+		put_page(page);
 	}
 
 	sg_free_table(memdesc->sgt);
@@ -3242,7 +3235,8 @@ static void kgsl_process_add_stats(struct kgsl_process_private *priv,
 		priv->stats[type].max = ret;
 }
 
-u64 kgsl_get_stats(pid_t pid)
+#if IS_ENABLED(CONFIG_MSM_SYSSTATS)
+static u64 kgsl_get_stats(pid_t pid)
 {
 	struct kgsl_process_private *process;
 	u64 ret;
@@ -3260,6 +3254,7 @@ u64 kgsl_get_stats(pid_t pid)
 
 	return ret;
 }
+#endif
 
 long kgsl_ioctl_gpuobj_import(struct kgsl_device_private *dev_priv,
 		unsigned int cmd, void *data)
@@ -3385,18 +3380,23 @@ static int _map_usermem_dma_buf(struct kgsl_device *device,
 #endif
 
 #ifdef CONFIG_DMA_SHARED_BUFFER
-static int verify_secure_access(struct kgsl_device *device,
-	struct kgsl_mem_entry *entry, struct dma_buf *dmabuf)
+static int verify_secure_access(struct kgsl_mem_entry *entry, struct dma_buf *dmabuf)
 {
 	bool secure = TEST_FLAG(KGSL_MEMDESC_SECURE, &entry->memdesc.priv);
-	uint32_t *vmid_list = NULL, *perms_list = NULL;
-	uint32_t nelems = 0;
-	int i;
+	if (dma_heap_is_system_buffer(dmabuf))
+		return secure ? -EPERM : 0;
 
-	if (mem_buf_dma_buf_copy_vmperm(dmabuf, (int **)&vmid_list,
-		(int **)&perms_list, (int *)&nelems)) {
-		dev_info(device->dev, "Skipped access check\n");
-		return 0;
+#if __has_include(<linux/mem-buf.h>)
+	int *vmid_list = NULL, *perms_list = NULL;
+	int nelems = 0, i, ret;
+
+	ret = mem_buf_dma_buf_copy_vmperm(dmabuf, &vmid_list, &perms_list, &nelems);
+	if (ret)
+		return ret;
+	if (nelems <= 0) {
+		kfree(vmid_list);
+		kfree(perms_list);
+		return -EPERM;
 	}
 
 	/* Check if secure buffer is accessible to CP_PIXEL */
@@ -3420,6 +3420,9 @@ static int verify_secure_access(struct kgsl_device *device,
 		return -EPERM;
 
 	return 0;
+#else
+	return -EOPNOTSUPP;
+#endif
 }
 
 static int kgsl_setup_dma_buf(struct kgsl_device *device,
@@ -3432,6 +3435,10 @@ static int kgsl_setup_dma_buf(struct kgsl_device *device,
 	struct sg_table *sg_table = NULL;
 	struct dma_buf_attachment *attach = NULL;
 	struct kgsl_dma_buf_meta *metadata;
+
+	ret = verify_secure_access(entry, dmabuf);
+	if (ret)
+		return ret;
 
 	metadata = kzalloc(sizeof(*metadata), GFP_KERNEL);
 	if (!metadata)
@@ -3477,10 +3484,6 @@ static int kgsl_setup_dma_buf(struct kgsl_device *device,
 	metadata->table = sg_table;
 	entry->priv_data = metadata;
 	entry->memdesc.sgt = sg_table;
-
-	ret = verify_secure_access(device, entry, dmabuf);
-	if (ret)
-		goto out;
 
 	/* Calculate the size of the memdesc from the sglist */
 	for (s = entry->memdesc.sgt->sgl; s != NULL; s = sg_next(s))
@@ -5417,7 +5420,9 @@ void kgsl_core_exit(void)
 	unregister_chrdev_region(kgsl_driver.major,
 		ARRAY_SIZE(kgsl_driver.devp));
 
+#if IS_ENABLED(CONFIG_MSM_SYSSTATS)
 	sysstats_unregister_kgsl_stats_cb();
+#endif
 }
 
 int __init kgsl_core_init(void)
@@ -5539,7 +5544,9 @@ int __init kgsl_core_init(void)
 	memfree.list = kcalloc(MEMFREE_ENTRIES, sizeof(struct memfree_entry),
 		GFP_KERNEL);
 
+#if IS_ENABLED(CONFIG_MSM_SYSSTATS)
 	sysstats_register_kgsl_stats_cb(kgsl_get_stats);
+#endif
 
 	KGSL_BOOT_MARKER("KGSL Ready");
 

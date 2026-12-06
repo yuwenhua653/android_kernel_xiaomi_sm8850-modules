@@ -21,7 +21,7 @@ static int msm_hfi_core_probe_init(struct platform_device *pdev)
 
 	HFI_CORE_DBG_H("+\n");
 
-	drv_data = kzalloc(sizeof(*drv_data), GFP_KERNEL);
+	drv_data = devm_kzalloc(&pdev->dev, sizeof(*drv_data), GFP_KERNEL);
 	if (!drv_data) {
 		HFI_CORE_ERR("%s: drv data allocation failed\n", __func__);
 		return -ENOMEM;
@@ -32,7 +32,7 @@ static int msm_hfi_core_probe_init(struct platform_device *pdev)
 	client->resource_info.internal_data = (struct hfi_core_internal_data *)
 		(of_device_get_match_data(&pdev->dev));
 	dev_set_drvdata(&pdev->dev, drv_data);
-	drv_data->dev = (void *)(&pdev->dev);
+	drv_data->dev = &pdev->dev;
 
 	/* initialize hfi core driver resources */
 	rc = hfi_core_init(drv_data);
@@ -45,8 +45,6 @@ static int msm_hfi_core_probe_init(struct platform_device *pdev)
 
 error:
 	dev_set_drvdata(&pdev->dev, NULL);
-	kfree(drv_data);
-	drv_data = (void *) -EPROBE_DEFER;
 
 	HFI_CORE_DBG_INFO("error %d\n", rc);
 
@@ -113,8 +111,6 @@ static void msm_hfi_core_remove(struct platform_device *pdev)
 	}
 
 	dev_set_drvdata(&pdev->dev, NULL);
-	kfree(drv_data);
-	drv_data = (void *) -EPROBE_DEFER;
 
 exit:
 	HFI_CORE_DBG_H("-\n");

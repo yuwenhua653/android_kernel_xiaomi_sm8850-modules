@@ -10,7 +10,6 @@
 #include <linux/stdarg.h>
 #include <linux/debugfs.h>
 #include <linux/list.h>
-#include <soc/qcom/minidump.h>
 #include <drm/drm_print.h>
 #include "msm_drv.h"
 

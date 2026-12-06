@@ -13,6 +13,9 @@
 #include <video/mipi_display.h>
 
 #include "dsi_panel.h"
+#ifdef MYRON_PRIMARY_DISPLAY
+#include "myron_panel_trial.h"
+#endif
 #include "dsi_ctrl_hw.h"
 #include "dsi_parser.h"
 #include "sde_dbg.h"
@@ -4631,6 +4634,9 @@ struct dsi_panel *dsi_panel_get(struct device *parent,
 	}
 
 	panel->power_mode = SDE_MODE_DPMS_OFF;
+#ifdef MYRON_PRIMARY_DISPLAY
+	myron_panel_checkpoint("panel-supplies-ok");
+#endif
 	drm_panel_init(&panel->drm_panel, &panel->mipi_device.dev,
 			NULL, DRM_MODE_CONNECTOR_DSI);
 	panel->mipi_device.dev.of_node = of_node;
@@ -6205,6 +6211,9 @@ int dsi_panel_enable(struct dsi_panel *panel)
 	panel->panel_initialized = true;
 
 error:
+#ifdef MYRON_PRIMARY_DISPLAY
+	pr_notice_ratelimited("MYRON23 panel-enable rc=%d\n", rc);
+#endif
 	mutex_unlock(&panel->panel_lock);
 	return rc;
 }

@@ -8,7 +8,7 @@
 #include <linux/of_address.h>
 #include <linux/io.h>
 #include <linux/version.h>
-#if (KERNEL_VERSION(6, 5, 0) <= LINUX_VERSION_CODE)
+#if IS_ENABLED(CONFIG_QCOM_Q6V5_PAS_SOCCP_V1)
 #include <linux/remoteproc/qcom_rproc.h>
 #endif
 #include <linux/remoteproc.h>
@@ -39,11 +39,12 @@ static int get_drv_domain(struct hfi_core_drv_data *drv_data)
 	}
 
 	smmu->domain = iommu_get_domain_for_dev(drv_data->dev);
-	if (IS_ERR_OR_NULL(smmu->domain)) {
-		HFI_CORE_ERR("failed to get iommu domain for device ret:%ld\n",
-			PTR_ERR(smmu->domain));
+	if (IS_ERR(smmu->domain))
 		return PTR_ERR(smmu->domain);
-	}
+	if (!smmu->domain)
+		return -EPROBE_DEFER;
+	if (!(smmu->domain->type & __IOMMU_DOMAIN_PAGING))
+		return -EOPNOTSUPP;
 
 	HFI_CORE_DBG_H("-\n");
 	return 0;
@@ -107,10 +108,10 @@ int set_power_vote(struct hfi_core_drv_data *drv_data, bool state)
 		goto exit;
 	}
 
-#if (KERNEL_VERSION(6, 5, 0) <= LINUX_VERSION_CODE)
-		ret = rproc_set_state(smmu->soccp_rproc, state);
+#if IS_ENABLED(CONFIG_QCOM_Q6V5_PAS_SOCCP_V1)
+	ret = rproc_set_state(smmu->soccp_rproc, state);
 #else
-		ret = -EINVAL;
+	ret = -EOPNOTSUPP;
 #endif
 
 exit:
@@ -302,7 +303,7 @@ int smmu_unmmap_for_fw(struct hfi_core_drv_data *drv_data, unsigned long iova, s
 	return 0;
 }
 
-int smmu_mmap_debug_trace_mem_for_fw(struct hfi_core_drv_data *drv_data, phys_addr_t addr,
+static int smmu_mmap_debug_trace_mem_for_fw(struct hfi_core_drv_data *drv_data, phys_addr_t addr,
 	unsigned long *iova, size_t size)
 {
 	int ret = 0;
@@ -406,10 +407,8 @@ static int hfi_deinit_fw_trace_mem(struct hfi_core_drv_data *drv_data)
 
 	HFI_CORE_DBG_H("+\n");
 
-	if (!drv_data->fw_trace_mem || !drv_data->fw_trace_mem->size_allocated) {
-		HFI_CORE_ERR("invalid params\n");
-		return -EINVAL;
-	}
+	if (!drv_data->fw_trace_mem)
+		return 0;
 
 	/* unmap for fw */
 	ret = smmu_unmmap_for_fw(drv_data, drv_data->fw_trace_mem->mapped_iova,
@@ -423,6 +422,8 @@ static int hfi_deinit_fw_trace_mem(struct hfi_core_drv_data *drv_data)
 		smmu_unmap_for_drv(drv_data->fw_trace_mem->cpu_va,
 			drv_data->fw_trace_mem->size_allocated);
 
+	kfree(drv_data->fw_trace_mem);
+	drv_data->fw_trace_mem = NULL;
 	HFI_CORE_DBG_H("-\n");
 	return ret;
 }

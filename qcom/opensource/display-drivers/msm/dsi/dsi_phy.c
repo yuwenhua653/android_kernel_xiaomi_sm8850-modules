@@ -437,15 +437,18 @@ static int dsi_phy_driver_probe(struct platform_device *pdev)
 		if (of_node_name_eq(node, "qcom,mdss_mdp")
 				&& of_device_is_available(node)
 				&& of_node_check_flag(node, OF_POPULATED)) {
-			struct platform_device *pdev = of_find_device_by_node(node);
+			struct platform_device *mdp = of_find_device_by_node(node);
+			bool ready = mdp && platform_get_drvdata(mdp);
 
-			if (!platform_get_drvdata(pdev)) {
-				DSI_WARN("qcom,mdss_mdp not probed yet\n");
-				return -EPROBE_DEFER;
-			}
-
+			if (mdp)
+				put_device(&mdp->dev);
+			of_node_put(node);
+			if (!ready)
+				return dev_err_probe(&pdev->dev, -EPROBE_DEFER,
+						     "waiting for MDP probe\n");
 			break;
 		}
+		of_node_put(node);
 	}
 
 	ver_info = id->data;

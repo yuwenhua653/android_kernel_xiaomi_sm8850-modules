@@ -4,6 +4,7 @@
  * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
  */
 
+#include <linux/qcom-smmu-context.h>
 #include <dt-bindings/power/qcom-rpmpd.h>
 #include <linux/of.h>
 #include <linux/io.h>
@@ -710,19 +711,13 @@ int gmu_core_iommu_init(struct kgsl_device *device)
 	int ret;
 
 	device->gmu_core.domain = gmu_core_iommu_domain_alloc(gmu_pdev_dev);
-	if (!device->gmu_core.domain) {
-		dev_err(gmu_pdev_dev, "Unable to allocate GMU IOMMU domain\n");
-		return -ENODEV;
+	if (IS_ERR_OR_NULL(device->gmu_core.domain)) {
+		ret = PTR_ERR(device->gmu_core.domain) ?: -ENODEV;
+		device->gmu_core.domain = NULL;
+		return dev_err_probe(gmu_pdev_dev, ret, "GMU paging domain\n");
 	}
 
-	/*
-	 * Disable stall on fault for the GMU context bank.
-	 * This sets SCTLR.CFCFG = 0.
-	 * Also note that, the smmu driver sets SCTLR.HUPCF = 0 by default.
-	 */
-	qcom_iommu_set_fault_model(device->gmu_core.domain,
-		QCOM_IOMMU_FAULT_MODEL_NO_STALL);
-
+	/* ACK Adreno SMMU leaves stall disabled for GMU. */
 	ret = iommu_attach_device(device->gmu_core.domain, gmu_pdev_dev);
 	if (!ret) {
 		iommu_set_fault_handler(device->gmu_core.domain,

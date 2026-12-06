@@ -35,6 +35,7 @@ struct hfi_mbox_info {
 	struct mbox_client client_data;
 	struct mbox_chan *power_chan;
 	struct mbox_chan *xfer_chan;
+	struct hfi_core_drv_data *core;
 	struct hfi_irq_signal_info irq_power;
 	struct hfi_irq_signal_info irq_xfer;
 #if IS_ENABLED(CONFIG_DEBUG_FS)
@@ -68,6 +69,7 @@ static int mbox_init(struct hfi_core_drv_data *drv_data,
 		goto error;
 	}
 
+	mbox_ipc->core = drv_data;
 	mbox_client = &mbox_ipc->client_data;
 
 	mbox_client->dev = dev;
@@ -271,7 +273,7 @@ static irqreturn_t dcp_irq_handler(int irq, void *data)
 	}
 
 	if (mbox_ipc->mbox_ipc_cb)
-		mbox_ipc->mbox_ipc_cb(NULL, client_id, ipc_notify);
+		mbox_ipc->mbox_ipc_cb(mbox_ipc->core, client_id, ipc_notify);
 
 	return IRQ_HANDLED;
 }
@@ -328,11 +330,12 @@ static int setup_irq(struct hfi_core_drv_data *drv_data,
 	if (irq < 0)
 		return irq;
 
-	*core_irq_ptr = irq;
 	snprintf(irq_label_ptr, IRQ_LABEL_SIZE, "%s", irq_label);
-	ret = devm_request_irq(dev, *core_irq_ptr, dcp_irq_handler, 0,
+	*core_irq_ptr = irq;
+	ret = devm_request_irq(dev, irq, dcp_irq_handler, 0,
 		irq_label_ptr, mbox_ipc);
 	if (ret) {
+		*core_irq_ptr = 0;
 		HFI_CORE_ERR("failed to request %s IRQ, ret: %d\n",
 			irq_label, ret);
 		return ret;
@@ -426,25 +429,27 @@ static void mbox_irq_deinit(struct hfi_core_drv_data *drv_data,
 
 	mbox_ipc = (struct hfi_mbox_info *)
 		drv_data->client_data[client_id].ipc_info.data;
+	if (!mbox_ipc)
+		return;
 	if (mbox_ipc->irq_power.irq) {
 		disable_irq_wake(mbox_ipc->irq_power.irq);
-		devm_free_irq(dev, mbox_ipc->irq_power.irq, drv_data);
+		devm_free_irq(dev, mbox_ipc->irq_power.irq, mbox_ipc);
 	}
 
 	if (mbox_ipc->irq_xfer.irq) {
 		disable_irq_wake(mbox_ipc->irq_xfer.irq);
-		devm_free_irq(dev, mbox_ipc->irq_xfer.irq, drv_data);
+		devm_free_irq(dev, mbox_ipc->irq_xfer.irq, mbox_ipc);
 	}
 
 #if IS_ENABLED(CONFIG_DEBUG_FS)
 	if (mbox_ipc->irq_lb_disp.irq) {
 		disable_irq_wake(mbox_ipc->irq_lb_disp.irq);
-		devm_free_irq(dev, mbox_ipc->irq_lb_disp.irq, drv_data);
+		devm_free_irq(dev, mbox_ipc->irq_lb_disp.irq, mbox_ipc);
 	}
 
 	if (mbox_ipc->irq_lb_dcp.irq) {
 		disable_irq_wake(mbox_ipc->irq_lb_dcp.irq);
-		devm_free_irq(dev, mbox_ipc->irq_lb_dcp.irq, drv_data);
+		devm_free_irq(dev, mbox_ipc->irq_lb_dcp.irq, mbox_ipc);
 	}
 #endif /* CONFIG_DEBUG_FS */
 
@@ -526,8 +531,10 @@ int deinit_ipc(struct hfi_core_drv_data *drv_data)
 		/* mbox deinit */
 		mbox_ipc = (struct hfi_mbox_info *)
 			(drv_data->client_data[i].ipc_info.data);
-		if (mbox_ipc)
+		if (mbox_ipc) {
 			mbox_deinit(mbox_ipc);
+			drv_data->client_data[i].ipc_info.data = NULL;
+		}
 		else
 			HFI_CORE_ERR("mbox ipc data is null\n");
 	}

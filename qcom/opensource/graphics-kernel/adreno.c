@@ -21,7 +21,11 @@
 #include <linux/units.h>
 #include <linux/version.h>
 #include <soc/qcom/dcvs.h>
+#ifdef MYRON_KGSL
+#include <linux/soc/qcom/smem.h>
+#else
 #include <soc/qcom/socinfo.h>
+#endif
 #include <linux/suspend.h>
 #if (KERNEL_VERSION(6, 10, 0) <= LINUX_VERSION_CODE)
 #include <linux/soc/qcom/socinfo.h>
@@ -644,6 +648,9 @@ static struct {
 
 static int adreno_get_chipid(struct platform_device *pdev, u32 *chipid)
 {
+#ifdef MYRON_KGSL
+	return of_property_read_u32(pdev->dev.of_node, "qcom,chipid", chipid);
+#else
 	u32 id;
 
 	if (!of_property_read_u32(pdev->dev.of_node, "qcom,chipid", chipid))
@@ -654,6 +661,7 @@ static int adreno_get_chipid(struct platform_device *pdev, u32 *chipid)
 		*chipid = id;
 
 	return id ? 0 : -EINVAL;
+#endif
 }
 
 static void
@@ -1047,6 +1055,19 @@ static void adreno_read_soc_code(struct kgsl_device *device)
 	int feature_code, pcode;
 	bool internal_sku;
 
+#ifdef MYRON_KGSL
+	const struct socinfo *info;
+	size_t len;
+
+	info = qcom_smem_get(QCOM_SMEM_HOST_ANY, SMEM_HW_SW_BUILD_ID, &len);
+	if (IS_ERR(info) || len < offsetofend(struct socinfo, pcode) ||
+	    SOCINFO_MINOR(le32_to_cpu(info->fmt)) < 16)
+		return;
+	feature_code = le32_to_cpu(info->feature_code);
+	internal_sku = (feature_code >= 0xd1 && feature_code <= 0xe0) ||
+		       (feature_code >= SOCINFO_FC_Yn(0) && feature_code <= SOCINFO_FC_INT_MAX);
+	pcode = internal_sku ? le32_to_cpu(info->pcode) : SOCINFO_PC_UNKNOWN;
+#else
 	feature_code = max_t(int, socinfo_get_feature_code(), SOCINFO_FC_UNKNOWN);
 	internal_sku = (((feature_code >= SOCINFO_FC_W0) &&
 			(feature_code < SOCINFO_FC_SUBPART_RESERVE)) ||
@@ -1057,6 +1078,7 @@ static void adreno_read_soc_code(struct kgsl_device *device)
 	pcode = internal_sku ? max_t(int, socinfo_get_pcode(), SOCINFO_PCODE_UNKNOWN) :
 			SOCINFO_PCODE_UNKNOWN;
 
+#endif
 	device->soc_code = FIELD_PREP(GENMASK(31, 16), pcode) |
 				FIELD_PREP(GENMASK(15, 0), feature_code);
 
@@ -1142,9 +1164,11 @@ const char *adreno_get_gpu_model(struct kgsl_device *device)
 	if (!ret)
 		goto done;
 
+#ifndef MYRON_KGSL
 	model = socinfo_get_partinfo_part_name(SOCINFO_PART_GPU);
 	if (model)
 		goto done;
+#endif
 
 	scnprintf(gpu_model, sizeof(gpu_model), "Adreno%u%u%uv%u",
 		(u32)ADRENO_CHIPID_CORE(ADRENO_DEVICE(device)->chipid),
@@ -1178,7 +1202,11 @@ static u32 adreno_get_vk_device_id(struct kgsl_device *device)
 	if (!ret)
 		return device_id;
 
+#ifdef MYRON_KGSL
+	vk_id = ADRENO_DEVICE(device)->chipid;
+#else
 	vk_id = socinfo_get_partinfo_vulkan_id(SOCINFO_PART_GPU);
+#endif
 	device_id = vk_id ? vk_id : ADRENO_DEVICE(device)->chipid;
 
 	return device_id;
@@ -1581,6 +1609,18 @@ int adreno_device_probe(struct platform_device *pdev,
 	status = kgsl_device_platform_probe(device);
 	if (status)
 		goto err_unbind;
+
+#ifdef MYRON_KGSL
+	if (adreno_is_gen8(adreno_dev)) {
+		status = kgsl_iommu_link_cx(device);
+		if (status) {
+			dev_err(dev, "MYRON24 GPU PM supplier link failed %d\n",
+				status);
+			kgsl_device_platform_remove(device);
+			goto err_unbind;
+		}
+	}
+#endif
 
 	adreno_fence_trace_array_init(device);
 
@@ -4364,6 +4404,9 @@ static void __exit kgsl_3d_exit(void)
 	kgsl_core_exit();
 }
 
+#ifdef MYRON_KGSL
+MODULE_VERSION("myron-v24");
+#endif
 module_param_named(preempt_enable, adreno_preemption_enable, bool, 0600);
 MODULE_PARM_DESC(preempt_enable, "Enable GPU HW Preemption");
 

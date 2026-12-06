@@ -20,12 +20,16 @@
 #include <linux/module.h>
 #include <linux/of_platform.h>
 #include <linux/pm_runtime.h>
+#include <linux/dma-mapping.h>
+#ifdef MYRON_PRIMARY_DISPLAY
+#include <linux/qcom-smmu-context.h>
+#else
 #include <linux/qcom-dma-mapping.h>
 #include <linux/msm_dma_iommu_mapping.h>
-#include <linux/dma-mapping.h>
 #include <linux/qcom-iommu-util.h>
 
 #include <soc/qcom/secure_buffer.h>
+#endif
 
 #include "msm_drv.h"
 #include "msm_gem.h"
@@ -45,6 +49,10 @@ struct msm_smmu_client {
 
 struct msm_smmu {
 	struct msm_mmu base;
+#ifdef MYRON_PRIMARY_DISPLAY
+	size_t splash_prefix;
+	size_t splash_size;
+#endif
 	struct device *client_dev;
 	struct msm_smmu_client *client;
 };
@@ -63,6 +71,24 @@ static DEFINE_MUTEX(smmu_list_lock);
 /* List of all smmu devices installed */
 static LIST_HEAD(sde_smmu_list);
 
+#ifdef MYRON_PRIMARY_DISPLAY
+/* The IOMMU core owns the DMA domain through the device lifetime. */
+static int msm_smmu_attach(struct msm_mmu *mmu, const char * const *names, int cnt)
+{
+	struct msm_smmu_client *c = to_msm_smmu(mmu)->client;
+
+	if (!c || c->secure || !c->domain || !iommu_is_dma_domain(c->domain) ||
+	    iommu_get_domain_for_dev(c->dev) != c->domain)
+		return -ENODEV;
+	return qcom_iommu_get_context_bank_nr(c->domain) < 0 ? -EINVAL : 0;
+}
+
+static void msm_smmu_detach(struct msm_mmu *mmu, const char * const *names, int cnt)
+{
+	/* Shared-domain migration is rejected before changing SDE state. */
+}
+
+#else
 static int msm_smmu_attach(struct msm_mmu *mmu, const char * const *names,
 		int cnt)
 {
@@ -131,6 +157,8 @@ static void msm_smmu_detach(struct msm_mmu *mmu, const char * const *names,
 	dev_dbg(client->dev, "iommu domain detached\n");
 }
 
+#endif
+
 #if (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 15, 0))
 static int msm_enable_smmu_translations(struct msm_mmu *mmu)
 {
@@ -141,7 +169,11 @@ static int msm_enable_smmu_translations(struct msm_mmu *mmu)
 	if (!client || !client->domain)
 		return -ENODEV;
 
+#ifdef MYRON_PRIMARY_DISPLAY
+	ret = msm_smmu_attach(mmu, NULL, 0);
+#else
 	ret = qcom_iommu_enable_s1_translation(client->domain);
+#endif
 	if (ret)
 		DRM_ERROR("enable iommu s1 translations failed:%d\n", ret);
 
@@ -176,6 +208,21 @@ static int msm_smmu_one_to_one_unmap(struct msm_mmu *mmu,
 	if (!client || !client->domain)
 		return -ENODEV;
 
+#ifdef MYRON_PRIMARY_DISPLAY
+	/* Never tear down the scanout pages borrowed from the DMA domain
+	 * during handoff, including when KMS unwinds before first frame.
+	 */
+	if (dest_address == 0xfc800000) {
+		if (!size || size != smmu->splash_size ||
+		    size < smmu->splash_prefix)
+			return -EINVAL;
+		dest_address += smmu->splash_prefix;
+		size -= smmu->splash_prefix;
+		smmu->splash_prefix = smmu->splash_size = 0;
+		if (!size)
+			return 0;
+	}
+#endif
 	ret = iommu_unmap(client->domain, dest_address, size);
 	if (ret != size)
 		pr_err("smmu unmap failed\n");
@@ -194,6 +241,41 @@ static int msm_smmu_one_to_one_map(struct msm_mmu *mmu, uint64_t iova,
 		return -ENODEV;
 
 #if (KERNEL_VERSION(6, 3, 0) <= LINUX_VERSION_CODE)
+#ifdef MYRON_PRIMARY_DISPLAY
+	/* ACK has already mapped the boot scanout. Verify the whole prefix
+	 * before extending it to the reserved splash pool. Never replace an
+	 * existing translation or grant write access to boot memory.
+	 */
+	if (iova == 0xfc800000 && dest_address == iova) {
+		size_t prefix = 0, n;
+
+		if (!size || !IS_ALIGNED(size, PAGE_SIZE) || size > 0x02b00000 ||
+		    prot != (IOMMU_READ | IOMMU_NOEXEC))
+			return -EINVAL;
+
+		for (n = 0; n < size; n += PAGE_SIZE) {
+			phys_addr_t addr = iommu_iova_to_phys(client->domain, iova + n);
+
+			if (!addr)
+				continue;
+			if (addr != iova + n || n != prefix)
+				return -EEXIST;
+			prefix += PAGE_SIZE;
+		}
+		dev_info(client->dev, "myron: splash handoff %zu of %u bytes\n", prefix, size);
+		if (smmu->splash_size)
+			return -EBUSY;
+		if (prefix != size) {
+			ret = iommu_map(client->domain, iova + prefix, dest_address + prefix,
+					size - prefix, prot, GFP_KERNEL);
+			if (ret)
+				return ret;
+		}
+		smmu->splash_prefix = prefix;
+		smmu->splash_size = size;
+		return 0;
+	}
+#endif
 	ret = iommu_map(client->domain, iova, dest_address,
 			size, prot, GFP_ATOMIC);
 #else
@@ -248,6 +330,8 @@ static int msm_smmu_unmap(struct msm_mmu *mmu, uint64_t iova,
 static void msm_smmu_destroy(struct msm_mmu *mmu)
 {
 	struct msm_smmu *smmu = to_msm_smmu(mmu);
+	/* The platform bus and DMA core own this device and its cookie. */
+#ifndef MYRON_PRIMARY_DISPLAY
 	struct platform_device *pdev = to_platform_device(smmu->client_dev);
 	struct iommu_domain *domain = iommu_get_domain_for_dev(smmu->client_dev);
 
@@ -256,10 +340,11 @@ static void msm_smmu_destroy(struct msm_mmu *mmu)
 
 	if (smmu->client_dev)
 		platform_device_unregister(pdev);
+#endif
 	kfree(smmu);
 }
 
-struct device *msm_smmu_get_dev(struct msm_mmu *mmu)
+static struct device *msm_smmu_get_dev(struct msm_mmu *mmu)
 {
 	struct msm_smmu *smmu = to_msm_smmu(mmu);
 
@@ -376,12 +461,14 @@ static struct msm_smmu_domain msm_smmu_domains[MSM_SMMU_DOMAIN_MAX] = {
 static const struct of_device_id msm_smmu_dt_match[] = {
 	{ .compatible = "qcom,smmu_sde_unsec",
 		.data = &msm_smmu_domains[MSM_SMMU_DOMAIN_UNSECURE] },
+#ifndef MYRON_PRIMARY_DISPLAY
 	{ .compatible = "qcom,smmu_sde_sec",
 		.data = &msm_smmu_domains[MSM_SMMU_DOMAIN_SECURE] },
 	{ .compatible = "qcom,smmu_sde_nrt_unsec",
 		.data = &msm_smmu_domains[MSM_SMMU_DOMAIN_NRT_UNSECURE] },
 	{ .compatible = "qcom,smmu_sde_nrt_sec",
 		.data = &msm_smmu_domains[MSM_SMMU_DOMAIN_NRT_SECURE] },
+#endif
 	{}
 };
 MODULE_DEVICE_TABLE(of, msm_smmu_dt_match);
@@ -465,6 +552,7 @@ struct msm_mmu *msm_smmu_new(struct device *dev,
 	return &smmu->base;
 }
 
+#ifndef MYRON_PRIMARY_DISPLAY
 static int msm_smmu_fault_handler(struct iommu_domain *domain,
 		struct device *dev, unsigned long iova,
 		int flags, void *token)
@@ -490,6 +578,8 @@ static int msm_smmu_fault_handler(struct iommu_domain *domain,
 	 */
 	return rc;
 }
+
+#endif
 
 /**
  * msm_smmu_bind - bind smmu device with controlling device
@@ -571,8 +661,19 @@ static int msm_smmu_probe(struct platform_device *pdev)
 	if (!client)
 		return -ENOMEM;
 
+#ifdef MYRON_PRIMARY_DISPLAY
+	if (domain->secure)
+		return -EOPNOTSUPP;
+#endif
 	client->dev = &pdev->dev;
 	client->domain = iommu_get_domain_for_dev(client->dev);
+#ifdef MYRON_PRIMARY_DISPLAY
+	if (!client->domain)
+		return dev_err_probe(client->dev, -EPROBE_DEFER, "SDE DMA domain\n");
+	if (!iommu_is_dma_domain(client->domain) ||
+	    qcom_iommu_get_context_bank_nr(client->domain) < 0)
+		return dev_err_probe(client->dev, -EINVAL, "SDE requires a paging domain\n");
+#endif
 	if (!client->domain) {
 		DISP_DEV_ERR(&pdev->dev, "iommu get domain for dev failed\n");
 		return -EINVAL;
@@ -587,8 +688,14 @@ static int msm_smmu_probe(struct platform_device *pdev)
 	dma_set_max_seg_size(client->dev, (unsigned int)DMA_BIT_MASK(32));
 	dma_set_seg_boundary(client->dev, (unsigned long)DMA_BIT_MASK(64));
 
+#ifndef MYRON_PRIMARY_DISPLAY
 	iommu_set_fault_handler(client->domain,
 			msm_smmu_fault_handler, (void *)client);
+#else
+	/* ACK 6.18 reserves the DMA cookie for its own IOVA allocator. */
+	dev_info(client->dev, "MYRON23 DMA core owns SDE CB%d\n",
+		 qcom_iommu_get_context_bank_nr(client->domain));
+#endif
 
 	DRM_INFO("Created domain %s, secure=%d\n",
 			domain->label, domain->secure);
@@ -600,8 +707,12 @@ static int msm_smmu_probe(struct platform_device *pdev)
 	mutex_unlock(&smmu_list_lock);
 
 	ret = component_add(&pdev->dev, &msm_smmu_comp_ops);
-	if (ret)
+	if (ret) {
+		mutex_lock(&smmu_list_lock);
+		list_del(&client->smmu_list);
+		mutex_unlock(&smmu_list_lock);
 		pr_err("component add failed\n");
+	}
 
 	return ret;
 }
@@ -616,6 +727,9 @@ static int msm_smmu_remove(struct platform_device *pdev)
 	struct msm_smmu_client *curr, *next;
 
 	client = platform_get_drvdata(pdev);
+#ifdef MYRON_PRIMARY_DISPLAY
+	component_del(&pdev->dev, &msm_smmu_comp_ops);
+#endif
 	client->domain_attached = false;
 
 	mutex_lock(&smmu_list_lock);

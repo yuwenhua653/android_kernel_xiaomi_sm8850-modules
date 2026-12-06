@@ -39,3 +39,9 @@
 #ifndef CONFIG_QCOM_KGSL_RT_MUTEX
 #define CONFIG_QCOM_KGSL_RT_MUTEX 1
 #endif
+
+/* Gen8 uses GMU-managed DCVS. Fences can complete in software. */
+#ifdef MYRON_KGSL
+#undef CONFIG_QCOM_KGSL_SYNX
+#undef CONFIG_QCOM_KGSL_CORESIGHT
+#endif

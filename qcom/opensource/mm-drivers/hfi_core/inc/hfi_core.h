@@ -208,7 +208,7 @@ struct hfi_core_smem_info {
  /* Internal struct that holds data required by the hfi core driver */
 struct hfi_core_drv_data {
 	/* device handle */
-	void *dev;
+	struct device *dev;
 	enum hfi_core_type core_type;
 	struct client_data client_data[HFI_CORE_CLIENT_ID_MAX];
 	u32 num_clients;
