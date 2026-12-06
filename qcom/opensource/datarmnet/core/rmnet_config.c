@@ -19,6 +19,7 @@
 #include <linux/module.h>
 #include <linux/netlink.h>
 #include <linux/netdevice.h>
+#include <linux/version.h>
 #include <linux/xarray.h>
 #include "rmnet_config.h"
 #include "rmnet_handlers.h"
@@ -203,10 +204,18 @@ static void rmnet_unregister_bridge(struct net_device *dev,
 	}
 }
 
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 18, 0)
+static int rmnet_newlink(struct net_device *dev, struct rtnl_newlink_params *params,
+			 struct netlink_ext_ack *extack)
+{
+	struct net *src_net = rtnl_newlink_link_net(params);
+	struct nlattr **tb = params->tb, **data = params->data;
+#else
 static int rmnet_newlink(struct net *src_net, struct net_device *dev,
 			 struct nlattr *tb[], struct nlattr *data[],
 			 struct netlink_ext_ack *extack)
 {
+#endif
 	struct net_device *real_dev;
 	int mode = RMNET_EPMODE_VND;
 	struct rmnet_endpoint *ep;
@@ -214,6 +223,9 @@ static int rmnet_newlink(struct net *src_net, struct net_device *dev,
 	u32 data_format;
 	int err = 0;
 	u16 mux_id;
+
+	if (!tb[IFLA_LINK] || !data)
+		return -EINVAL;
 
 	real_dev = __dev_get_by_index(src_net, nla_get_u32(tb[IFLA_LINK]));
 	if (!real_dev || !dev)

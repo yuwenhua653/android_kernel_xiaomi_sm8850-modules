@@ -7,6 +7,7 @@
 #include <linux/clk.h>
 #include <linux/delay.h>
 #include <linux/of.h>
+#include <linux/version.h>
 #include <linux/gpio/consumer.h>
 #include <linux/of_gpio.h>
 #include <linux/pinctrl/consumer.h>
@@ -814,45 +815,54 @@ static int cnss_clk_off(struct cnss_plat_data *plat_priv,
 }
 
 #if IS_ENABLED(CONFIG_PINCTRL_MSM) && !IS_ENABLED(CONFIG_PINCTRL_MSM_NO_EXT)
-static void cnss_set_wakeup_cap_for_gpios(struct device *dev)
+/* Myron firmware numbers these wake lines relative to the SW_CTRL TLMM. */
+static int cnss_enable_wake_gpio(struct device *dev, u32 offset)
 {
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 18, 0) && IS_ENABLED(CONFIG_TARGET_PRODUCT_MYRON)
+	struct of_phandle_args provider;
 	int ret;
-	u32 gpio_id, i;
-	int gpio_id_n;
 
-	/* Find out and configure all those GPIOs which need to be setup
-	 * for interrupt wakeup capable
-	 */
-	gpio_id_n = of_property_count_u32_elems(dev->of_node, "mpm_wake_set_gpios");
-	if (gpio_id_n <= 0) {
-		cnss_pr_dbg("No GPIOs to be setup for interrupt wakeup capable\n");
-		return;
-	}
+	ret = of_parse_phandle_with_args(dev->of_node, "qcom,sw-ctrl-gpio",
+					 "#gpio-cells", 0, &provider);
+	if (ret)
+		return ret;
+	ret = qcom_tlmm_enable_gpio_wakeup(provider.np, offset);
+	of_node_put(provider.np);
+	return ret;
+#else
+	return msm_gpio_mpm_wake_set(offset, 1);
+#endif
+}
 
-	cnss_pr_dbg("Num of GPIOs to be setup for interrupt wakeup capable: %d\n",
-		    gpio_id_n);
-	for (i = 0; i < gpio_id_n; i++) {
-		ret = of_property_read_u32_index(dev->of_node,
-						 "mpm_wake_set_gpios",
-						 i, &gpio_id);
+static int cnss_set_wakeup_cap_for_gpios(struct device *dev)
+{
+	int count = of_property_count_u32_elems(dev->of_node, "mpm_wake_set_gpios");
+	int first_error = 0;
+	int i;
+
+	for (i = 0; i < count; i++) {
+		u32 offset;
+		int ret;
+
+		ret = of_property_read_u32_index(dev->of_node, "mpm_wake_set_gpios", i, &offset);
+		if (!ret)
+			ret = cnss_enable_wake_gpio(dev, offset);
 		if (ret) {
-			cnss_pr_err("Failed to read gpio_id at index: %d, ret: %d\n", i, ret);
-			continue;
-		}
-
-		ret = msm_gpio_mpm_wake_set(gpio_id, 1);
-		if (ret < 0) {
-			cnss_pr_err("Failed to setup gpio_id: %d as interrupt wakeup capable, ret: %d\n",
-				    gpio_id, ret);
-		} else {
-			cnss_pr_dbg("gpio_id: %d successfully setup for interrupt wakeup capable\n",
-				    gpio_id);
+			if (!first_error)
+				first_error = ret;
+			cnss_pr_err("wake GPIO index %d failed: %d\n", i, ret);
 		}
 	}
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 18, 0) && IS_ENABLED(CONFIG_TARGET_PRODUCT_MYRON)
+	return first_error;
+#else
+	return 0;
+#endif
 }
 #else
-static inline void cnss_set_wakeup_cap_for_gpios(struct device *dev)
+static inline int cnss_set_wakeup_cap_for_gpios(struct device *dev)
 {
+	return 0;
 }
 #endif
 
@@ -1044,8 +1054,7 @@ int cnss_get_pinctrl(struct cnss_plat_data *plat_priv)
 		pinctrl_info->sw_ctrl_data_1_gpio = -EINVAL;
 	}
 
-	cnss_set_wakeup_cap_for_gpios(dev);
-	return 0;
+	return cnss_set_wakeup_cap_for_gpios(dev);
 out:
 	return ret;
 }

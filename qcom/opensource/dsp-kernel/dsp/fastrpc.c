@@ -7904,7 +7904,7 @@ static int fastrpc_cb_probe(struct platform_device *pdev)
 	struct dentry *debugfs_global_file = NULL;
 #endif
 
-#ifdef MYRON_ACK_GLINK
+#if IS_ENABLED(CONFIG_QCOM_MYRON_FASTRPC) || defined(MYRON_ACK_GLINK)
 	/* Never use direct DMA for a compute CB requiring translation. */
 	domain = iommu_get_domain_for_dev(dev);
 	if (!domain || !iommu_is_dma_domain(domain))

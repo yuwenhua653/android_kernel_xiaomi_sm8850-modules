@@ -2,5 +2,9 @@
 # Native Canoe host FastRPC selection from define_modules.bzl.
 ccflags-y += -I$(src)/include/linux -I$(src)/include/uapi
 ccflags-y += -I$(srctree) -DDSP_TRACE_INCLUDE_PATH=$(src)/dsp
+ifeq ($(CONFIG_TARGET_PRODUCT_MYRON):$(VERSION).$(PATCHLEVEL),y:6.18)
+obj-$(CONFIG_QCOM_MYRON_FASTRPC) += frpc-adsprpc.o
+else
 obj-m += frpc-adsprpc.o
+endif
 frpc-adsprpc-y := dsp/fastrpc.o dsp/fastrpc_rpmsg.o dsp/fastrpc_sysfs.o
