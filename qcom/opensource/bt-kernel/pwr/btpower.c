@@ -459,6 +459,8 @@ static const struct of_device_id bt_power_match_table[] = {
 	{},
 };
 
+MODULE_DEVICE_TABLE(of, bt_power_match_table);
+
 static struct platform_pwr_data *pwr_data;
 static bool previous;
 static struct class *bt_class;
@@ -485,7 +487,7 @@ static struct {
 } power_src;
 
 #ifdef CONFIG_BT_HW_SECURE_DISABLE
-int perisec_cnss_bt_hw_disable_check(struct platform_pwr_data *plat_priv)
+static int perisec_cnss_bt_hw_disable_check(struct platform_pwr_data *plat_priv)
 {
 	struct Object client_env;
 	struct Object app_object;
@@ -546,12 +548,30 @@ end:
 	return ret;
 }
 #else
-int perisec_cnss_bt_hw_disable_check(struct platform_pwr_data *plat_priv)
+static int perisec_cnss_bt_hw_disable_check(struct platform_pwr_data *plat_priv)
 {
 	return 0;
 }
 #endif
 
+
+static int btpower_enable_sw_ctrl_wake(struct platform_pwr_data *pdata)
+{
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 18, 0) && IS_ENABLED(CONFIG_TARGET_PRODUCT_MYRON)
+	struct of_phandle_args gpio;
+	int ret;
+
+	ret = of_parse_phandle_with_args(pdata->pdev->dev.of_node,
+					 "qcom,bt-sw-ctrl-gpio", "#gpio-cells", 0, &gpio);
+	if (ret)
+		return ret;
+	ret = qcom_tlmm_enable_gpio_wakeup(gpio.np, pdata->sw_cntrl_gpio);
+	of_node_put(gpio.np);
+	return ret;
+#else
+	return msm_gpio_mpm_wake_set(pdata->sw_cntrl_gpio, 1);
+#endif
+}
 
 #ifdef CONFIG_MSM_BT_OOBS
 static void btpower_uart_transport_locked(struct platform_pwr_data *drvdata,
@@ -914,7 +934,7 @@ static int bt_configure_gpios(int on)
 			power_src.platform_state[BT_SW_CTRL_GPIO] =
 			gpio_get_value(bt_sw_ctrl_gpio);
 			if (pwr_data->sw_cntrl_gpio > 0) {
-				rc = msm_gpio_mpm_wake_set(pwr_data->sw_cntrl_gpio, 1);
+				rc = btpower_enable_sw_ctrl_wake(pwr_data);
 				if (rc < 0) {
 					pr_err("Failed to set msm_gpio_mpm_wake_set for sw_cntrl gpio, ret: %d\n",
 						rc);
@@ -1457,6 +1477,7 @@ static int btpower_rfkill_probe(struct platform_device *pdev)
 	ret = rfkill_register(rfkill);
 	if (ret) {
 		dev_err(&pdev->dev, "rfkill register failed=%d\n", ret);
+		device_remove_file(&pdev->dev, &dev_attr_extldo);
 		rfkill_destroy(rfkill);
 		return ret;
 	}
@@ -1472,6 +1493,7 @@ static void btpower_rfkill_remove(struct platform_device *pdev)
 
 	pr_debug("%s\n", __func__);
 
+	device_remove_file(&pdev->dev, &dev_attr_extldo);
 	rfkill = platform_get_drvdata(pdev);
 	if (rfkill)
 		rfkill_unregister(rfkill);
@@ -1493,8 +1515,8 @@ static int dt_parse_vreg_info(struct device *dev, struct device_node *child,
 		np = dev->of_node;
 
 	snprintf(prop_name, sizeof(prop_name), "%s-supply", vreg_name);
-	if (of_parse_phandle(np, prop_name, 0)) {
-		vreg->reg = regulator_get(dev, vreg_name);
+	if (of_find_property(np, prop_name, NULL)) {
+		vreg->reg = devm_regulator_get(dev, vreg_name);
 		if (IS_ERR(vreg->reg)) {
 			ret = PTR_ERR(vreg->reg);
 			vreg->reg = NULL;
@@ -1548,7 +1570,7 @@ static int bt_dt_parse_clk_info(struct device *dev,
 	pr_debug("%s\n", __func__);
 
 	*clk_data = NULL;
-	if (of_parse_phandle(np, "clocks", 0)) {
+	if (of_find_property(np, "clocks", NULL)) {
 		clk = devm_kzalloc(dev, sizeof(*clk), GFP_KERNEL);
 		if (!clk) {
 			ret = -ENOMEM;
@@ -1583,19 +1605,6 @@ static int bt_dt_parse_clk_info(struct device *dev,
 
 err:
 	return ret;
-}
-
-static void bt_power_vreg_put(void)
-{
-	int i = 0;
-	struct vreg_data *bt_vregs = NULL;
-	int bt_num_vregs = pwr_data->bt_num_vregs;
-
-	for (; i < bt_num_vregs; i++) {
-		bt_vregs = &pwr_data->bt_vregs[i];
-		if (bt_vregs->reg)
-			regulator_put(bt_vregs->reg);
-	}
 }
 
 static int get_gpio_dt_pinfo(struct platform_device *pdev)
@@ -1639,6 +1648,12 @@ static int get_gpio_dt_pinfo(struct platform_device *pdev)
 					"qcom,bt-fmd-clk-gpio",  0);
 	if (pwr_data->bt_gpio_fmd_clk_ctrl < 0)
 		pr_warn("bt-fmd-clk-gpio not provided in devicetree\n");
+
+	if (pwr_data->bt_gpio_sys_rst == -EPROBE_DEFER ||
+	    pwr_data->bt_gpio_sw_ctrl == -EPROBE_DEFER ||
+	    pwr_data->bt_gpio_fmd_clk_ctrl == -EPROBE_DEFER ||
+	    pwr_data->wl_gpio_sys_rst == -EPROBE_DEFER)
+		return -EPROBE_DEFER;
 
 	ret = of_property_read_u32(child, "mpm_wake_set_gpios", &pwr_data->sw_cntrl_gpio);
 
@@ -1700,7 +1715,7 @@ static int get_gpio_dt_pinfo(struct platform_device *pdev)
 		pr_warn("%s: bthostwake_gpio not provided in device tree\n",
 			__func__);
 #endif
-	return true;
+	return 0;
 }
 
 static int get_power_dt_pinfo(struct platform_device *pdev)
@@ -1715,12 +1730,19 @@ static int get_power_dt_pinfo(struct platform_device *pdev)
 	}
 
 	memcpy(&pwr_data->compatible, &data->compatible, MAX_PROP_SIZE);
-	pwr_data->bt_vregs = data->bt_vregs;
+	pwr_data->bt_vregs = devm_kmemdup(&pdev->dev, data->bt_vregs,
+			array_size(data->bt_num_vregs, sizeof(*data->bt_vregs)), GFP_KERNEL);
+	if (!pwr_data->bt_vregs)
+		return -ENOMEM;
 	pwr_data->bt_num_vregs = data->bt_num_vregs;
 
 	if (pwr_data->is_multi_tech_soc_dt) {
-		pwr_data->uwb_vregs = data->uwb_vregs;
-		pwr_data->platform_vregs = data->platform_vregs;
+		pwr_data->uwb_vregs = devm_kmemdup(&pdev->dev, data->uwb_vregs,
+			array_size(data->uwb_num_vregs, sizeof(*data->uwb_vregs)), GFP_KERNEL);
+		pwr_data->platform_vregs = devm_kmemdup(&pdev->dev, data->platform_vregs,
+			array_size(data->platform_num_vregs, sizeof(*data->platform_vregs)), GFP_KERNEL);
+		if (!pwr_data->uwb_vregs || !pwr_data->platform_vregs)
+			return -ENOMEM;
 		pwr_data->uwb_num_vregs = data->uwb_num_vregs;
 		pwr_data->platform_num_vregs = data->platform_num_vregs;
 	}
@@ -1802,8 +1824,14 @@ static int bt_power_populate_dt_pinfo(struct platform_device *pdev)
 	if (rc < 0)
 		return rc;
 
-	get_gpio_dt_pinfo(pdev);
-	bt_dt_parse_clk_info(&pdev->dev, &pwr_data->bt_chip_clk);
+	rc = get_gpio_dt_pinfo(pdev);
+	if (rc)
+		return rc;
+	if (of_find_property(pdev->dev.of_node, "clocks", NULL)) {
+		rc = bt_dt_parse_clk_info(&pdev->dev, &pwr_data->bt_chip_clk);
+		if (rc)
+			return rc;
+	}
 	pwr_data->power_setup = power_regulators;
 	return 0;
 }
@@ -2025,7 +2053,8 @@ static int bt_power_probe(struct platform_device *pdev)
 	if (!pwr_data->workq) {
 		pr_err("%s: Failed to creat the Work Queue (workq)\n",
 			__func__);
-		return -ENOMEM;
+		ret = -ENOMEM;
+		goto free_state;
 	}
 
 	/*
@@ -2038,8 +2067,8 @@ static int bt_power_probe(struct platform_device *pdev)
 	if (!pwr_data->pwr_vote_wq) {
 		pr_err("%s: Failed to create power voting workqueue\n",
 			__func__);
-		destroy_workqueue(pwr_data->workq);
-		return -ENOMEM;
+		ret = -ENOMEM;
+		goto destroy_workq;
 	}
 
 	INIT_WORK(&pwr_data->uwb_wq, uwb_signal_handler);
@@ -2084,11 +2113,13 @@ static int bt_power_probe(struct platform_device *pdev)
 		memcpy(pwr_data, pdev->dev.platform_data,
 			sizeof(struct platform_pwr_data));
 	} else {
+		ret = -EINVAL;
 		pr_err("%s: Failed to get platform data\n", __func__);
 		goto free_pdata;
 	}
 
-	if (btpower_rfkill_probe(pdev) < 0)
+	ret = btpower_rfkill_probe(pdev);
+	if (ret < 0)
 		goto free_pdata;
 
 	bt_power_pdc_init_params(pwr_data);
@@ -2098,7 +2129,14 @@ static int bt_power_probe(struct platform_device *pdev)
 	return 0;
 
 free_pdata:
+	if (pdev->dev.platform_data == pwr_data)
+		pdev->dev.platform_data = NULL;
+	destroy_workqueue(pwr_data->pwr_vote_wq);
+destroy_workq:
+	destroy_workqueue(pwr_data->workq);
+free_state:
 	kfree(pwr_data);
+	pwr_data = NULL;
 	return ret;
 }
 
@@ -2113,7 +2151,6 @@ static int bt_power_remove(struct platform_device *pdev)
 	dev_dbg(&pdev->dev, "%s\n", __func__);
 	probe_finished = false;
 	btpower_rfkill_remove(pdev);
-	bt_power_vreg_put();
 
 	/* Unblock any callers waiting in schedule_client_voting() */
 	for (i = 0; i < BTPWR_MAX_REQ; i++) {
@@ -2122,10 +2159,14 @@ static int bt_power_remove(struct platform_device *pdev)
 	}
 	cancel_work_sync(&pwr_data->wq_pwr_voting);
 
-	if (pwr_data->is_multi_tech_soc_dt)
-		destroy_workqueue(pwr_data->workq);
+	destroy_workqueue(pwr_data->workq);
 	destroy_workqueue(pwr_data->pwr_vote_wq);
+	if (!IS_ERR_OR_NULL(pwr_data->qmp))
+		qmp_put(pwr_data->qmp);
+	if (pdev->dev.platform_data == pwr_data)
+		pdev->dev.platform_data = NULL;
 	kfree(pwr_data);
+	pwr_data = NULL;
 #if LINUX_VERSION_CODE < KERNEL_VERSION(6, 10, 0)
 	return 0;
 #endif
@@ -2276,7 +2317,7 @@ static void update_sub_state(int state)
 	pwr_data->sub_state = state;
 }
 
-int power_enable (enum SubSystem SubSystemType)
+static int power_enable (enum SubSystem SubSystemType)
 {
 	int ret;
 
@@ -2317,7 +2358,7 @@ int power_enable (enum SubSystem SubSystemType)
 	return ret;
 }
 
-void send_signal_to_subsystem(int SubSystemType, int state)
+static void send_signal_to_subsystem(int SubSystemType, int state)
 {
 	pwr_data->wrkq_signal_state = state;
 	if (SubSystemType == BLUETOOTH) {
@@ -2337,7 +2378,7 @@ void send_signal_to_subsystem(int SubSystemType, int state)
 	}
 }
 
-int power_disable (enum SubSystem SubSystemType)
+static int power_disable (enum SubSystem SubSystemType)
 {
 	int ret = 0;
 	int ret_mode_state = btpower_get_retenion_mode_state();
@@ -2442,7 +2483,7 @@ static int client_state_notified(int SubSystemType)
 	return 0;
 }
 
-void btpower_register_client(int client, int cmd)
+static void btpower_register_client(int client, int cmd)
 {
 	if (cmd == REG_BT_PID) {
 		pwr_data->reftask_bt = get_current()->group_leader;
@@ -2462,7 +2503,7 @@ void btpower_register_client(int client, int cmd)
 		client_state_notified(UWB);
 }
 
-void log_power_src_val(void)
+static void log_power_src_val(void)
 {
 	int itr = 0;
 
@@ -2482,7 +2523,7 @@ void log_power_src_val(void)
 }
 
 
-int btpower_retenion(enum plt_pwr_state client)
+static int btpower_retenion(enum plt_pwr_state client)
 {
 	int ret;
 	int current_pwr_state = get_pwr_state();
@@ -2524,12 +2565,12 @@ int btpower_retenion(enum plt_pwr_state client)
 	return ret;
 }
 
-int btpower_off(enum plt_pwr_state client)
+static int btpower_off(enum plt_pwr_state client)
 {
 	return power_disable((client == POWER_OFF_BT) ? BLUETOOTH : UWB);
 }
 
-int btpower_on(enum plt_pwr_state client)
+static int btpower_on(enum plt_pwr_state client)
 {
 	int ret = 0;
 	int current_ssr_state = get_sub_state();
@@ -2562,13 +2603,13 @@ int btpower_on(enum plt_pwr_state client)
 	return ret;
 }
 
-int STREAM_TO_UINT32 (struct sk_buff *skb)
+static int STREAM_TO_UINT32 (struct sk_buff *skb)
 {
 	return (skb->data[0] | (skb->data[1] << 8) |
 		(skb->data[2] << 16) | (skb->data[3] << 24));
 }
 
-int btpower_access_ctrl(enum plt_pwr_state request)
+static int btpower_access_ctrl(enum plt_pwr_state request)
 {
 	enum grant_states grant_state = btpower_get_grant_state();
 	enum grant_states grant_pending = btpower_get_grant_pending_state();
@@ -2723,7 +2764,7 @@ int schedule_client_voting(enum plt_pwr_state request)
 	return ret;
 }
 
-int btpower_handle_client_request(unsigned int cmd, int arg)
+static int btpower_handle_client_request(unsigned int cmd, int arg)
 {
 	int ret = -1;
 
@@ -2764,7 +2805,7 @@ int btpower_handle_client_request(unsigned int cmd, int arg)
 	return ret;
 }
 
-int btpower_process_access_req(unsigned int cmd, int req)
+static int btpower_process_access_req(unsigned int cmd, int req)
 {
 	int ret = -1;
 
@@ -2920,7 +2961,7 @@ void fmd_write_stop_counter(unsigned char arg)
 	kfree(buf);
 }
 
-int perform_fmd_operation(void)
+static int perform_fmd_operation(void)
 {
 	int ret = 0;
 	switch ((enum FmdOperation) fmdStruct.fmdOperation) {
@@ -2992,7 +3033,7 @@ int perform_fmd_operation(void)
 	return ret;
 }
 
-int bt_kernel_panic(char *arg) {
+static int bt_kernel_panic(char *arg) {
 	int ret = 0;
 	struct Crash_struct {
 	//	char SubSystem[10];
@@ -3022,7 +3063,7 @@ int bt_kernel_panic(char *arg) {
 	return ret;
 }
 
-int uwb_kernel_panic(unsigned long arg) {
+static int uwb_kernel_panic(unsigned long arg) {
 	int ret = 0;
 	struct Crash_struct {
 		char PrimaryReason[50];
@@ -3359,6 +3400,7 @@ static const struct file_operations bt_dev_fops = {
 
 static int __init btpower_init(void)
 {
+	struct device *dev;
 	int ret = 0;
 
 	probe_finished = false;
@@ -3372,19 +3414,20 @@ static int __init btpower_init(void)
 	bt_major = register_chrdev(0, "bt", &bt_dev_fops);
 	if (bt_major < 0) {
 		pr_err("%s: failed to allocate char dev\n", __func__);
-		ret = -1;
+		ret = bt_major;
 		goto chrdev_err;
 	}
 
 	bt_class = class_create("bt-dev");
 	if (IS_ERR(bt_class)) {
 		pr_err("%s: coudn't create class\n", __func__);
-		ret = -1;
+		ret = PTR_ERR(bt_class);
 		goto class_err;
 	}
 
-	if (device_create(bt_class, NULL, MKDEV(bt_major, 0),
-		NULL, "btpower") == NULL) {
+	dev = device_create(bt_class, NULL, MKDEV(bt_major, 0), NULL, "btpower");
+	if (IS_ERR(dev)) {
+		ret = PTR_ERR(dev);
 		pr_err("%s: failed to allocate char dev\n", __func__);
 		goto device_err;
 	}
@@ -3414,7 +3457,7 @@ driver_err:
  *
  * Return: 0 for success
  */
-int bt_aop_send_msg(struct platform_pwr_data *plat_priv, char *mbox_msg)
+static int bt_aop_send_msg(struct platform_pwr_data *plat_priv, char *mbox_msg)
 {
 	int ret = 0;
 	ret = qmp_send(plat_priv->qmp, mbox_msg, BTPOWER_MBOX_MSG_MAX_LEN);
@@ -3519,7 +3562,9 @@ static int btpower_enable_ipa_vreg(struct platform_pwr_data *pdata)
 
 static void __exit btpower_exit(void)
 {
-	qmp_put(pwr_data->qmp);
+	device_destroy(bt_class, MKDEV(bt_major, 0));
+	class_destroy(bt_class);
+	unregister_chrdev(bt_major, "bt");
 	platform_driver_unregister(&bt_power_driver);
 }
 

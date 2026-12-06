@@ -10,9 +10,14 @@
 #include <linux/slab.h>
 #include <linux/of.h>
 #include <linux/timer.h>
+#include <linux/version.h>
 
 #if IS_ENABLED(CONFIG_SPECTRA_SOC_QCOM_SOCINFO)
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 18, 0) && IS_ENABLED(CONFIG_TARGET_PRODUCT_MYRON)
+#include <linux/soc/qcom/socinfo.h>
+#else
 #include <soc/qcom/socinfo.h>
+#endif
 #endif
 #include "cam_compat.h"
 #include "cam_debug_util.h"
@@ -973,6 +978,12 @@ bool cam_secure_get_vfe_fd_port_config(void)
 int cam_get_subpart_info(uint32_t *part_info, uint32_t max_num_cam)
 {
 	int rc = 0;
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 18, 0) && IS_ENABLED(CONFIG_TARGET_PRODUCT_MYRON)
+	/* The Canoe SMEM table contains one feature word per part type. */
+	if (max_num_cam != 1)
+		return -EINVAL;
+	rc = qcom_socinfo_part_word(PART_CAMERA, true, part_info);
+#else
 	int num_cam;
 
 	num_cam = socinfo_get_part_count(PART_CAMERA);
@@ -986,6 +997,7 @@ int cam_get_subpart_info(uint32_t *part_info, uint32_t max_num_cam)
 	 * If bit value in part_info is "1" then HW is unavailable.
 	 */
 	rc = socinfo_get_subpart_info(PART_CAMERA, part_info, num_cam);
+#endif
 	if (rc) {
 		CAM_ERR(CAM_CPAS, "Failed while getting subpart_info, rc = %d.", rc);
 		return rc;
@@ -1136,7 +1148,11 @@ void __iomem *cam_compat_ioremap(bool mem_block_rw_prop,
 	if (mem_block_rw_prop) {
 		mem_base = ioremap(mem_block_start, mem_block_size);
 	} else {
-#if KERNEL_VERSION(6, 15, 0) <= LINUX_VERSION_CODE
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 18, 0) && defined(CONFIG_ARM64)
+		/* ioremap_prot() accepts user pgprot and rebuilds kernel permissions. */
+		mem_base = __ioremap_prot(mem_block_start, mem_block_size,
+			__pgprot((PROT_DEVICE_nGnRE & ~PTE_WRITE) | PTE_RDONLY));
+#elif KERNEL_VERSION(6, 15, 0) <= LINUX_VERSION_CODE
 		mem_base = ioremap_prot(mem_block_start, mem_block_size,
 		__pgprot((_PAGE_IOREMAP & ~PTE_WRITE) | PTE_RDONLY));
 #else
