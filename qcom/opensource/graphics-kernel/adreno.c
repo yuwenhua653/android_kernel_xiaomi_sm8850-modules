@@ -4405,7 +4405,7 @@ static void __exit kgsl_3d_exit(void)
 }
 
 #ifdef MYRON_KGSL
-MODULE_VERSION("myron-v24");
+MODULE_VERSION("myron-v27");
 #endif
 module_param_named(preempt_enable, adreno_preemption_enable, bool, 0600);
 MODULE_PARM_DESC(preempt_enable, "Enable GPU HW Preemption");

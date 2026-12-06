@@ -101,6 +101,34 @@ int kgsl_scm_gpu_init_regs(struct device *dev, u32 gpu_req)
  */
 #define GPU_PASID 13
 
+static int kgsl_zap_load_mdt(struct device *dev, const struct firmware *fw,
+		      const char *name, void *region, phys_addr_t phys,
+		      size_t size)
+{
+	int ret = qcom_mdt_load(dev, fw, name, GPU_PASID, region,
+				phys, size, NULL);
+
+#ifdef MYRON_KGSL
+	/*
+	 * PAS metadata allocation during Gen8 first boot can fail with
+	 * -ENOMEM. Retry before unwinding GMU, while the same firmware
+	 * and mapping are still live. Authentication below is unchanged.
+	 */
+	if (ret == -ENOMEM && !strcmp(name, "gen80200_zap.mbn")) {
+		int retry;
+
+		for (retry = 1; ret == -ENOMEM && retry <= 2; retry++) {
+			msleep(40 * retry);
+			ret = qcom_mdt_load(dev, fw, name, GPU_PASID,
+					    region, phys, size, NULL);
+			dev_info(dev, "MYRON27 ZAP MDT retry=%d rc=%d\n",
+				 retry, ret);
+		}
+	}
+#endif
+	return ret;
+}
+
 int kgsl_zap_shader_load(struct device *dev, const char *name)
 {
 	struct device_node *np, *mem_np;
@@ -154,14 +182,16 @@ int kgsl_zap_shader_load(struct device *dev, const char *name)
 		goto out;
 	}
 
-	ret = qcom_mdt_load(dev, fw, name, GPU_PASID, mem_region,
-		mem_phys, mem_size, NULL);
+	ret = kgsl_zap_load_mdt(dev, fw, name, mem_region, mem_phys, mem_size);
 	if (ret) {
 		dev_err(dev, "Error %d while loading the MDT\n", ret);
 		goto out;
 	}
 
 	ret = qcom_scm_pas_auth_and_reset(GPU_PASID);
+#ifdef MYRON_KGSL
+	dev_info(dev, "MYRON27 ZAP auth rc=%d\n", ret);
+#endif
 
 out:
 	if (mem_region)
