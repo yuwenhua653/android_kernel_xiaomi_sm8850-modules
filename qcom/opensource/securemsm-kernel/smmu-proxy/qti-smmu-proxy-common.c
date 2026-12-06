@@ -54,6 +54,10 @@ int smmu_proxy_get_csf_version(struct csf_version *csf_version)
 
 	ret = ITrustedCameraDriver_getVersion(sc_object, &version.arch_ver,
 					      &version.max_ver, &version.min_ver);
+	#ifdef SMMU_PROXY_NATIVE_GUNYAH
+	if (!ret && !version.arch_ver)
+		ret = -EPROTO;
+#endif
 	if (!ret) {
 		cached_csf_version = version;
 		*csf_version = version;
@@ -63,6 +67,11 @@ cleanup:
 	Object_ASSIGN_NULL(sc_object);
 	Object_ASSIGN_NULL(client_env);
 	mutex_unlock(&csf_version_lock);
+#ifdef SMMU_PROXY_NATIVE_GUNYAH
+	/* Positive Object errors are not valid Linux errno returns. */
+	if (ret > 0)
+		return -EREMOTEIO;
+#endif
 	return ret;
 }
 EXPORT_SYMBOL(smmu_proxy_get_csf_version);

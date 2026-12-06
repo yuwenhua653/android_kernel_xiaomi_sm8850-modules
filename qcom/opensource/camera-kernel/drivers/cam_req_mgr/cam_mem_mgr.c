@@ -10,6 +10,9 @@
 #include <linux/slab.h>
 #include <linux/dma-buf.h>
 #include <linux/version.h>
+#if IS_ENABLED(CONFIG_TARGET_PRODUCT_MYRON) && LINUX_VERSION_CODE >= KERNEL_VERSION(6, 18, 0)
+#include <linux/firmware/qcom/camera-dmabuf.h>
+#endif
 #include <linux/debugfs.h>
 #include <linux/timekeeping.h>
 #include <linux/spinlock.h>
@@ -1352,8 +1355,12 @@ static int cam_mem_mgr_get_dma_heaps(void)
 	tbl.ubwc_p_movable_heap = NULL;
 
 	tbl.system_heap = dma_heap_find("qcom,system");
+#if IS_ENABLED(CONFIG_TARGET_PRODUCT_MYRON) && LINUX_VERSION_CODE >= KERNEL_VERSION(6, 18, 0)
+	if (!tbl.system_heap)
+		tbl.system_heap = dma_heap_find("system");
+#endif
 	if (IS_ERR_OR_NULL(tbl.system_heap)) {
-		rc = PTR_ERR(tbl.system_heap);
+		rc = tbl.system_heap ? PTR_ERR(tbl.system_heap) : -ENODEV;
 		CAM_ERR(CAM_MEM, "qcom system heap not found, rc=%d", rc);
 		tbl.system_heap = NULL;
 		goto put_heaps;
@@ -1368,6 +1375,10 @@ static int cam_mem_mgr_get_dma_heaps(void)
 	}
 
 	tbl.system_uncached_heap = dma_heap_find("qcom,system-uncached");
+#if IS_ENABLED(CONFIG_TARGET_PRODUCT_MYRON) && LINUX_VERSION_CODE >= KERNEL_VERSION(6, 18, 0)
+	if (!tbl.system_uncached_heap)
+		tbl.system_uncached_heap = dma_heap_find("system-uncached");
+#endif
 	if (IS_ERR_OR_NULL(tbl.system_uncached_heap)) {
 		if (tbl.force_cache_allocs) {
 			/* optional, we anyway do not use uncached */
@@ -1377,7 +1388,7 @@ static int cam_mem_mgr_get_dma_heaps(void)
 			tbl.system_uncached_heap = NULL;
 		} else {
 			/* fatal, must need uncached heaps */
-			rc = PTR_ERR(tbl.system_uncached_heap);
+			rc = tbl.system_uncached_heap ? PTR_ERR(tbl.system_uncached_heap) : -ENODEV;
 			CAM_ERR(CAM_MEM,
 				"qcom system-uncached heap not found, rc=%d",
 				rc);
@@ -1401,7 +1412,7 @@ static int cam_mem_mgr_get_dma_heaps(void)
 
 	tbl.secure_display_heap = dma_heap_find("qcom,display");
 	if (IS_ERR_OR_NULL(tbl.secure_display_heap)) {
-		rc = PTR_ERR(tbl.secure_display_heap);
+		rc = tbl.secure_display_heap ? PTR_ERR(tbl.secure_display_heap) : -ENODEV;
 		CAM_ERR(CAM_MEM, "qcom,display heap not found, rc=%d",
 			rc);
 		tbl.secure_display_heap = NULL;
@@ -1605,8 +1616,18 @@ static int cam_mem_util_get_dma_buf(size_t len,
 	}
 	if (cam_flags & CAM_MEM_FLAG_PROTECTED_MODE) {
 		if (IS_CSF25(tbl.csf_version.arch_ver, tbl.csf_version.max_ver)) {
-			heap = tbl.system_heap;
 			len = cam_align_dma_buf_size(len);
+#ifdef QCOM_CAMERA_DMABUF_NATIVE
+			*buf = qcom_camera_alloc_protected(len);
+			if (IS_ERR(*buf)) {
+				rc = PTR_ERR(*buf);
+				*buf = NULL;
+				return rc;
+			}
+			goto allocated;
+#else
+			heap = tbl.system_heap;
+#endif
 		} else {
 			heap = tbl.secure_display_heap;
 		}
@@ -1731,6 +1752,9 @@ static int cam_mem_util_get_dma_buf(size_t len,
 		}
 	}
 
+#ifdef QCOM_CAMERA_DMABUF_NATIVE
+allocated:
+#endif
 	*i_ino = file_inode((*buf)->file)->i_ino;
 
 	if (((cam_flags & CAM_MEM_FLAG_PROTECTED_MODE) &&

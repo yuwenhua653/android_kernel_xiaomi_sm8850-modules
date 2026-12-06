@@ -211,8 +211,13 @@ static inline int cam_wrapper_qcom_clk_crmb_set_rate(struct clk *clk,
 
 	CAM_SAVE_START_TIMESTAMP_IF(ts1);
 
+#if IS_REACHABLE(CONFIG_SM_CAMCC_CANOE)
+	temp = qcom_camcc_set_bw(clk, client_type, client_idx, nd_idx, pwr_st,
+		ab_rate, ib_rate);
+#else
 	temp = qcom_clk_crmb_set_rate(clk, client_type, client_idx, nd_idx, pwr_st,
 		ab_rate, ib_rate);
+#endif
 
 	CAM_COMPUTE_TIME_TAKEN_IF(ts1, ts2, usec,
 		"ClkRegBusOpsProfile: qcom_clk_crmb_set_rate (name, time taken in usec)", name);

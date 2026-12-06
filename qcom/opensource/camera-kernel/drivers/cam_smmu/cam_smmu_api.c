@@ -59,6 +59,7 @@ struct cam_fw_alloc_info *icp_fw;
 struct cam_smmu_buffer_tracker *buf_tracking_pool;
 
 struct cam_smmu_work_payload {
+	struct cam_smmu_pf_info fault;
 	int idx;
 	struct iommu_domain *domain;
 	struct device *dev;
@@ -700,7 +701,7 @@ static void cam_smmu_page_fault_work(struct work_struct *work)
 	list_del(&payload->list);
 	mutex_unlock(&iommu_cb_set.payload_list_lock);
 
-	cam_check_iommu_faults(payload->domain, &pf_info);
+	pf_info = payload->fault;
 
 	/* Dereference the payload to call the handler */
 	idx = payload->idx;
@@ -1041,6 +1042,8 @@ static int cam_smmu_iommu_fault_handler(struct iommu_domain *domain,
 	if (!payload)
 		return 0;
 
+	/* Capture the port IDs before another fault can reuse this context bank. */
+	cam_check_iommu_faults(domain, &payload->fault);
 	payload->domain = domain;
 	payload->dev = dev;
 	payload->iova = iova;

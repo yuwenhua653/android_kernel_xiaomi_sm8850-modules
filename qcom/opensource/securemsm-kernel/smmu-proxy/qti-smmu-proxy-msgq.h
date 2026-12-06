@@ -5,7 +5,11 @@
 #ifndef SMMU_PROXY_MSGQ_H
 #define SMMU_PROXY_MSGQ_H
 
+#ifdef SMMU_PROXY_NATIVE_GUNYAH
+#include <linux/gunyah.h>
+#else
 #include <linux/gunyah/gh_rm_drv.h>
+#endif
 
 
 /**
@@ -69,7 +73,14 @@ struct smmu_proxy_map_req {
 	struct smmu_proxy_msg_hdr hdr;
 	u32 hdl;
 	u32 cb_id;
+	#ifdef SMMU_PROXY_NATIVE_GUNYAH
+	struct {
+		__le32 n_acl_entries;
+		struct gunyah_rm_mem_acl_entry acl_entries[];
+	} acl_desc;
+#else
 	struct gh_acl_desc acl_desc;
+#endif
 } __packed;
 
 /**

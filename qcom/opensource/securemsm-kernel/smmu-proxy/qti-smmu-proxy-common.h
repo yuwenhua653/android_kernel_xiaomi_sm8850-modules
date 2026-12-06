@@ -12,9 +12,11 @@
 #include <linux/cdev.h>
 #include <linux/dma-buf.h>
 
+#if !defined(SMMU_PROXY_NATIVE_GUNYAH)
 #include <linux/mem-buf.h>
 #include <soc/qcom/secure_buffer.h>
 #include <linux/gunyah/gh_msgq.h>
+#endif
 #include "qti-smmu-proxy-msgq.h"
 #include "linux/qti-smmu-proxy.h"
 

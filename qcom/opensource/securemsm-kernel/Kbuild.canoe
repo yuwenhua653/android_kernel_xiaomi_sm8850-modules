@@ -30,8 +30,14 @@ CFLAGS_hdcp/hdcp_qseecom.o += -DSMCINVOKE_TRACE_INCLUDE_PATH=$(src)/smcinvoke/co
 CFLAGS_hdcp/hdcp_smcinvoke.o += -DSMCINVOKE_TRACE_INCLUDE_PATH=$(src)/smcinvoke/compat -DCONFIG_QCOM_SI_CORE_TEST -DCONFIG_QCOM_SMCINVOKE -DCONFIG_QSEECOM_COMPAT -DCONFIG_QCOM_SI_CORE -DCONFIG_MSM_TMECOM_QMP -DCONFIG_TZLOG_TIME_CONSOLIDATE -include $(src)/config/sec-kernel_defconfig.h
 
 obj-m += smmu_proxy_dlkm.o
-smmu_proxy_dlkm-y := smmu-proxy/qti-smmu-proxy-common.o \
-	smmu-proxy/qti-smmu-proxy-pvm.o
+smmu_proxy_dlkm-y := smmu-proxy/qti-smmu-proxy-common.o
+ifeq ($(CONFIG_QCOM_CANOE_SMCINVOKE),y)
+smmu_proxy_dlkm-y += smmu-proxy/qti-smmu-proxy-canoe.o
+CFLAGS_smmu-proxy/qti-smmu-proxy-canoe.o += -DSMMU_PROXY_NATIVE_GUNYAH
+CFLAGS_smmu-proxy/qti-smmu-proxy-common.o += -DSMMU_PROXY_NATIVE_GUNYAH
+else
+smmu_proxy_dlkm-y += smmu-proxy/qti-smmu-proxy-pvm.o
+endif
 CFLAGS_smmu-proxy/qti-smmu-proxy-common.o += -DSMCINVOKE_TRACE_INCLUDE_PATH=$(src)/smcinvoke/compat -DCONFIG_QCOM_SI_CORE_TEST -DCONFIG_QCOM_SMCINVOKE -DCONFIG_QSEECOM_COMPAT -DCONFIG_QCOM_SI_CORE -DCONFIG_MSM_TMECOM_QMP -DCONFIG_TZLOG_TIME_CONSOLIDATE
 CFLAGS_smmu-proxy/qti-smmu-proxy-pvm.o += -DSMCINVOKE_TRACE_INCLUDE_PATH=$(src)/smcinvoke/compat -DCONFIG_QCOM_SI_CORE_TEST -DCONFIG_QCOM_SMCINVOKE -DCONFIG_QSEECOM_COMPAT -DCONFIG_QCOM_SI_CORE -DCONFIG_MSM_TMECOM_QMP -DCONFIG_TZLOG_TIME_CONSOLIDATE
 

@@ -4,16 +4,20 @@
  * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
  */
 
+#include <linux/version.h>
 #include <linux/dma-mapping.h>
 #include <linux/dma-buf.h>
 #if IS_REACHABLE(CONFIG_SPECTRA_DMA_MAP_ATTRS)
+#if IS_ENABLED(CONFIG_TARGET_PRODUCT_MYRON) && LINUX_VERSION_CODE >= KERNEL_VERSION(6, 18, 0)
+#include <linux/firmware/qcom/camera-dmabuf.h>
+#else
 #include <linux/qcom-dma-mapping.h>
+#endif
 #endif
 #include <linux/of_address.h>
 #include <linux/slab.h>
 #include <linux/of.h>
 #include <linux/timer.h>
-#include <linux/version.h>
 
 #if IS_ENABLED(CONFIG_SPECTRA_SOC_QCOM_SOCINFO)
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 18, 0) && IS_ENABLED(CONFIG_TARGET_PRODUCT_MYRON)
@@ -82,8 +86,10 @@ void cam_update_dma_map_attributes(struct dma_buf_attachment *attach,
 #endif
 	}
 
+#ifndef QCOM_CAMERA_DMABUF_NATIVE
 	if (attr_mask & CAM_SMMU_DMA_MAP_ATTRS_DELAYED_UNMAP)
 		attach->dma_map_attrs |= DMA_ATTR_DELAYED_UNMAP;
+#endif
 
 	if (attr_mask & CAM_SMMU_DMA_MAP_ATTRS_SKIP_CPU_SYNC)
 		attach->dma_map_attrs |= DMA_ATTR_SKIP_CPU_SYNC;
@@ -537,11 +543,14 @@ void cam_check_iommu_faults(struct iommu_domain *domain,
 {
 	struct qcom_iommu_fault_ids fault_ids = {0, 0, 0};
 
-	if (qcom_iommu_get_fault_ids(domain, &fault_ids))
-		CAM_ERR(CAM_SMMU, "Cannot get smmu fault ids");
-	else
-		CAM_ERR(CAM_SMMU, "smmu fault ids bid:%d pid:%d mid:%d",
-			fault_ids.bid, fault_ids.pid, fault_ids.mid);
+	if (qcom_iommu_get_fault_ids(domain, &fault_ids)) {
+		pf_info->bid = CAM_SMMU_INVALID_HW_PORT_ID;
+		pf_info->pid = CAM_SMMU_INVALID_HW_PORT_ID;
+		pf_info->mid = CAM_SMMU_INVALID_HW_PORT_ID;
+		return;
+	}
+	CAM_ERR(CAM_SMMU, "smmu fault ids bid:%d pid:%d mid:%d",
+		fault_ids.bid, fault_ids.pid, fault_ids.mid);
 
 	pf_info->bid = fault_ids.bid;
 	pf_info->pid = fault_ids.pid;
@@ -672,6 +681,11 @@ struct sg_table *cam_compat_dmabuf_map_attach(struct dma_buf_attachment *attach,
 	enum dma_data_direction dma_dir)
 {
 #if (KERNEL_VERSION(6, 2, 0) <= LINUX_VERSION_CODE)
+#ifdef QCOM_CAMERA_DMABUF_NATIVE
+	if ((attach->dma_map_attrs & DMA_ATTR_QTI_SMMU_PROXY_MAP) &&
+	    !qcom_camera_can_proxy(attach->dmabuf))
+		return ERR_PTR(-EOPNOTSUPP);
+#endif
 	return dma_buf_map_attachment_unlocked(attach, dma_dir);
 #else
 	return dma_buf_map_attachment(attach, dma_dir);
