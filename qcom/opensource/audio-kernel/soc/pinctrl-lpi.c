@@ -158,7 +158,7 @@ static const char *const lpi_gpio_functions[] = {
 	[LPI_GPIO_FUNC_INDEX_FUNC5]	= LPI_GPIO_FUNC_FUNC5,
 };
 
-int lpi_pinctrl_runtime_suspend(struct device *dev);
+static int lpi_pinctrl_runtime_suspend(struct device *dev);
 
 static int lpi_gpio_read(struct lpi_gpio_pad *pad, unsigned int addr)
 {
@@ -327,20 +327,24 @@ static int lpi_config_get(struct pinctrl_dev *pctldev,
 
 	switch (param) {
 	case PIN_CONFIG_BIAS_DISABLE:
-		arg = pad->pullup = LPI_GPIO_BIAS_DISABLE;
+		arg = pad->pullup == LPI_GPIO_BIAS_DISABLE;
 		break;
 	case PIN_CONFIG_BIAS_PULL_DOWN:
 		arg = pad->pullup == LPI_GPIO_PULL_DOWN;
 		break;
 	case PIN_CONFIG_BIAS_BUS_HOLD:
-		arg = pad->pullup = LPI_GPIO_KEEPER;
+		arg = pad->pullup == LPI_GPIO_KEEPER;
 		break;
 	case PIN_CONFIG_BIAS_PULL_UP:
 		arg = pad->pullup == LPI_GPIO_PULL_UP;
 		break;
 	case PIN_CONFIG_INPUT_ENABLE:
-	case PIN_CONFIG_OUTPUT:
-		arg = pad->output_enabled;
+		arg = !pad->output_enabled;
+		break;
+	case PIN_CONFIG_LEVEL:
+		if (!pad->output_enabled)
+			return -EINVAL;
+		arg = pad->value;
 		break;
 	default:
 		return -EINVAL;
@@ -402,7 +406,7 @@ static int lpi_config_set(struct pinctrl_dev *pctldev, unsigned int pin,
 		case PIN_CONFIG_INPUT_ENABLE:
 			pad->output_enabled = false;
 			break;
-		case PIN_CONFIG_OUTPUT:
+		case PIN_CONFIG_LEVEL:
 			pad->output_enabled = true;
 			pad->value = arg;
 			break;
@@ -509,7 +513,7 @@ static int lpi_gpio_direction_output(struct gpio_chip *chip,
 	struct lpi_gpio_state *state = gpiochip_get_data(chip);
 	unsigned long config;
 
-	config = pinconf_to_config_packed(PIN_CONFIG_OUTPUT, val);
+	config = pinconf_to_config_packed(PIN_CONFIG_LEVEL, val);
 
 	return lpi_config_set(state->ctrl, pin, &config, 1);
 }
@@ -526,14 +530,14 @@ static int lpi_gpio_get(struct gpio_chip *chip, unsigned int pin)
 	return value;
 }
 
-static void lpi_gpio_set(struct gpio_chip *chip, unsigned int pin, int value)
+static int lpi_gpio_set(struct gpio_chip *chip, unsigned int pin, int value)
 {
 	struct lpi_gpio_state *state = gpiochip_get_data(chip);
 	unsigned long config;
 
-	config = pinconf_to_config_packed(PIN_CONFIG_OUTPUT, value);
+	config = pinconf_to_config_packed(PIN_CONFIG_LEVEL, value);
 
-	lpi_config_set(state->ctrl, pin, &config, 1);
+	return lpi_config_set(state->ctrl, pin, &config, 1);
 }
 
 static int lpi_notifier_service_cb(struct notifier_block *this,
@@ -562,7 +566,7 @@ static int lpi_notifier_service_cb(struct notifier_block *this,
 	return NOTIFY_OK;
 }
 
-int lpi_pinctrl_suspend(struct device *dev)
+static int lpi_pinctrl_suspend(struct device *dev)
 {
 	int ret = 0;
 
@@ -590,7 +594,7 @@ int lpi_pinctrl_suspend(struct device *dev)
 	return ret;
 }
 
-int lpi_pinctrl_resume(struct device *dev)
+static int lpi_pinctrl_resume(struct device *dev)
 {
 	return 0;
 }
@@ -965,7 +969,7 @@ static const struct of_device_id lpi_pinctrl_of_match[] = {
 
 MODULE_DEVICE_TABLE(of, lpi_pinctrl_of_match);
 
-int lpi_pinctrl_runtime_resume(struct device *dev)
+static int lpi_pinctrl_runtime_resume(struct device *dev)
 {
 	struct lpi_gpio_state *state = dev_get_drvdata(dev);
 	int ret = 0;
@@ -1001,7 +1005,7 @@ exit:
 	return 0;
 }
 
-int lpi_pinctrl_runtime_suspend(struct device *dev)
+static int lpi_pinctrl_runtime_suspend(struct device *dev)
 {
 	struct lpi_gpio_state *state = dev_get_drvdata(dev);
 	struct clk *hw_vote = state->lpass_core_hw_vote;

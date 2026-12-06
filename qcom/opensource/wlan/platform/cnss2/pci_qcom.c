@@ -527,6 +527,7 @@ int cnss_pci_get_msi_assignment(struct cnss_pci_data *pci_priv)
 	return 0;
 }
 
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 18, 0)
 #if (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 5, 0)) && \
     (LINUX_VERSION_CODE < KERNEL_VERSION(6, 9, 0))
 static int
@@ -584,14 +585,6 @@ static int cnss_pci_smmu_fault_handler(struct iommu_domain *domain,
 }
 
 
-#if (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 18, 0))
-static
-void cnss_register_iommu_fault_handler(struct cnss_pci_data *pci_priv)
-{
-	qcom_iommu_set_fault_handler(pci_priv->iommu_domain,
-				     cnss_pci_smmu_fault_handler, pci_priv);
-}
-#else
 static
 void cnss_register_iommu_fault_handler(struct cnss_pci_data *pci_priv)
 {
@@ -599,9 +592,60 @@ void cnss_register_iommu_fault_handler(struct cnss_pci_data *pci_priv)
 				cnss_pci_smmu_fault_handler, pci_priv);
 }
 #endif
+
 #endif
 
-#if (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 5, 0))
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 18, 0)
+/* The two reserved intervals bound the 32-bit MHI DMA aperture. The third
+ * address cell is the PCI low address. Both intervals must refer to this EP.
+ */
+static int cnss_parse_iova_window(const __be32 *cells, int count, u32 endpoint,
+				  u64 *start, u64 *size)
+{
+	u64 first_size, second_base, second_size;
+
+	if (!cells || count != 12 || !endpoint ||
+	    be32_to_cpu(cells[0]) != endpoint || be32_to_cpu(cells[6]) != endpoint ||
+	    of_read_number(cells + 1, 3) || cells[1] || cells[7] || cells[8])
+		return -EINVAL;
+	first_size = of_read_number(cells + 4, 2);
+	second_base = be32_to_cpu(cells[9]);
+	second_size = of_read_number(cells + 10, 2);
+	if (!first_size || first_size >= second_base || !PAGE_ALIGNED(first_size) ||
+	    !PAGE_ALIGNED(second_base) || second_size != BIT_ULL(32) - second_base)
+		return -ERANGE;
+	*start = first_size;
+	*size = second_base - first_size;
+	return 0;
+}
+
+int cnss_pci_get_iommu_addr(struct cnss_pci_data *pci_priv, struct device_node *group)
+{
+	struct device_node *ep = pci_priv->pci_dev->dev.of_node;
+	struct device_node *partition;
+	const __be32 *cells;
+	char name[CNSS_IOMMU_NODE_NAME_MAX_LEN];
+	int bytes, ret;
+	u64 start, size;
+
+	if (!ep || !pci_priv->plat_priv)
+		return -ENODEV;
+	snprintf(name, sizeof(name), "cnss_pci%d_iommu_region_partition",
+		 pci_priv->plat_priv->rc_num);
+	partition = of_get_child_by_name(ep, name);
+	if (!partition)
+		return -ENODEV;
+	cells = of_get_property(partition, "iommu-addresses", &bytes);
+	ret = cnss_parse_iova_window(cells, cells && !(bytes % 4) ? bytes / 4 : 0,
+				     ep->phandle, &start, &size);
+	of_node_put(partition);
+	if (!ret) {
+		pci_priv->smmu_iova_start = start;
+		pci_priv->smmu_iova_len = size;
+	}
+	return ret;
+}
+#elif (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 5, 0))
 int cnss_pci_get_iommu_addr(struct cnss_pci_data *pci_priv,
 			    struct device_node *iommu_group_node)
 {
@@ -703,13 +747,15 @@ static int cnss_pci_init_smmuv3(struct cnss_pci_data *pci_priv)
 
 	cnss_pr_dbg("Enabling SMMUV3 S1 stage\n");
 	pci_priv->iommu_domain = iommu_get_domain_for_dev(&pci_dev->dev);
-	if (!pci_priv->iommu_domain) {
-		cnss_pr_err("Failed to get IOMMU domain\n");
+	if (!pci_priv->iommu_domain || !iommu_is_dma_domain(pci_priv->iommu_domain)) {
+		cnss_pr_err("Failed to get translated IOMMU domain\n");
 		return -ENODEV;
 	}
 
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 18, 0)
 	cnss_register_iommu_fault_handler(pci_priv);
 	cnss_register_iommu_fault_handler_irq(pci_priv);
+#endif
 
 	ret = cnss_pci_get_iommu_addr(pci_priv, NULL);
 	if (ret) {
@@ -748,10 +794,19 @@ int cnss_pci_init_smmu(struct cnss_pci_data *pci_priv)
 	ret = of_property_read_string(of_node, "qcom,iommu-dma",
 				      &iommu_dma_type);
 	if (!ret && !strcmp("fastmap", iommu_dma_type)) {
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 18, 0)
+		if (!pci_priv->iommu_domain || !iommu_is_dma_domain(pci_priv->iommu_domain)) {
+			of_node_put(of_node);
+			return -ENODEV;
+		}
+#endif
 		cnss_pr_dbg("Enabling SMMU S1 stage\n");
 		pci_priv->smmu_s1_enable = true;
+
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 18, 0)
 		cnss_register_iommu_fault_handler(pci_priv);
 		cnss_register_iommu_fault_handler_irq(pci_priv);
+#endif
 	}
 
 	ret = cnss_pci_get_iommu_addr(pci_priv, of_node);

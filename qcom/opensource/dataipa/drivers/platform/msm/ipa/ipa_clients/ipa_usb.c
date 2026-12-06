@@ -4,6 +4,7 @@
  * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.​
  */
 
+#include "ipa_usb_exports.h"
 #include <linux/mutex.h>
 #include <linux/module.h>
 #include <linux/platform_device.h>

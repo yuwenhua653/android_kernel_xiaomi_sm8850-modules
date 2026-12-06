@@ -28605,7 +28605,7 @@ static int wlan_hdd_change_station(struct wiphy *wiphy,
 	struct osif_vdev_sync *vdev_sync;
 	struct net_device *dev;
 
-	dev = hdd_wdev_get_netdev(wdev);
+	dev = wdev->netdev;
 	if (!dev) {
 		hdd_err("Failed to get ndetdev from wdev");
 		return -EINVAL;
@@ -29847,13 +29847,24 @@ static int wlan_hdd_cfg80211_add_key(struct wiphy *wiphy,
 }
 #elif defined(CFG80211_MLO_KEY_OPERATION_SUPPORT)
 static int wlan_hdd_cfg80211_add_key(struct wiphy *wiphy,
+#ifdef CFG80211_KEYS_WDEV_LINK_ID
+				     struct wireless_dev *wdev,
+#else
 				     struct net_device *ndev,
+#endif
 				     int link_id, u8 key_index, bool pairwise,
 				     const u8 *mac_addr,
 				     struct key_params *params)
 {
+#ifdef CFG80211_KEYS_WDEV_LINK_ID
+	struct net_device *ndev = wdev->netdev;
+#endif
 	int errno;
 	struct osif_vdev_sync *vdev_sync;
+#ifdef CFG80211_KEYS_WDEV_LINK_ID
+	if (!ndev)
+		return -EOPNOTSUPP;
+#endif
 
 	errno = osif_vdev_sync_op_start(ndev, &vdev_sync);
 	if (errno)
@@ -30019,15 +30030,26 @@ static int wlan_hdd_cfg80211_get_key(struct wiphy *wiphy,
 }
 #elif defined(CFG80211_MLO_KEY_OPERATION_SUPPORT)
 static int wlan_hdd_cfg80211_get_key(struct wiphy *wiphy,
+#ifdef CFG80211_KEYS_WDEV_LINK_ID
+				     struct wireless_dev *wdev,
+#else
 				     struct net_device *ndev,
+#endif
 				     int link_id, u8 key_index, bool pairwise,
 				     const u8 *mac_addr, void *cookie,
 				     void (*callback)(void *cookie,
 						      struct key_params *)
 				     )
 {
+#ifdef CFG80211_KEYS_WDEV_LINK_ID
+	struct net_device *ndev = wdev->netdev;
+#endif
 	int errno;
 	struct osif_vdev_sync *vdev_sync;
+#ifdef CFG80211_KEYS_WDEV_LINK_ID
+	if (!ndev)
+		return -EOPNOTSUPP;
+#endif
 
 	errno = osif_vdev_sync_op_start(ndev, &vdev_sync);
 	if (errno)
@@ -30254,12 +30276,23 @@ static int wlan_hdd_cfg80211_del_key(struct wiphy *wiphy,
 }
 #elif defined(CFG80211_MLO_KEY_OPERATION_SUPPORT)
 static int wlan_hdd_cfg80211_del_key(struct wiphy *wiphy,
+#ifdef CFG80211_KEYS_WDEV_LINK_ID
+				     struct wireless_dev *wdev,
+#else
 				     struct net_device *dev,
+#endif
 				     int link_id, u8 key_index,
 				     bool pairwise, const u8 *mac_addr)
 {
+#ifdef CFG80211_KEYS_WDEV_LINK_ID
+	struct net_device *dev = wdev->netdev;
+#endif
 	int errno;
 	struct osif_vdev_sync *vdev_sync;
+#ifdef CFG80211_KEYS_WDEV_LINK_ID
+	if (!dev)
+		return -EOPNOTSUPP;
+#endif
 
 	errno = osif_vdev_sync_op_start(dev, &vdev_sync);
 	if (errno)
@@ -30495,11 +30528,22 @@ static int wlan_hdd_cfg80211_set_default_beacon_key(struct wiphy *wiphy,
 }
 #elif defined(CFG80211_MLO_KEY_OPERATION_SUPPORT)
 static int wlan_hdd_cfg80211_set_default_beacon_key(struct wiphy *wiphy,
+#ifdef CFG80211_KEYS_WDEV_LINK_ID
+						    struct wireless_dev *wdev,
+#else
 						    struct net_device *ndev,
+#endif
 						    int link_id, u8 key_index)
 {
+#ifdef CFG80211_KEYS_WDEV_LINK_ID
+	struct net_device *ndev = wdev->netdev;
+#endif
 	int errno;
 	struct osif_vdev_sync *vdev_sync;
+#ifdef CFG80211_KEYS_WDEV_LINK_ID
+	if (!ndev)
+		return -EOPNOTSUPP;
+#endif
 
 	errno = osif_vdev_sync_op_start(ndev, &vdev_sync);
 	if (errno)
@@ -30850,11 +30894,22 @@ static int wlan_hdd_set_default_mgmt_key(struct wiphy *wiphy,
 }
 #elif defined(CFG80211_MLO_KEY_OPERATION_SUPPORT)
 static int wlan_hdd_set_default_mgmt_key(struct wiphy *wiphy,
+#ifdef CFG80211_KEYS_WDEV_LINK_ID
+					 struct wireless_dev *wdev,
+#else
 					 struct net_device *netdev,
+#endif
 					 int link_id, u8 key_index)
 {
+#ifdef CFG80211_KEYS_WDEV_LINK_ID
+	struct net_device *netdev = wdev->netdev;
+#endif
 	int errno;
 	struct osif_vdev_sync *vdev_sync;
+#ifdef CFG80211_KEYS_WDEV_LINK_ID
+	if (!netdev)
+		return -EOPNOTSUPP;
+#endif
 
 	errno = osif_vdev_sync_op_start(netdev, &vdev_sync);
 	if (errno)
@@ -31373,7 +31428,7 @@ int wlan_hdd_cfg80211_del_station(struct wiphy *wiphy,
 	if (!param)
 		return -EINVAL;
 
-	dev = hdd_wdev_get_netdev(wdev);
+	dev = wdev->netdev;
 	if (!dev) {
 		hdd_err("Failed to get ndetdev from wdev");
 		return -EINVAL;
@@ -31541,7 +31596,7 @@ static int wlan_hdd_cfg80211_add_station(struct wiphy *wiphy,
 	struct osif_vdev_sync *vdev_sync;
 	struct net_device *dev;
 
-	dev = hdd_wdev_get_netdev(wdev);
+	dev = wdev->netdev;
 	if (!dev) {
 		hdd_err("Failed to get ndetdev from wdev");
 		return -EINVAL;

@@ -19,6 +19,7 @@
  * DOC: Implements init/deinit specific apis of connection manager
  */
 
+#include "wlan_cm_api.h"
 #include "wlan_cm_main.h"
 #include "wlan_cm_roam.h"
 #include "wlan_cm_main_api.h"

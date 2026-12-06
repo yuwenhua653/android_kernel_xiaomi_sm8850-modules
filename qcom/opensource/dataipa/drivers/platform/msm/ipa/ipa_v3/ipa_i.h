@@ -25,7 +25,29 @@
 #include <linux/iommu.h>
 #include <linux/version.h>
 #if (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 9, 0))
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 18, 0)
+/* 6.18 DMA domains use the generic IOVA allocator, including DMA_FQ. */
+#define QCOM_IOMMU_MAPPING_CONF_S1_BYPASS BIT(0)
+#define QCOM_IOMMU_MAPPING_CONF_FAST BIT(2)
+static inline int ipa_domain_mapping_config(const struct iommu_domain *domain)
+{
+	if (!domain)
+		return -ENODEV;
+	switch (domain->type) {
+	case IOMMU_DOMAIN_IDENTITY:
+		return QCOM_IOMMU_MAPPING_CONF_S1_BYPASS;
+	case IOMMU_DOMAIN_DMA:
+	case IOMMU_DOMAIN_DMA_FQ:
+	case IOMMU_DOMAIN_UNMANAGED:
+		return 0;
+	default:
+		return -EOPNOTSUPP;
+	}
+}
+#else
 #include <linux/qcom-iommu-util.h>
+#define ipa_domain_mapping_config qcom_iommu_get_mappings_configuration
+#endif
 #endif
 #include <linux/platform_device.h>
 #include <linux/firmware.h>
@@ -3830,5 +3852,13 @@ void ipa3_free_uc_pipes_er_tr(void);
 int ipa3_uc_send_add_bitstream_buffers_cmd(struct bitstream_buffers_to_uc *data);
 void ipa3_synx_uninitialize(void);
 #endif
+
+void ipa3_tx_cmd_comp(void *user1, int user2);
+
+int ipa3_uc_mhi_init_engine(struct ipa_mhi_msi_info *msi, u32 mmio_addr,
+	u32 host_ctrl_addr, u32 host_data_addr, u32 first_ch_idx,
+	u32 first_evt_idx);
+
+enum ipa_transport_type ipa3_get_transport_type(void);
 
 #endif /* _IPA3_I_H_ */

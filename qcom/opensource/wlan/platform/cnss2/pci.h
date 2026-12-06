@@ -189,6 +189,12 @@ struct cnss_pci_data {
 	u32 wake_counter;
 	u8 monitor_wake_intr;
 	struct iommu_domain *iommu_domain;
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 18, 0)
+	struct notifier_block smmu_notifier;
+	struct work_struct smmu_fault_work;
+	bool smmu_notifier_registered;
+	u64 fault_iova;
+#endif
 	u8 smmu_s1_enable;
 	dma_addr_t smmu_iova_start;
 	size_t smmu_iova_len;

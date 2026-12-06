@@ -14,7 +14,7 @@
 #include <linux/module.h>
 #include <linux/input.h>
 #include <linux/i2c.h>
-#include <soc/qcom/socinfo.h>
+#include <linux/soc/qcom/socinfo.h>
 #include <linux/version.h>
 #include <linux/of_device.h>
 #if IS_ENABLED(CONFIG_QCOM_WCD_USBSS_I2C)
@@ -149,7 +149,7 @@ static struct wcd_mbhc_config wcd_mbhc_cfg = {
 
 static bool msm_usbc_swap_gnd_mic(struct snd_soc_component *component, bool active)
 {
-	int ret = 0;
+	int ret = -EOPNOTSUPP;
 	struct snd_soc_card *card = component->card;
 	struct msm_asoc_mach_data *pdata =
 				snd_soc_card_get_drvdata(card);
@@ -157,22 +157,17 @@ static bool msm_usbc_swap_gnd_mic(struct snd_soc_component *component, bool acti
 	if (!pdata->wcd_usbss_handle && !pdata->fsa_handle)
 		return false;
 
-	if (pdata->fsa_handle) {
-		ret = fsa4480_switch_event(pdata->fsa_handle, FSA_MIC_GND_SWAP);
-	} else {
+	if (pdata->fsa_handle)
+		return !fsa4480_switch_event(pdata->fsa_handle, FSA_MIC_GND_SWAP);
 #if IS_ENABLED(CONFIG_QCOM_WCD_USBSS_I2C)
 	if (wcd_mbhc_cfg.usbss_hsj_connect_enable)
 		ret = wcd_usbss_switch_update(WCD_USBSS_GND_MIC_SWAP_HSJ,
-							WCD_USBSS_CABLE_CONNECT);
+					      WCD_USBSS_CABLE_CONNECT);
 	else if (wcd_mbhc_cfg.enable_usbc_analog)
 		ret = wcd_usbss_switch_update(WCD_USBSS_GND_MIC_SWAP_AATC,
-							WCD_USBSS_CABLE_CONNECT);
-	}
+					      WCD_USBSS_CABLE_CONNECT);
 #endif
-	if (ret == 0)
-		return true;
-	else
-		return false;
+	return ret == 0;
 }
 
 static void msm_parse_upd_configuration(struct platform_device *pdev,
@@ -2030,7 +2025,10 @@ static struct snd_soc_card *populate_snd_card_dailinks(struct device *dev, int w
 		rc = of_property_read_u32(dev->of_node,
 					   "qcom,ext-disp-audio-rx", &val);
 		if (!rc && val) {
-			if (!socinfo_get_part_info(PART_DISPLAY)) {
+			u32 display_part;
+
+			if (!qcom_socinfo_part_word(PART_DISPLAY, false, &display_part) &&
+			    !(display_part & BIT(0))) {
 				dev_dbg(dev, "%s(): ext disp audio support present\n",
 					__func__);
 				memcpy(msm_canoe_dai_links + total_links,
@@ -2809,7 +2807,7 @@ static int msm_asoc_parse_soundcard_name(struct platform_device *pdev,
 	u32 part_info = 0;
 
 	card->name = NULL;
-	ret = socinfo_get_subpart_info(PART_SLC, &part_info, 1);
+	ret = qcom_socinfo_part_word(PART_SLC, true, &part_info);
 	if (ret < 0)
 		dev_dbg(&pdev->dev, "%s: socinfo_get_subpart_info failed, err:%d\n",
 			__func__, ret);

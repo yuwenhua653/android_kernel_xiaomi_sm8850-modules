@@ -650,6 +650,9 @@ enum cnss_power_ctrl_mode {
 
 struct cnss_plat_data {
 	struct platform_device *plat_dev;
+#if IS_ENABLED(CONFIG_TARGET_PRODUCT_MYRON) && LINUX_VERSION_CODE >= KERNEL_VERSION(6, 18, 0)
+	struct platform_device *peach_client;
+#endif
 	enum cnss_driver_mode driver_mode;
 	u64 wlan_on_time_usec;
 	u64 wlan_off_time_usec;

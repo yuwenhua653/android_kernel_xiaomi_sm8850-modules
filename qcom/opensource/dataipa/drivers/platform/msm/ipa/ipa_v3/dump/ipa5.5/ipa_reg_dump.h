@@ -2142,4 +2142,6 @@ struct reg_mem_access_map_t {
 	struct reg_access_funcs_s *access[2];
 };
 
+void ipa_reg_save_rsrc_cnts_test_bus(void);
+
 #endif /* #if !defined(_IPA_REG_DUMP_H_) */

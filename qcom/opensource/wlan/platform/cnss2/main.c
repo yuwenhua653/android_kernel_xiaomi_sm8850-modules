@@ -8139,8 +8139,11 @@ static int cnss_probe(struct platform_device *plat_dev)
 
 	ret = cnss_get_rc_num(plat_priv);
 
-	if (ret)
+	if (ret) {
 		cnss_pr_err("Failed to find PCIe RC number, err = %d\n", ret);
+		if (plat_priv->device_id == PEACH_DEVICE_ID)
+			goto reset_plat_dev;
+	}
 
 	cnss_pr_dbg("rc_num=%d\n", plat_priv->rc_num);
 
@@ -8242,6 +8245,27 @@ static int cnss_probe(struct platform_device *plat_dev)
 	mutex_init(&plat_priv->tcdev_lock);
 	INIT_LIST_HEAD(&plat_priv->cnss_tcdev_list);
 
+#if IS_ENABLED(CONFIG_TARGET_PRODUCT_MYRON) && LINUX_VERSION_CODE >= KERNEL_VERSION(6, 18, 0)
+	/* Publish the client only after CNSS has initialized its bus, or
+	 * explicitly recorded the firmware's radio-disabled state. The driver
+	 * core handles modules arriving on either side of this point.
+	 */
+	if (plat_priv->device_id == PEACH_DEVICE_ID) {
+		plat_priv->peach_client = platform_device_register_data(
+			&plat_dev->dev, "cnss-peach-hdd", PLATFORM_DEVID_NONE, NULL, 0);
+		if (IS_ERR(plat_priv->peach_client)) {
+			ret = PTR_ERR(plat_priv->peach_client);
+			plat_priv->peach_client = NULL;
+			cnss_unregister_ims_service(plat_priv);
+			cnss_unregister_coex_service(plat_priv);
+			if (!test_bit(CNSS_WLAN_HW_DISABLED, &plat_priv->driver_state)) {
+				cnss_bus_deinit(plat_priv);
+				cnss_power_off_device(plat_priv);
+			}
+			goto deinit_misc;
+		}
+	}
+#endif
 	cnss_pr_info("Platform driver probed successfully.\n");
 
 	return 0;
@@ -8305,6 +8329,10 @@ static void cnss_remove(struct platform_device *plat_dev)
 		goto out;
 	}
 
+#if IS_ENABLED(CONFIG_TARGET_PRODUCT_MYRON) && LINUX_VERSION_CODE >= KERNEL_VERSION(6, 18, 0)
+	if (plat_priv->peach_client)
+		platform_device_unregister(plat_priv->peach_client);
+#endif
 	plat_priv->audio_iommu_domain = NULL;
 	cnss_genl_exit();
 	cnss_pm_notifier_deinit(plat_priv);

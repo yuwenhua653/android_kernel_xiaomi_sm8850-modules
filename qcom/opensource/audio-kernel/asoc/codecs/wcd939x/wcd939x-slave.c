@@ -11,6 +11,12 @@
 #include <linux/kernel.h>
 #include <linux/component.h>
 #include <soc/soundwire.h>
+#include <sound/soc.h>
+#include <sound/soc.h>
+#include <asoc/wcd-mbhc-v2-api.h>
+#include "wcd939x-registers.h"
+#include "wcd939x.h"
+#include "internal.h"
 
 #ifdef CONFIG_DEBUG_FS
 #include <linux/debugfs.h>

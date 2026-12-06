@@ -18,6 +18,10 @@
 #include <linux/version.h>
 #include <linux/nmi.h>
 #include <linux/stacktrace.h>
+#include <linux/version.h>
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 18, 0)
+#include <linux/qcom-smmu-context.h>
+#endif
 #include "main.h"
 #include "bus.h"
 #include "debug.h"
@@ -1324,8 +1328,9 @@ static void cnss_pci_smmu_fault_handler_irq(struct iommu_domain *domain,
 	cnss_record_smmu_fault_timestamp(pci_priv, SMMU_CB_EXIT);
 }
 
-#if (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 5, 0)) && \
-     (LINUX_VERSION_CODE < KERNEL_VERSION(6, 18, 0))
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 18, 0)
+/* The 6.18 notifier is registered after the DMA aperture has been validated. */
+#elif LINUX_VERSION_CODE >= KERNEL_VERSION(6, 5, 0)
 void cnss_register_iommu_fault_handler_irq(struct cnss_pci_data *pci_priv)
 {
 	qcom_iommu_register_device_fault_handler_irq(&pci_priv->pci_dev->dev,
@@ -1345,7 +1350,54 @@ void cnss_register_iommu_fault_handler_irq(struct cnss_pci_data *pci_priv)
 }
 #endif
 
-#if (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 5, 0)) && \
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 18, 0)
+static void cnss_smmu_fault_work(struct work_struct *work)
+{
+	struct cnss_pci_data *priv = container_of(work, struct cnss_pci_data, smmu_fault_work);
+	struct device *dev = &priv->pci_dev->dev;
+
+	cnss_fatal_err("SMMU fault at IOVA %#llx\n", READ_ONCE(priv->fault_iova));
+#ifdef CONFIG_CNSS2_SMMU_DB_SUPPORT
+	cnss_pci_smmu_fault_handler_irq(priv->iommu_domain, priv);
+#endif
+	priv->is_smmu_fault = true;
+	cnss_pci_update_status(priv, CNSS_FW_DOWN);
+	if (cnss_force_fw_assert(dev) == -EOPNOTSUPP)
+		cnss_schedule_recovery(dev, CNSS_REASON_RDDM);
+}
+
+static int cnss_smmu_fault_notify(struct notifier_block *nb, unsigned long flags,
+				  void *data)
+{
+	struct cnss_pci_data *priv = container_of(nb, struct cnss_pci_data, smmu_notifier);
+
+	WRITE_ONCE(priv->fault_iova, *(u64 *)data);
+	schedule_work(&priv->smmu_fault_work);
+	return NOTIFY_OK;
+}
+
+static int cnss_start_smmu_notifier(struct cnss_pci_data *priv)
+{
+	int ret;
+
+	if (!priv->smmu_s1_enable)
+		return 0;
+	INIT_WORK(&priv->smmu_fault_work, cnss_smmu_fault_work);
+	priv->smmu_notifier.notifier_call = cnss_smmu_fault_notify;
+	ret = qcom_smmu_register_fault_notifier(priv->iommu_domain, &priv->smmu_notifier);
+	priv->smmu_notifier_registered = !ret;
+	return ret;
+}
+
+static void cnss_unregister_iommu_fault_handler(struct cnss_pci_data *priv)
+{
+	if (!priv->smmu_notifier_registered)
+		return;
+	qcom_smmu_unregister_fault_notifier(priv->iommu_domain, &priv->smmu_notifier);
+	cancel_work_sync(&priv->smmu_fault_work);
+	priv->smmu_notifier_registered = false;
+}
+#elif (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 5, 0)) && \
     (LINUX_VERSION_CODE < KERNEL_VERSION(6, 9, 0))
 static
 void cnss_unregister_iommu_fault_handler(struct cnss_pci_data *pci_priv)
@@ -9371,6 +9423,12 @@ static int cnss_pci_probe(struct pci_dev *pci_dev,
 	if (ret)
 		goto disable_msi;
 
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 18, 0)
+	ret = cnss_start_smmu_notifier(pci_priv);
+	if (ret)
+		goto unreg_mhi;
+#endif
+
 	switch (pci_dev->device) {
 	case QCA6174_DEVICE_ID:
 		pci_read_config_word(pci_dev, QCA6174_REV_ID_OFFSET,
@@ -9422,6 +9480,9 @@ probe_done:
 	return 0;
 
 unreg_mhi:
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 18, 0)
+	cnss_unregister_iommu_fault_handler(pci_priv);
+#endif
 	cnss_pci_unregister_mhi(pci_priv);
 disable_msi:
 	cnss_pci_disable_msi(pci_priv);
@@ -9447,6 +9508,9 @@ static void cnss_pci_remove(struct pci_dev *pci_dev)
 	struct cnss_plat_data *plat_priv =
 		cnss_bus_dev_to_plat_priv(&pci_dev->dev);
 
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 18, 0)
+	cnss_unregister_iommu_fault_handler(pci_priv);
+#endif
 	clear_bit(CNSS_PCI_PROBE_DONE, &plat_priv->driver_state);
 	cnss_pci_unregister_driver_hdlr(pci_priv);
 	cnss_pci_free_aux_mem(pci_priv);
@@ -9603,9 +9667,9 @@ int cnss_pci_init(struct cnss_plat_data *plat_priv)
 	int ret = 0, prop_len = 0, rc_count, i;
 
 	prop = of_get_property(dev->of_node, "qcom,wlan-rc-num", &prop_len);
-	if (!prop || !prop_len) {
-		cnss_pr_err("Failed to get PCIe RC number from DT\n");
-		goto out;
+	if (!prop || !prop_len || prop_len % sizeof(*prop)) {
+		cnss_pr_err("Invalid PCIe root complex list\n");
+		return -EINVAL;
 	}
 
 	rc_count = prop_len / sizeof(__be32);

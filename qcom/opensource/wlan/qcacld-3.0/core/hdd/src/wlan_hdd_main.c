@@ -32,6 +32,7 @@
 #include <cds_sched.h>
 #include <linux/cpu.h>
 #include <linux/etherdevice.h>
+#include <linux/platform_device.h>
 #include <linux/firmware.h>
 #include <linux/kernel.h>
 #include <wlan_hdd_tx_rx.h>
@@ -22551,13 +22552,39 @@ static int hdd_module_init(void)
 {
 	return 0;
 }
+#elif IS_ENABLED(CONFIG_TARGET_PRODUCT_MYRON) && LINUX_VERSION_CODE >= KERNEL_VERSION(6, 18, 0)
+static int hdd_peach_probe(struct platform_device *pdev)
+{
+	int ret = hdd_driver_load();
+
+	if (ret == -EAGAIN)
+		ret = -EPROBE_DEFER;
+	return ret ? dev_err_probe(&pdev->dev, ret, "Peach host initialization failed\n") : 0;
+}
+
+static void hdd_peach_remove(struct platform_device *pdev)
+{
+	hdd_driver_unload();
+}
+
+static struct platform_driver hdd_peach_driver = {
+	.probe = hdd_peach_probe,
+	.remove = hdd_peach_remove,
+	.driver = {
+		.name = "cnss-peach-hdd",
+		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
+	},
+};
+MODULE_ALIAS("platform:cnss-peach-hdd");
+
+static int hdd_module_init(void)
+{
+	return platform_driver_register(&hdd_peach_driver);
+}
 #else
 static int hdd_module_init(void)
 {
-	if (hdd_driver_load())
-		return -EINVAL;
-
-	return 0;
+	return hdd_driver_load();
 }
 #endif
 #else
@@ -22585,6 +22612,11 @@ static int __init hdd_module_init(void)
 #ifdef FEATURE_WLAN_RESIDENT_DRIVER
 static void __exit hdd_module_exit(void)
 {
+}
+#elif IS_ENABLED(CONFIG_TARGET_PRODUCT_MYRON) && LINUX_VERSION_CODE >= KERNEL_VERSION(6, 18, 0)
+static void __exit hdd_module_exit(void)
+{
+	platform_driver_unregister(&hdd_peach_driver);
 }
 #else
 static void __exit hdd_module_exit(void)

@@ -3,6 +3,8 @@
  * Copyright (c) 2023-2024, Qualcomm Innovation Center, Inc. All rights reserved.
  */
 
+#include <linux/version.h>
+#include <linux/pinctrl/qcom-pinctrl.h>
 #include <linux/kernel.h>
 #include <linux/init.h>
 #include <linux/io.h>
@@ -196,12 +198,29 @@ int msm_cdc_pinctrl_set_wakeup_capable(struct device_node *np, bool enable)
 		return -EINVAL;
 
 	if (gpio_data->wakeup_capable) {
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 18, 0)
+		struct device_node *controller = of_parse_phandle(np, "pinctrl-0", 0);
+
+		while (controller && !of_property_read_bool(controller, "gpio-controller"))
+			controller = of_get_next_parent(controller);
+		if (!controller)
+			return -ENODEV;
+		for (i = 0; i < gpio_data->count; i++) {
+			ret = qcom_tlmm_set_gpio_wakeup(controller, gpio_data->tlmm_gpio[i], enable);
+			if (ret)
+				break;
+		}
+		of_node_put(controller);
+		if (ret)
+			return ret;
+#else
 		for (i = 0; i < gpio_data->count; i++) {
 			ret = msm_gpio_mpm_wake_set(gpio_data->tlmm_gpio[i],
 						    enable);
 			if (ret < 0)
-				goto exit;
+				return ret;
 		}
+#endif
 	}
 	if (gpio_data->chip_wakeup_reg) {
 		for (i = 0; i < gpio_data->wakeup_reg_count; i++) {
@@ -215,7 +234,6 @@ int msm_cdc_pinctrl_set_wakeup_capable(struct device_node *np, bool enable)
 			iowrite32(temp, gpio_data->chip_wakeup_register[i]);
 		}
 	}
-exit:
 	return ret;
 }
 EXPORT_SYMBOL(msm_cdc_pinctrl_set_wakeup_capable);
@@ -318,6 +336,8 @@ cdc_tlmm_gpio:
 	count = of_property_count_u32_elems(pdev->dev.of_node, "qcom,tlmm-pins");
 	if (count <= 0)
 		goto cdc_rst;
+	if (count > ARRAY_SIZE(tlmm_gpio))
+		return -EINVAL;
 	if (!of_property_read_u32_array(pdev->dev.of_node, "qcom,tlmm-pins",
 				tlmm_gpio, count)) {
 		gpio_data->wakeup_capable = true;

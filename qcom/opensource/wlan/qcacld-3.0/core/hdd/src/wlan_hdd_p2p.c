@@ -255,11 +255,21 @@ static int __wlan_hdd_cfg80211_remain_on_channel(struct wiphy *wiphy,
 int wlan_hdd_cfg80211_remain_on_channel(struct wiphy *wiphy,
 					struct wireless_dev *wdev,
 					struct ieee80211_channel *chan,
-					unsigned int duration, u64 *cookie)
+					unsigned int duration, u64 *cookie
+#ifdef CFG80211_ROC_RX_ADDR
+					, const u8 *rx_addr
+#endif
+					)
 {
 	int errno;
 	struct osif_vdev_sync *vdev_sync;
 
+	if (!wdev->netdev)
+		return -EOPNOTSUPP;
+#ifdef CFG80211_ROC_RX_ADDR
+	if (rx_addr && !ether_addr_equal(rx_addr, wdev->netdev->dev_addr))
+		return -EOPNOTSUPP;
+#endif
 	errno = osif_vdev_sync_op_start(wdev->netdev, &vdev_sync);
 	if (errno)
 		return errno;

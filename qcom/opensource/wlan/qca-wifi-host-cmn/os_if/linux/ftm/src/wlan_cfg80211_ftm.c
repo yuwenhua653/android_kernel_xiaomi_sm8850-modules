@@ -111,6 +111,7 @@ wlan_cfg80211_ftm_testmode_cmd(struct wlan_objmgr_pdev *pdev,
 
 qdf_export_symbol(wlan_cfg80211_ftm_testmode_cmd);
 
+#ifdef QCA_WIFI_FTM_NL80211
 QDF_STATUS
 wlan_cfg80211_ftm_rx_event(struct wlan_objmgr_pdev *pdev,
 				uint8_t *data, uint32_t len)
@@ -150,3 +151,4 @@ nla_put_failure:
 
 	return QDF_STATUS_E_INVAL;
 }
+#endif

@@ -970,7 +970,7 @@ struct iommu_domain *ipa3_get_wlan_smmu_domain(void)
 	return ipa3_get_smmu_domain_by_type(IPA_SMMU_CB_WLAN);
 }
 
-struct iommu_domain *ipa3_get_rtp_smmu_domain(void)
+static struct iommu_domain *ipa3_get_rtp_smmu_domain(void)
 {
 	return ipa3_get_smmu_domain_by_type(IPA_SMMU_CB_RTP);
 }
@@ -991,7 +991,7 @@ struct iommu_domain *ipa3_get_eth1_smmu_domain(void)
 }
 
 
-struct iommu_domain *ipa3_get_11ad_smmu_domain(void)
+static struct iommu_domain *ipa3_get_11ad_smmu_domain(void)
 {
 	return ipa3_get_smmu_domain_by_type(IPA_SMMU_CB_11AD);
 }
@@ -4629,7 +4629,7 @@ send:
  * -ENOMEM: failed to allocate memory
  * -EPERM: failed to add the tables
  */
-int ipa3_setup_dflt_rt_tables(void)
+static int ipa3_setup_dflt_rt_tables(void)
 {
 	struct ipa_ioc_add_rt_rule *rt_rule;
 	struct ipa_rt_rule_add *rt_rule_entry;
@@ -6678,7 +6678,7 @@ static long compat_ipa3_nat_ipv6ct_alloc_table(unsigned long arg,
 	return retval;
 }
 
-long compat_ipa3_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+static long compat_ipa3_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 {
 	long retval = 0;
 	struct ipa3_ioc_nat_alloc_mem32 nat_mem32;
@@ -7465,7 +7465,7 @@ static void ipa3_handle_gsi_differ_irq(void)
  * ipa3_active_clks_status() - update the current msm bus clock vote
  * status
  */
-int ipa3_active_clks_status(void)
+static int ipa3_active_clks_status(void)
 {
 	return atomic_read(&ipa3_ctx->ipa_clk_vote);
 }
@@ -11683,10 +11683,11 @@ static int ipa_smmu_perph_cb_probe(struct device *dev,
 	 */
 #if (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 13, 0))
 
-	mapping_config = qcom_iommu_get_mappings_configuration(cb->iommu_domain);
+	mapping_config = ipa_domain_mapping_config(cb->iommu_domain);
 
 	if (mapping_config < 0) {
 		IPAERR_BOOTUP("No Mapping configuration found for CB %d\n", cb_type);
+		return mapping_config;
 	} else {
 		bypass = (mapping_config & QCOM_IOMMU_MAPPING_CONF_S1_BYPASS) ? 1 : 0;
 		fast = (mapping_config & QCOM_IOMMU_MAPPING_CONF_FAST) ? 1 : 0;
@@ -11827,10 +11828,11 @@ static int ipa_smmu_uc_cb_probe(struct device *dev)
 	 */
 #if (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 13, 0))
 
-        mapping_config = qcom_iommu_get_mappings_configuration(cb->iommu_domain);
+        mapping_config = ipa_domain_mapping_config(cb->iommu_domain);
 
         if (mapping_config < 0) {
                 IPAERR_BOOTUP("No Mapping configuration found for UC CB\n");
+		return mapping_config;
         } else {
                 bypass = (mapping_config & QCOM_IOMMU_MAPPING_CONF_S1_BYPASS) ? 1 : 0;
                 fast = (mapping_config & QCOM_IOMMU_MAPPING_CONF_FAST) ? 1 : 0;
@@ -12009,10 +12011,11 @@ static int ipa_smmu_ap_cb_probe(struct device *dev)
 	 */
 #if (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 13, 0))
 
-        mapping_config = qcom_iommu_get_mappings_configuration(cb->iommu_domain);
+        mapping_config = ipa_domain_mapping_config(cb->iommu_domain);
 
         if (mapping_config < 0) {
                 IPAERR_BOOTUP("No Mapping configuration found for AP CB\n");
+		return mapping_config;
         } else {
                 bypass = (mapping_config & QCOM_IOMMU_MAPPING_CONF_S1_BYPASS) ? 1 : 0;
                 fast = (mapping_config & QCOM_IOMMU_MAPPING_CONF_FAST) ? 1 : 0;
@@ -12219,10 +12222,11 @@ static int ipa_smmu_rtp_cb_probe(struct device *dev)
 	 */
 #if (KERNEL_VERSION(5, 13, 0) <= LINUX_VERSION_CODE)
 
-	mapping_config = qcom_iommu_get_mappings_configuration(cb->iommu_domain);
+	mapping_config = ipa_domain_mapping_config(cb->iommu_domain);
 
 	if (mapping_config < 0) {
 		IPAERR("No Mapping configuration found for RTP CB\n");
+		return mapping_config;
 	} else {
 		bypass = (mapping_config & QCOM_IOMMU_MAPPING_CONF_S1_BYPASS) ? 1 : 0;
 		fast = (mapping_config & QCOM_IOMMU_MAPPING_CONF_FAST) ? 1 : 0;
@@ -12319,10 +12323,11 @@ static int ipa_smmu_11ad_cb_probe(struct device *dev)
 		   dev, cb->va_start, cb->va_size);
 #if (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 13, 0))
 
-        mapping_config = qcom_iommu_get_mappings_configuration(cb->iommu_domain);
+        mapping_config = ipa_domain_mapping_config(cb->iommu_domain);
 
         if (mapping_config < 0) {
                 IPAERR_BOOTUP("No Mapping configuration found for 11AD CB\n");
+		return mapping_config;
         } else {
                 bypass = (mapping_config & QCOM_IOMMU_MAPPING_CONF_S1_BYPASS) ? 1 : 0;
         }

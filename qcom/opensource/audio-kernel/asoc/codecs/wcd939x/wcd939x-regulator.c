@@ -9,6 +9,10 @@
 #include <sound/soc.h>
 #include <asoc/wcd-mbhc-v2.h>
 #include "wcd939x.h"
+#include <soc/soundwire.h>
+#include <asoc/wcd-mbhc-v2-api.h>
+#include "wcd939x-registers.h"
+#include "internal.h"
 
 #define WCD939X_MAX_MICBIAS 4
 

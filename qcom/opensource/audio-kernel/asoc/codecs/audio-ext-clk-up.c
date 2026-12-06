@@ -7,6 +7,7 @@
 #include <linux/init.h>
 #include <linux/io.h>
 #include <linux/err.h>
+#include "audio-ext-clk-up.h"
 #include <linux/module.h>
 #include <linux/version.h>
 #include <linux/of.h>

@@ -1127,6 +1127,8 @@ qca_cld3_peach_v2-y := cmn/cfg/src/cfg.o \
 quiet_cmd_canoe_features = GEN     $@
       cmd_canoe_features = { printf '%s\n' '/* Kernel feature probes for Canoe WLAN. */'; \
 	if grep -qF 'nl80211_validate_key_link_id' $(srctree)/net/wireless/nl80211.c; then printf '%s\n' '\#define CFG80211_MLO_KEY_OPERATION_SUPPORT (1)'; fi; \
+	if grep -A1 -F '(*add_key)(struct wiphy *wiphy, struct wireless_dev *wdev,' $(srctree)/include/net/cfg80211.h | grep -q 'int link_id'; then printf '%s\n' '\#define CFG80211_KEYS_WDEV_LINK_ID (1)'; fi; \
+	if grep -qF 'u64 *cookie, const u8 *rx_addr);' $(srctree)/include/net/cfg80211.h; then printf '%s\n' '\#define CFG80211_ROC_RX_ADDR (1)'; fi; \
 	if grep -qF 'struct link_station_parameters' $(srctree)/include/net/cfg80211.h; then printf '%s\n' '\#define CFG80211_LINK_STA_PARAMS_PRESENT (1)'; fi; \
 	if grep -qF 'NL80211_EXT_FEATURE_PUNCT' $(srctree)/include/uapi/linux/nl80211.h; then printf '%s\n' '\#define NL80211_EXT_FEATURE_PUNCT_SUPPORT (1)'; fi; \
 	if grep -qF 'unsigned int link_id, u16 punct_bitmap' $(srctree)/include/net/cfg80211.h; then printf '%s\n' '\#define CFG80211_RU_PUNCT_NOTIFY (1)'; fi; \
