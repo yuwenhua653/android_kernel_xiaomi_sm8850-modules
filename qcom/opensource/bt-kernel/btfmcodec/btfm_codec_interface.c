@@ -141,7 +141,7 @@ static int btfmcodec_codec_write(struct snd_soc_component *codec,
 	if (btfmcodec_get_current_transport(state)!= IDLE) {
 		BTFMCODEC_WARN("Received probe when state is :%s",
 			coverttostring(btfmcodec_get_current_transport(state)));
-	} else if (hwep_info->drv && hwep_info->drv->hwep_remove) {
+	} else if (hwep_info->drv && hwep_info->drv->hwep_write) {
 		return hwep_info->drv->hwep_write(codec, reg, value);
 	}
 
@@ -181,7 +181,7 @@ static inline void * btfmcodec_get_dai_drvdata(struct hwep_data *hwep_info)
 	return hwep_info->dai_drv;
 }
 
-int btfmcodec_hwep_startup(struct btfmcodec_data *btfmcodec)
+static int btfmcodec_hwep_startup(struct btfmcodec_data *btfmcodec)
 {
 	struct hwep_data *hwep_info = btfmcodec->hwep_info;
 	struct hwep_dai_driver *dai_drv = (struct hwep_dai_driver *)
@@ -214,7 +214,7 @@ static int btfmcodec_dai_startup(struct snd_pcm_substream *substream,
 	return 0;
 }
 
-int btfmcodec_hwep_shutdown(struct btfmcodec_data *btfmcodec, int id,
+static int btfmcodec_hwep_shutdown(struct btfmcodec_data *btfmcodec, int id,
 			    bool disable_master)
 {
 	struct hwep_data *hwep_info = btfmcodec->hwep_info;
@@ -378,7 +378,7 @@ static void btfmcodec_dai_shutdown(struct snd_pcm_substream *substream,
 	}
 }
 
-int btfmcodec_hwep_hw_params (struct btfmcodec_data *btfmcodec, uint32_t bps,
+static int btfmcodec_hwep_hw_params (struct btfmcodec_data *btfmcodec, uint32_t bps,
 			      uint32_t direction, uint8_t num_channels)
 {
 	struct hwep_data *hwep_info = btfmcodec->hwep_info;
@@ -597,7 +597,7 @@ static int btfmcodec_configure_dma(struct btfmcodec_data *btfmcodec, uint8_t id)
 	return ret;
 }
 
-int btfmcodec_hwep_prepare(struct btfmcodec_data *btfmcodec, uint32_t sampling_rate,
+static int btfmcodec_hwep_prepare(struct btfmcodec_data *btfmcodec, uint32_t sampling_rate,
 			uint32_t direction, int id, bool seamless)
 {
 	struct hwep_data *hwep_info = btfmcodec->hwep_info;
@@ -730,11 +730,11 @@ static int btfmcodec_dai_prepare(struct snd_pcm_substream *substream,
 }
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 10, 0)
-int btfmcodec_hwep_set_channel_map(void *hwep_info, unsigned int tx_num,
+static int btfmcodec_hwep_set_channel_map(void *hwep_info, unsigned int tx_num,
 				const unsigned int *tx_slot, unsigned int rx_num,
 				const unsigned int *rx_slot)
 #else
-int btfmcodec_hwep_set_channel_map(void *hwep_info, unsigned int tx_num,
+static int btfmcodec_hwep_set_channel_map(void *hwep_info, unsigned int tx_num,
 				unsigned int *tx_slot, unsigned int rx_num,
 				unsigned int *rx_slot)
 #endif
@@ -778,7 +778,7 @@ static int btfmcodec_dai_set_channel_map(struct snd_soc_dai *dai,
 }
 
 
-int btfmcodec_hwep_get_channel_map(void *hwep_info, unsigned int *tx_num,
+static int btfmcodec_hwep_get_channel_map(void *hwep_info, unsigned int *tx_num,
 				unsigned int *tx_slot, unsigned int *rx_num,
 				unsigned int *rx_slot, int id)
 {
@@ -820,7 +820,7 @@ static int btfmcodec_dai_get_channel_map(struct snd_soc_dai *dai,
 	return 0;
 }
 
-void btfmcodec_wq_hwep_configure(struct work_struct *work)
+static void btfmcodec_wq_hwep_configure(struct work_struct *work)
 {
 	struct btfmcodec_char_device *btfmcodec_dev = container_of(work,
 						struct btfmcodec_char_device,
@@ -966,10 +966,10 @@ int btfm_register_codec(struct hwep_data *hwep_info)
 		return ret;
 	}
 
-	btfmcodec_dai_info = kzalloc((sizeof(struct snd_soc_dai_driver) * hwep_info->num_dai), GFP_KERNEL);
+	btfmcodec_dai_info = kcalloc(hwep_info->num_dai, sizeof(*btfmcodec_dai_info), GFP_KERNEL);
 	if (!btfmcodec_dai_info) {
-		BTFMCODEC_ERR("failed to allocate memory");
-		return -ENOMEM;
+		ret = -ENOMEM;
+		goto unregister_notifier;
 	}
 
 	for (i = 0; i < hwep_info->num_dai; i++) {
@@ -981,14 +981,6 @@ int btfm_register_codec(struct hwep_data *hwep_info)
 		btfmcodec_dai_info[i].ops = &btfmcodec_dai_ops;
 	}
 
-	BTFMCODEC_INFO("Adding %d dai support to codec", hwep_info->num_dai);
-	BTFMCODEC_INFO("slim bus driver name:%s", dev->driver->name);
-	ret = snd_soc_register_component(dev, &btfmcodec_codec_component,
-					btfmcodec_dai_info, hwep_info->num_dai);
-	BTFMCODEC_INFO("Dev node address: %p", dev);
-	BTFMCODEC_INFO("btfmcodec address :%p", btfmcodec);
-	BTFMCODEC_INFO("HWEPINFO address:%p", hwep_info);
-	BTFMCODEC_INFO("btfmcodec_dev INFO address:%p", btfmcodec->btfmcodec_dev);
 	INIT_WORK(&btfmcodec_dev->wq_hwep_shutdown, btfmcodec_wq_hwep_shutdown);
 	INIT_WORK(&btfmcodec_dev->wq_prepare_bearer, btfmcodec_wq_prepare_bearer);
 	INIT_WORK(&btfmcodec_dev->wq_hwep_configure, btfmcodec_wq_hwep_configure);
@@ -1004,6 +996,14 @@ int btfm_register_codec(struct hwep_data *hwep_info)
 			(int)test_bit(BTADV_CONFIGURE_DMA, &hwep_info->flags));
 	}
 
+	ret = snd_soc_register_component(dev, &btfmcodec_codec_component,
+					 btfmcodec_dai_info, hwep_info->num_dai);
+	if (!ret)
+		return 0;
+	kfree(btfmcodec_dai_info);
+	btfmcodec_dai_info = NULL;
+unregister_notifier:
+	qcom_unregister_ssr_notifier(btfmcodec->notifier.notifier, &btfmcodec->notifier.nb);
 	return ret;
 }
 
@@ -1012,5 +1012,12 @@ void btfm_unregister_codec(void)
 	struct btfmcodec_data *btfmcodec;
 
 	btfmcodec = btfm_get_btfmcodec();
+	qcom_unregister_ssr_notifier(btfmcodec->notifier.notifier, &btfmcodec->notifier.nb);
 	snd_soc_unregister_component(&btfmcodec->dev);
+	cancel_work_sync(&btfmcodec->btfmcodec_dev->rx_work);
+	cancel_work_sync(&btfmcodec->btfmcodec_dev->wq_prepare_bearer);
+	cancel_work_sync(&btfmcodec->btfmcodec_dev->wq_hwep_shutdown);
+	cancel_work_sync(&btfmcodec->btfmcodec_dev->wq_hwep_configure);
+	kfree(btfmcodec_dai_info);
+	btfmcodec_dai_info = NULL;
 }

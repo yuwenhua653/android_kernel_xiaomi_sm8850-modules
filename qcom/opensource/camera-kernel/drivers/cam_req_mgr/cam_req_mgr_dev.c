@@ -1286,13 +1286,19 @@ static int cam_req_mgr_probe(struct platform_device *pdev)
 	for (i = 0; i < ARRAY_SIZE(cam_component_i2c_drivers); i++) {
 		while ((np = of_find_compatible_node(np, NULL,
 			cam_component_i2c_drivers[i]->driver.of_match_table->compatible))) {
-			if (of_device_is_available(np) && !(of_find_i2c_device_by_node(np))) {
+			struct i2c_client *client;
+
+			if (!of_device_is_available(np))
+				continue;
+			client = of_find_i2c_device_by_node(np);
+			if (!client) {
 				CAM_INFO_RATE_LIMIT(CAM_CRM,
 					"I2C device: %s not available, deferring probe",
 					np->full_name);
 				rc = -EPROBE_DEFER;
 				goto end;
 			}
+			put_device(&client->dev);
 		}
 	}
 

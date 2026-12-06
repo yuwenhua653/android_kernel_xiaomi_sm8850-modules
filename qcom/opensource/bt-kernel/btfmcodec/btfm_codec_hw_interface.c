@@ -6,89 +6,52 @@
 #include "btfm_codec_hw_interface.h"
 #include "btfm_codec_interface.h"
 
-int btfmcodec_register_hw_ep (struct hwep_data *ep_info)
+int btfmcodec_register_hw_ep(struct hwep_data *ep)
 {
-	struct btfmcodec_data *btfmcodec;
-	struct hwep_data *hwep_info;
-	int ret = 0;
+	struct btfmcodec_data *codec = btfm_get_btfmcodec();
+	int ret;
 
-	btfmcodec = btfm_get_btfmcodec();
-	mutex_lock(&btfmcodec->hwep_drv_lock);
-	if (!btfmcodec) {
-		BTFMCODEC_ERR("btfm codec driver it not initialized");
-		ret = -EPERM;
-		goto end;
+	if (!codec)
+		return -EPROBE_DEFER;
+	if (!ep || !ep->dai_drv || !ep->num_dai)
+		return -EINVAL;
+
+	mutex_lock(&codec->hwep_drv_lock);
+	if (codec->hwep_info) {
+		ret = -EBUSY;
+		goto out;
 	}
-
-	if (ep_info->num_dai == 0) {
-		BTFMCODEC_ERR("no active information provided by hw ep interface");
-		ret = -EPERM;
-		goto end;
-
-	}
-
-	hwep_info = btfmcodec->hwep_info;
-	if (hwep_info) {
-		BTFMCODEC_ERR("driver already holds hardware endpoint info");
-		ret = -EPERM;
-		goto end;
-	}
-
-	hwep_info = kzalloc(sizeof(struct hwep_data), GFP_KERNEL);
-	if (!hwep_info) {
-		BTFMCODEC_ERR("%s: failed to allocate memory\n", __func__);
+	codec->hwep_info = kmemdup(ep, sizeof(*ep), GFP_KERNEL);
+	if (!codec->hwep_info) {
 		ret = -ENOMEM;
-		goto end;
+		goto out;
 	}
-
-	btfmcodec->hwep_info = hwep_info;
-	memcpy(hwep_info, ep_info, sizeof(struct hwep_data));
-
-	BTFMCODEC_INFO("Below driver registered with btfm codec\n");
-	BTFMCODEC_INFO("Driver name: %s\n", hwep_info->driver_name);
-	BTFMCODEC_INFO("Num of dai: %d supported", hwep_info->num_dai);
-	BTFMCODEC_INFO("Master config enabled: %u\n", test_bit(BTADV_AUDIO_MASTER_CONFIG,
-		&hwep_info->flags));
-	ret = btfm_register_codec(hwep_info);
-end:
-	mutex_unlock(&btfmcodec->hwep_drv_lock);
+	ret = btfm_register_codec(codec->hwep_info);
+	if (ret) {
+		kfree(codec->hwep_info);
+		codec->hwep_info = NULL;
+	}
+out:
+	mutex_unlock(&codec->hwep_drv_lock);
 	return ret;
 }
 
-int btfmcodec_unregister_hw_ep (char *driver_name)
+int btfmcodec_unregister_hw_ep(char *driver_name)
 {
-	struct btfmcodec_data *btfmcodec;
-	struct hwep_data *hwep_info;
-	int ret;
+	struct btfmcodec_data *codec = btfm_get_btfmcodec();
+	int ret = -ENOENT;
 
-	btfmcodec = btfm_get_btfmcodec();
-	mutex_lock(&btfmcodec->hwep_drv_lock);
-	if (!btfmcodec) {
-		BTFMCODEC_ERR("btfm codec driver it not initialized");
-		ret = -EPERM;
-		goto end;
-	}
-
-	hwep_info = btfmcodec->hwep_info;
-	if (!hwep_info) {
-		BTFMCODEC_ERR("%s: no active hardware endpoint registered\n", __func__);
-		ret = -EPERM;
-		goto end;
-	}
-
-	if(!strncmp(hwep_info->driver_name, driver_name, DEVICE_NAME_MAX_LEN)) {
+	if (!codec || !driver_name)
+		return -EINVAL;
+	mutex_lock(&codec->hwep_drv_lock);
+	if (codec->hwep_info &&
+	    !strncmp(codec->hwep_info->driver_name, driver_name, DEVICE_NAME_MAX_LEN)) {
 		btfm_unregister_codec();
-		kfree(hwep_info);
-		BTFMCODEC_INFO("%s: deleted %s hardware endpoint\n", __func__, driver_name);
-		ret = -1;
-		goto end;
-	} else {
-		BTFMCODEC_ERR("%s: No hardware endpoint registered with %s\n", __func__, driver_name);
-		ret = -1;
-		goto end;
+		kfree(codec->hwep_info);
+		codec->hwep_info = NULL;
+		ret = 0;
 	}
-end:
-	mutex_unlock(&btfmcodec->hwep_drv_lock);
+	mutex_unlock(&codec->hwep_drv_lock);
 	return ret;
 }
 

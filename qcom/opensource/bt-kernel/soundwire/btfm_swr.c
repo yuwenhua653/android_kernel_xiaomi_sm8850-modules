@@ -27,6 +27,7 @@
 struct class *btfm_swr_class;
 static int btfm_swr_major;
 struct btfmswr *pbtfmswr;
+static DEFINE_MUTEX(btfm_swr_ioctl_lock);
 static int btfm_num_ports_open;
 
 #define BT_CMD_SWR_TEST	0xbfac
@@ -238,81 +239,78 @@ int btfm_swr_disable_port(u8 port_num, u8 ch_count, u8 usecase)
 
 static long btfm_swr_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 {
-	int ret = 0;
+	int ret = -ENOTTY;
 
-	BTFMSWR_INFO("");
-	switch (cmd) {
-	case BT_CMD_SWR_TEST:
-		BTFMSWR_INFO("cmd BT_CMD_SLIM_TEST, call btfm_swr_hw_init");
+	mutex_lock(&btfm_swr_ioctl_lock);
+	if (!pbtfmswr)
+		ret = -ENODEV;
+	else if (cmd == BT_CMD_SWR_TEST)
 		ret = btfm_swr_hw_init();
-		break;
-	}
+	mutex_unlock(&btfm_swr_ioctl_lock);
 	return ret;
 }
 
 static const struct file_operations bt_dev_fops = {
+	.owner = THIS_MODULE,
 	.unlocked_ioctl = btfm_swr_ioctl,
 	.compat_ioctl = btfm_swr_ioctl,
 };
 
 static int btfm_swr_probe(struct swr_device *pdev)
 {
-	int ret = 0;
+	struct device *node;
+	int ret;
 
-	BTFMSWR_INFO("");
-
-	pbtfmswr = devm_kzalloc(&pdev->dev,
-					sizeof(struct btfmswr), GFP_KERNEL);
-	if (!pbtfmswr) {
-		BTFMSWR_ERR("memory allocation to driver failed");
+	if (pbtfmswr)
+		return -EBUSY;
+	pbtfmswr = devm_kzalloc(&pdev->dev, sizeof(*pbtfmswr), GFP_KERNEL);
+	if (!pbtfmswr)
 		return -ENOMEM;
-	}
 
 	swr_set_dev_data(pdev, pbtfmswr);
 	pbtfmswr->swr_slave = pdev;
 	pbtfmswr->dev = &pdev->dev;
-	pbtfmswr->initialized = false;
-
-	// register with ALSA
 	ret = btfm_swr_register_hw_ep(pbtfmswr);
-	if (ret) {
-		BTFMSWR_ERR("registration with ALSA failed, returning");
-		goto dealloc;
-	}
-
+	if (ret)
+		goto clear_slave;
 	btfm_swr_major = register_chrdev(0, "btfm_swr", &bt_dev_fops);
 	if (btfm_swr_major < 0) {
-		BTFMSWR_ERR("%s: failed to allocate char dev\n", __func__);
-		ret = -1;
-		goto register_err;
+		ret = btfm_swr_major;
+		goto unregister_endpoint;
 	}
-
-	//btfm_swr_class = class_create(THIS_MODULE, "btfmswr-dev");
 	btfm_swr_class = class_create("btfmswr-dev");
 	if (IS_ERR(btfm_swr_class)) {
-		BTFMSWR_ERR("%s: coudn't create class\n", __func__);
-		ret = -1;
-		goto class_err;
+		ret = PTR_ERR(btfm_swr_class);
+		goto unregister_chrdev;
 	}
-
-	if (device_create(btfm_swr_class, NULL, MKDEV(btfm_swr_major, 0),
-		NULL, "btfmswr") == NULL) {
-		BTFMSWR_ERR("%s: failed to allocate char dev\n", __func__);
-		ret = -1;
-		goto device_err;
-	}
-	return ret;
-
-device_err:
+	node = device_create(btfm_swr_class, &pdev->dev, MKDEV(btfm_swr_major, 0), NULL, "btfmswr");
+	if (!IS_ERR(node))
+		return 0;
+	ret = PTR_ERR(node);
 	class_destroy(btfm_swr_class);
-class_err:
+unregister_chrdev:
 	unregister_chrdev(btfm_swr_major, "btfm_swr");
-
-register_err:
+unregister_endpoint:
 	btfm_swr_unregister_hwep();
-dealloc:
-	kfree(pbtfmswr);
+clear_slave:
+	swr_set_dev_data(pdev, NULL);
+	mutex_lock(&btfm_swr_ioctl_lock);
+	pbtfmswr = NULL;
+	mutex_unlock(&btfm_swr_ioctl_lock);
 	return ret;
+}
+
+static int btfm_swr_remove(struct swr_device *pdev)
+{
+	device_destroy(btfm_swr_class, MKDEV(btfm_swr_major, 0));
+	class_destroy(btfm_swr_class);
+	unregister_chrdev(btfm_swr_major, "btfm_swr");
+	btfm_swr_unregister_hwep();
+	swr_set_dev_data(pdev, NULL);
+	mutex_lock(&btfm_swr_ioctl_lock);
+	pbtfmswr = NULL;
+	mutex_unlock(&btfm_swr_ioctl_lock);
+	return 0;
 }
 
 static const struct swr_device_id btfm_swr_id[] = {
@@ -327,6 +325,8 @@ static const struct of_device_id btfm_swr_dt_match[] = {
 	{}
 };
 
+MODULE_DEVICE_TABLE(of, btfm_swr_dt_match);
+
 static struct swr_driver btfm_swr_driver = {
 	.driver = {
 		.name = "btfmswr-driver",
@@ -334,6 +334,7 @@ static struct swr_driver btfm_swr_driver = {
 		.of_match_table = btfm_swr_dt_match,
 	},
 	.probe = btfm_swr_probe,
+	.remove = btfm_swr_remove,
 	.id_table = btfm_swr_id,
 };
 

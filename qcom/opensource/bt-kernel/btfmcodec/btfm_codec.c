@@ -13,12 +13,12 @@
 #include <linux/fs.h>
 #include <linux/module.h>
 #include "btfm_codec.h"
+#include <linux/unaligned.h>
 #include "btfm_codec_pkt.h"
 #include "btfm_codec_btadv_interface.h"
 
 #define dev_to_btfmcodec(_dev) container_of(_dev, struct btfmcodec_data, dev)
 
-static DEFINE_IDR(dev_minor);
 static struct class *dev_class;
 static dev_t dev_major;
 struct btfmcodec_data *btfmcodec;
@@ -142,10 +142,9 @@ static int btfmcodec_dev_release(struct inode *inode, struct file *file)
 	return 0;
 }
 
-btm_opcode STREAM_TO_UINT32 (struct sk_buff *skb)
+static btm_opcode STREAM_TO_UINT32 (struct sk_buff *skb)
 {
-	return (skb->data[0] | (skb->data[1] << 8) |
-		(skb->data[2] << 16) | (skb->data[3] << 24));
+	return get_unaligned_le32(skb->data);
 }
 
 static void btfmcodec_dev_rxwork(struct work_struct *work)
@@ -154,7 +153,7 @@ static void btfmcodec_dev_rxwork(struct work_struct *work)
 	struct sk_buff *skb;
 	struct btfmcodec_state_machine *state = &btfmcodec->states;
 	uint32_t len;
-	uint8_t status;
+	uint8_t status = 0;
 	int idx;
 	uint8_t *bearer_switch_ind, *dma_rsp;
 
@@ -265,7 +264,6 @@ static void btfmcodec_dev_rxwork(struct work_struct *work)
 			}
 			BTFMCODEC_INFO("Rx BTM_BTFMCODEC_CTRL_LOG_LVL_IND status:%d",
 					log_lvl);
-			wake_up_interruptible(&btfmcodec_dev->rsp_wait_q[idx]);
 			break;
 		case BTM_BTFMCODEC_USECASE_START_RSP:
 			idx = BTM_PKT_TYPE_USECASE_START_RSP;
@@ -305,60 +303,41 @@ static void btfmcodec_dev_rxwork(struct work_struct *work)
 static ssize_t btfmcodec_dev_write(struct file *file,
 			const char __user *buf, size_t count, loff_t *ppos)
 {
-	struct btfmcodec_data *btfmcodec = file->private_data;
-	struct btfmcodec_char_device *btfmcodec_dev= NULL;
+	struct btfmcodec_data *codec = file->private_data;
+	struct btfmcodec_char_device *ch = codec->btfmcodec_dev;
 	struct sk_buff *skb;
-	void *kbuf;
-	int ret =  0;
+	ssize_t ret;
 
-	if (!btfmcodec || !btfmcodec->btfmcodec_dev || refcount_read(&btfmcodec->btfmcodec_dev->active_clients) == 1) {
-		BTFMCODEC_INFO("%s: %d\n", current->comm, task_pid_nr(current));
+	if (count < MIN_PKT_LEN || count > INT_MAX)
 		return -EINVAL;
-	} else {
-		btfmcodec_dev = btfmcodec->btfmcodec_dev;
+	if (mutex_lock_interruptible(&codec->hwep_drv_lock))
+		return -ERESTARTSYS;
+	if (!codec->hwep_info) {
+		ret = -ENODEV;
+		goto unlock;
 	}
-
-	if (mutex_lock_interruptible(&btfmcodec_dev->lock)) {
-		ret = -ERESTARTSYS;
-		goto free_kbuf;
-	}
-
-	/* Hack for Now */
-	if (count < MIN_PKT_LEN) {
-		BTFMCODEC_ERR("minimum packet len should be greater than 3 bytes");
-		goto free_kbuf;
-	}
-	if (refcount_read(&btfmcodec->btfmcodec_dev->active_clients) == 0) {
-		BTFMCODEC_WARN("Client disconnected");
-		ret = -ENETRESET;
-		goto free_kbuf;
-	}
-
-	BTFMCODEC_DBG("begin to %s buffer_size %zu\n", btfmcodec_dev->dev_name, count);
-	kbuf = memdup_user(buf, count);
-	if (IS_ERR(kbuf)) {
-		ret = PTR_ERR(kbuf);
-		goto free_kbuf;
-	}
-
-	/* Check whether we need a dedicated chunk of memory for this driver */
-	skb = alloc_skb(count* sizeof(size_t), GFP_KERNEL);
+	skb = alloc_skb(count, GFP_KERNEL);
 	if (!skb) {
-		BTFMCODEC_ERR("failed to allocate memory for recevied packet");
 		ret = -ENOMEM;
-		goto free_kbuf;
+		goto unlock;
 	}
-
-	skb_put_data(skb, (uint8_t *)kbuf, count);
-	skb_queue_tail(&btfmcodec_dev->rxq, skb);
-	schedule_work(&btfmcodec_dev->rx_work);
-
-	kfree(kbuf);
-
-free_kbuf:
-	mutex_unlock(&btfmcodec_dev->lock);
-	BTFMCODEC_DBG("finish to %s ret %d\n", btfmcodec_dev->dev_name, ret);
-	return ret < 0 ? ret : count;
+	if (copy_from_user(skb_put(skb, count), buf, count)) {
+		ret = -EFAULT;
+		goto free_skb;
+	}
+	if (get_unaligned_le32(skb->data + sizeof(btm_opcode)) > count - BTM_HEADER_LEN) {
+		ret = -EINVAL;
+		goto free_skb;
+	}
+	skb_queue_tail(&ch->rxq, skb);
+	schedule_work(&ch->rx_work);
+	ret = count;
+	goto unlock;
+free_skb:
+	kfree_skb(skb);
+unlock:
+	mutex_unlock(&codec->hwep_drv_lock);
+	return ret;
 }
 
 int btfmcodec_dev_enqueue_pkt(struct btfmcodec_char_device *btfmcodec_dev, void *buf, int len)
@@ -561,7 +540,6 @@ static long btfmcodec_ioctl(struct file *file, unsigned int cmd, unsigned long a
 		return 0;
 	}
 
-	mutex_unlock(&btfmcodec->hwep_drv_lock);
 	switch (cmd) {
 	case BTM_CP_UPDATE: {
 		if ((int)arg == 1) {
@@ -586,6 +564,7 @@ static long btfmcodec_ioctl(struct file *file, unsigned int cmd, unsigned long a
 	}
 	}
 
+	mutex_unlock(&btfmcodec->hwep_drv_lock);
 	return 0;
 }
 static const struct file_operations btfmcodec_fops = {
@@ -635,163 +614,110 @@ EXPORT_SYMBOL(btfm_get_btfmcodec);
 
 static DEVICE_ATTR_RW(btfmcodec_attributes);
 
+static void btfmcodec_device_release(struct device *dev)
+{
+	struct btfmcodec_data *codec = dev_to_btfmcodec(dev);
+
+	kfree(codec->btfmcodec_dev);
+	kfree(codec);
+}
+
+static struct attribute *btfmcodec_attrs[] = {
+	&dev_attr_btfmcodec_attributes.attr,
+	NULL,
+};
+ATTRIBUTE_GROUPS(btfmcodec);
+
 static int __init btfmcodec_init(void)
 {
-	struct btfmcodec_state_machine *states;
-	struct btfmcodec_char_device *btfmcodec_dev;
+	struct btfmcodec_char_device *ch;
 	struct device *dev;
-	int ret, i;
+	int i, ret;
 
-	BTFMCODEC_INFO("starting up the module");
-	btfmcodec = kzalloc(sizeof(struct btfmcodec_data), GFP_KERNEL);
-	if (!btfmcodec) {
-		BTFMCODEC_ERR("failed to allocate memory");
+	btfmcodec = kzalloc(sizeof(*btfmcodec), GFP_KERNEL);
+	if (!btfmcodec)
 		return -ENOMEM;
-	}
-
-	mutex_init(&btfmcodec->hwep_drv_lock);
-	states = &btfmcodec->states;
-	states->current_state = IDLE;
-	states->next_state = IDLE;
-
-	BTFMCODEC_INFO("creating device node");
-	/* create device node for communication between userspace and kernel */
-	btfmcodec_dev = kzalloc(sizeof(struct btfmcodec_char_device), GFP_KERNEL);
-	if (!btfmcodec_dev) {
-		BTFMCODEC_ERR("failed to allocate memory");
+	dev = &btfmcodec->dev;
+	device_initialize(dev);
+	dev->release = btfmcodec_device_release;
+	ch = kzalloc(sizeof(*ch), GFP_KERNEL);
+	if (!ch) {
 		ret = -ENOMEM;
-		goto info_cleanup;
+		goto put_dev;
 	}
-
-	BTFMCODEC_INFO("trying to get major number\n");
-	ret = alloc_chrdev_region(&dev_major, 0, 0, "btfmcodec");
-	if (ret < 0) {
-		BTFMCODEC_ERR("failed to allocate character device region");
-		goto dev_cleanup;
+	btfmcodec->btfmcodec_dev = ch;
+	ch->btfmcodec = btfmcodec;
+	mutex_init(&btfmcodec->hwep_drv_lock);
+	mutex_init(&btfmcodec->states.state_machine_lock);
+	btfmcodec->states.current_state = IDLE;
+	btfmcodec->states.next_state = IDLE;
+	INIT_LIST_HEAD(&btfmcodec->config_head);
+	refcount_set(&ch->active_clients, 1);
+	mutex_init(&ch->lock);
+	mutex_init(&ch->trans_lock);
+	skb_queue_head_init(&ch->rxq);
+	skb_queue_head_init(&ch->trans_rxq);
+	skb_queue_head_init(&ch->txq);
+	spin_lock_init(&ch->tx_queue_lock);
+	init_waitqueue_head(&ch->readq);
+	for (i = 0; i < BTM_PKT_TYPE_MAX; i++)
+		init_waitqueue_head(&ch->rsp_wait_q[i]);
+	INIT_WORK(&ch->rx_work, btfmcodec_dev_rxwork);
+	ch->workqueue = alloc_ordered_workqueue("btfmcodec_wq", 0);
+	if (!ch->workqueue) {
+		ret = -ENOMEM;
+		goto put_dev;
 	}
-
-	BTFMCODEC_INFO("creating btfm codec class");
+	/* The vendor ABI uses a single char device at minor 1. */
+	ret = alloc_chrdev_region(&dev_major, 1, 1, "btfmcodec");
+	if (ret)
+		goto destroy_queue;
 	dev_class = class_create("btfmcodec");
 	if (IS_ERR(dev_class)) {
 		ret = PTR_ERR(dev_class);
-		BTFMCODEC_ERR("class_create failed ret:%d\n", ret);
-		goto deinit_chrdev;
+		goto release_region;
 	}
-
-	btfmcodec_dev->reuse_minor = idr_alloc(&dev_minor, btfmcodec, 1, 0, GFP_KERNEL);
-	if (ret < 0) {
-		BTFMCODEC_ERR("failed to allocated minor number");
-		goto deinit_class;
-	}
-
-	dev = &btfmcodec->dev;
-	dev->driver = &driver;
-
-	// ToDo Rethink of having btfmcodec alone instead of btfmcodec
-	btfmcodec->btfmcodec_dev = btfmcodec_dev;
-	refcount_set(&btfmcodec_dev->active_clients, 1);
-	mutex_init(&btfmcodec_dev->lock);
-	mutex_init(&btfmcodec_dev->trans_lock);
-	strscpy(btfmcodec_dev->dev_name, "btfmcodec_dev", DEVICE_NAME_MAX_LEN);
-	device_initialize(dev);
+	strscpy(ch->dev_name, "btfmcodec_dev", sizeof(ch->dev_name));
+	ch->reuse_minor = MINOR(dev_major);
 	dev->class = dev_class;
-	dev->devt = MKDEV(MAJOR(dev_major), btfmcodec_dev->reuse_minor);
+	dev->groups = btfmcodec_groups;
+	dev->driver = &driver;
+	dev->devt = dev_major;
 	dev_set_drvdata(dev, btfmcodec);
-
-	cdev_init(&btfmcodec_dev->cdev, &btfmcodec_fops);
-	btfmcodec_dev->cdev.owner = THIS_MODULE;
-	btfmcodec_dev->btfmcodec = (struct btfmcodec_data *)btfmcodec;
-	dev_set_name(dev, btfmcodec_dev->dev_name, btfmcodec_dev->reuse_minor);
-	ret = cdev_add(&btfmcodec_dev->cdev, dev->devt, 1);
-	if (ret) {
-		BTFMCODEC_ERR("cdev_add failed with error no %d", ret);
-		goto idr_cleanup;
-	}
-
-	// ToDo to handler HIDL abrupt kill
-	dev->release = NULL;
-	ret = device_add(dev);
-	if (ret) {
-		BTFMCODEC_ERR("Failed to add device error no %d", ret);
-		goto free_device;
-	}
-
-	BTFMCODEC_ERR("Creating a sysfs entry with name: %s", btfmcodec_dev->dev_name);
-	ret = device_create_file(dev, &dev_attr_btfmcodec_attributes);
-	if (ret) {
-		BTFMCODEC_ERR("Failed to create a devicd node: %s", btfmcodec_dev->dev_name);
-		goto free_device;
-	}
-
-	BTFMCODEC_INFO("created a node at /dev/%s with %u:%u\n",
-		btfmcodec_dev->dev_name, dev_major, btfmcodec_dev->reuse_minor);
-
-	skb_queue_head_init(&btfmcodec_dev->rxq);
-	skb_queue_head_init(&btfmcodec_dev->trans_rxq);
-	mutex_init(&btfmcodec_dev->lock);
-	INIT_WORK(&btfmcodec_dev->rx_work, btfmcodec_dev_rxwork);
-	init_waitqueue_head(&btfmcodec_dev->readq);
-	spin_lock_init(&btfmcodec_dev->tx_queue_lock);
-	skb_queue_head_init(&btfmcodec_dev->txq);
-	INIT_LIST_HEAD(&btfmcodec->config_head);
-	for (i = 0; i < BTM_PKT_TYPE_MAX; i++) {
-		init_waitqueue_head(&btfmcodec_dev->rsp_wait_q[i]);
-	}
-	mutex_init(&states->state_machine_lock);
-	btfmcodec_dev->workqueue = alloc_ordered_workqueue("btfmcodec_wq", 0);
-	if (!btfmcodec_dev->workqueue) {
-		BTFMCODEC_ERR("btfmcodec_dev Workqueue not initialized properly");
-		ret = -ENOMEM;
-		goto free_device;
-	}
-	return ret;
-
-free_device:
-	put_device(dev);
-idr_cleanup:
-	idr_remove(&dev_minor, btfmcodec_dev->reuse_minor);
-deinit_class:
+	ret = dev_set_name(dev, "%s", ch->dev_name);
+	if (ret)
+		goto destroy_class;
+	cdev_init(&ch->cdev, &btfmcodec_fops);
+	ch->cdev.owner = THIS_MODULE;
+	ret = cdev_device_add(&ch->cdev, dev);
+	if (!ret)
+		return 0;
+destroy_class:
 	class_destroy(dev_class);
-deinit_chrdev:
-	unregister_chrdev_region(MAJOR(dev_major), 0);
-dev_cleanup:
-	kfree(btfmcodec_dev);
-info_cleanup:
-	kfree(btfmcodec);
-
+release_region:
+	unregister_chrdev_region(dev_major, 1);
+destroy_queue:
+	destroy_workqueue(ch->workqueue);
+put_dev:
+	put_device(dev);
+	btfmcodec = NULL;
 	return ret;
 }
 
 static void __exit btfmcodec_deinit(void)
 {
-	struct btfmcodec_char_device *btfmcodec_dev;
-	struct device *dev;
-	BTFMCODEC_INFO("%s: cleaning up btfm codec driver", __func__);
-	if (!btfmcodec) {
-		BTFMCODEC_ERR("%s: skiping driver cleanup", __func__);
-		goto info_cleanup;
-	}
+	struct btfmcodec_char_device *ch = btfmcodec->btfmcodec_dev;
 
-	dev = &btfmcodec->dev;
-
-	device_remove_file(dev, &dev_attr_btfmcodec_attributes);
-	put_device(dev);
-
-	if (!btfmcodec->btfmcodec_dev) {
-		BTFMCODEC_ERR("%s: skiping device node cleanup", __func__);
-		goto info_cleanup;
-	}
-
-	btfmcodec_dev = btfmcodec->btfmcodec_dev;
-	skb_queue_purge(&btfmcodec_dev->rxq);
-	idr_remove(&dev_minor, btfmcodec_dev->reuse_minor);
+	cdev_device_del(&ch->cdev, &btfmcodec->dev);
+	cancel_work_sync(&ch->rx_work);
+	destroy_workqueue(ch->workqueue);
+	skb_queue_purge(&ch->rxq);
+	skb_queue_purge(&ch->trans_rxq);
+	skb_queue_purge(&ch->txq);
 	class_destroy(dev_class);
-	unregister_chrdev_region(MAJOR(dev_major), 0);
-	kfree(btfmcodec_dev);
-info_cleanup:
-	kfree(btfmcodec);
-	BTFMCODEC_INFO("%s: btfm codec driver cleanup completed", __func__);
-	return;
+	unregister_chrdev_region(dev_major, 1);
+	put_device(&btfmcodec->dev);
+	btfmcodec = NULL;
 }
 
 MODULE_LICENSE("GPL v2");

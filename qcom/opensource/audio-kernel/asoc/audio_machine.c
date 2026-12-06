@@ -102,7 +102,6 @@ struct msm_asoc_mach_data {
 };
 
 static bool is_initial_boot;
-static bool codec_reg_done;
 static struct snd_soc_card snd_soc_card_canoe_msm;
 static int dmic_0_1_gpio_cnt;
 static int dmic_2_3_gpio_cnt;
@@ -2645,7 +2644,6 @@ static int msm_rx_tx_codec_init(struct snd_soc_pcm_runtime *rtd)
 		return ret;
 	}
 done:
-	codec_reg_done = true;
 	msm_common_dai_link_init(rtd);
 
 	return ret;
@@ -2902,8 +2900,10 @@ static int msm_asoc_machine_probe(struct platform_device *pdev)
 	}
 
 	ret = myron_tfa_configure_links(card);
-	if (ret)
+	if (ret) {
+		dev_err_probe(&pdev->dev, ret, "configure primary TDM amplifier links\n");
 		goto err;
+	}
 
 	ret = msm_populate_dai_link_component_of_node(card);
 	if (ret) {
@@ -2932,13 +2932,8 @@ static int msm_asoc_machine_probe(struct platform_device *pdev)
 		wcd_mbhc_cfg.swap_gnd_mic = msm_usbc_swap_gnd_mic;
 
 	ret = devm_snd_soc_register_card(&pdev->dev, card);
-	if (ret == -EPROBE_DEFER) {
-		if (codec_reg_done)
-			ret = -EINVAL;
-		goto err;
-	} else if (ret) {
-		dev_err(&pdev->dev, "%s: snd_soc_register_card failed (%d)\n",
-			__func__, ret);
+	if (ret) {
+		dev_err_probe(&pdev->dev, ret, "register ASoC card %s\n", card->name);
 		goto err;
 	}
 	dev_info(&pdev->dev, "%s: Sound card %s registered\n",
