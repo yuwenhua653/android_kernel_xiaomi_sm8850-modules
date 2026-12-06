@@ -1587,6 +1587,26 @@ static int cam_mem_util_get_dma_buf(size_t len,
 	if (g_cam_mem_mgr_debug.alloc_profile_enable)
 		CAM_GET_TIMESTAMP(ts1);
 
+#if defined(QCOM_CAMERA_DMABUF_NATIVE) && !defined(CONFIG_ARCH_QTI_VM)
+	if (cam_flags & (CAM_MEM_FLAG_PROTECTED_MODE | CAM_MEM_FLAG_EVA_NOPIXEL)) {
+		if (cam_flags & CAM_MEM_FLAG_PROTECTED_MODE) {
+			if (IS_CSF25(tbl.csf_version.arch_ver, tbl.csf_version.max_ver))
+				*buf = qcom_camera_alloc_protected(cam_align_dma_buf_size(len));
+			else
+				*buf = qcom_camera_alloc_legacy(len, cam_flags & CAM_MEM_FLAG_CDSP_OUTPUT ?
+							       QCOM_CAM_CDSP : QCOM_CAM_LEGACY);
+		} else {
+			*buf = qcom_camera_alloc_legacy(len, QCOM_CAM_EVA);
+		}
+		if (IS_ERR(*buf)) {
+			rc = PTR_ERR(*buf);
+			*buf = NULL;
+			return rc;
+		}
+		*i_ino = file_inode((*buf)->file)->i_ino;
+		return 0;
+	}
+#endif
 	rc = cam_mem_util_check_mem_lend_needed(vmids, perms, &num_vmids, cam_flags);
 	if (rc) {
 		return rc;
@@ -1617,17 +1637,7 @@ static int cam_mem_util_get_dma_buf(size_t len,
 	if (cam_flags & CAM_MEM_FLAG_PROTECTED_MODE) {
 		if (IS_CSF25(tbl.csf_version.arch_ver, tbl.csf_version.max_ver)) {
 			len = cam_align_dma_buf_size(len);
-#ifdef QCOM_CAMERA_DMABUF_NATIVE
-			*buf = qcom_camera_alloc_protected(len);
-			if (IS_ERR(*buf)) {
-				rc = PTR_ERR(*buf);
-				*buf = NULL;
-				return rc;
-			}
-			goto allocated;
-#else
 			heap = tbl.system_heap;
-#endif
 		} else {
 			heap = tbl.secure_display_heap;
 		}
@@ -1752,9 +1762,6 @@ static int cam_mem_util_get_dma_buf(size_t len,
 		}
 	}
 
-#ifdef QCOM_CAMERA_DMABUF_NATIVE
-allocated:
-#endif
 	*i_ino = file_inode((*buf)->file)->i_ino;
 
 	if (((cam_flags & CAM_MEM_FLAG_PROTECTED_MODE) &&

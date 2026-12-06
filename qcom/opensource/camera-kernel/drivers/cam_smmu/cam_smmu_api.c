@@ -4,6 +4,9 @@
  * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
  */
 
+#if __has_include(<linux/firmware/qcom/camera-dmabuf.h>)
+#include <linux/firmware/qcom/camera-dmabuf.h>
+#endif
 #include <linux/module.h>
 #include <linux/dma-buf.h>
 #include <linux/dma-direction.h>
@@ -3627,6 +3630,12 @@ static int cam_smmu_map_stage2_buffer_and_add_to_list(int idx, int ion_fd,
 	 * dma_buf_map_attachment() to get the buffer's physical
 	 * address.
 	 */
+#ifdef QCOM_CAMERA_DMABUF_NATIVE
+	rc = qcom_camera_prepare_import(dmabuf, IS_CSF25(iommu_cb_set.csf_version.arch_ver,
+							iommu_cb_set.csf_version.max_ver));
+	if (rc)
+		goto err_out;
+#endif
 	attach = dma_buf_attach(dmabuf, iommu_cb_set.cb_info[idx].dev);
 	if (IS_ERR_OR_NULL(attach)) {
 		CAM_ERR(CAM_SMMU,
@@ -3636,6 +3645,13 @@ static int cam_smmu_map_stage2_buffer_and_add_to_list(int idx, int ion_fd,
 		goto err_out;
 	}
 
+#ifdef QCOM_CAMERA_DMABUF_NATIVE
+	/* A concurrent producer may reclaim the buffer before attach pins it. */
+	if (!qcom_camera_is_protected(dmabuf)) {
+		rc = -EACCES;
+		goto err_detach;
+	}
+#endif
 	cam_update_dma_map_attributes(attach,
 		CAM_SMMU_DMA_MAP_ATTRS_SKIP_CPU_SYNC);
 

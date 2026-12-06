@@ -3,11 +3,15 @@
 #include <linux/compat.h>
 #include <linux/delay.h>
 #include <linux/dma-buf.h>
+#include "canoe-membuf.h"
 #include <linux/firmware/qcom/camera-dmabuf.h>
 #include <linux/firmware/qcom/qcom_scm.h>
 #include <linux/gunyah_msgq.h>
 #include <linux/miscdevice.h>
 #include <linux/of.h>
+#include <linux/iommu.h>
+#include <linux/platform_device.h>
+#include <linux/dma-mapping.h>
 #include <linux/pm_wakeup.h>
 #include <linux/workqueue.h>
 #include "qti-smmu-proxy-common.h"
@@ -149,6 +153,9 @@ int smmu_proxy_switch_sid(struct device *dev, u32 op)
 EXPORT_SYMBOL_GPL(smmu_proxy_switch_sid);
 
 struct camera_buffer {
+	struct dma_buf *backing;
+	bool peripheral;
+	bool granted;
 	struct page *pages;
 	size_t len;
 	struct gunyah_rm_mem_acl_entry acl[2];
@@ -184,8 +191,13 @@ static int camera_reclaim(struct camera_buffer *b)
 		b->parcel = false;
 		b->remote_map = false;
 	}
-	if (b->owners != BIT_ULL(QCOM_SCM_VMID_HLOS))
-		return qcom_scm_assign_mem(page_to_phys(b->pages), b->len, &b->owners, &host, 1);
+	if (b->owners != BIT_ULL(QCOM_SCM_VMID_HLOS)) {
+		ret = qcom_scm_assign_mem(page_to_phys(b->pages), b->len, &b->owners, &host, 1);
+		if (ret)
+			return ret;
+		qcom_camera_backing_returned(b->backing);
+	}
+	b->granted = false;
 	return 0;
 }
 
@@ -197,7 +209,7 @@ static int camera_lend(struct camera_buffer *b)
 
 	if (b->unknown_handle)
 		return -EIO;
-	if (b->parcel)
+	if (b->parcel || (b->peripheral && b->granted))
 		return 0;
 	if (b->owners != BIT_ULL(QCOM_SCM_VMID_HLOS)) {
 		ret = camera_reclaim(b);
@@ -206,11 +218,15 @@ static int camera_lend(struct camera_buffer *b)
 	}
 	for (i = 0; i < b->count; i++) {
 		guests[i].vmid = le16_to_cpu(b->acl[i].vmid);
-		guests[i].perm = QCOM_SCM_PERM_RW;
+		guests[i].perm = b->acl[i].perms;
 	}
 	ret = qcom_scm_assign_mem(page_to_phys(b->pages), b->len, &b->owners, guests, b->count);
 	if (ret)
 		return ret;
+	if (b->peripheral) {
+		b->granted = true;
+		return 0;
+	}
 	ret = gunyah_rm_lend_range(page_to_phys(b->pages), b->len, b->acl, b->count,
 				   &b->handle, &b->unknown_handle);
 	if (ret) {
@@ -219,6 +235,7 @@ static int camera_lend(struct camera_buffer *b)
 		return ret;
 	}
 	b->parcel = true;
+	b->granted = true;
 	return 0;
 }
 
@@ -230,6 +247,24 @@ static int camera_check_iova(u64 iova, u64 mapped, size_t len)
 	return 0;
 }
 
+/* Only the P11U CVP non-pixel CB has this firmware ownership domain. */
+static bool camera_preview_buffer(const struct camera_buffer *b)
+{
+	return b->peripheral && b->count && b->count <= ARRAY_SIZE(b->acl) &&
+		le16_to_cpu(b->acl[b->count - 1].vmid) == CANOE_VMID_CP_CAMERA_PREVIEW &&
+		b->acl[b->count - 1].perms == GUNYAH_RM_ACL_R;
+}
+
+static bool camera_eva_cb(struct device *dev)
+{
+	u32 vmid;
+
+	return dev_is_platform(dev) &&
+		of_device_is_compatible(dev->of_node, "qcom,msm-cvp,context-bank") &&
+		!of_property_read_u32(dev->of_node, "qcom,iommu-vmid", &vmid) &&
+		vmid == CANOE_VMID_CP_NON_PIXEL;
+}
+
 static struct sg_table *camera_map(struct dma_buf_attachment *a, enum dma_data_direction dir)
 {
 	struct camera_buffer *b = a->dmabuf->priv;
@@ -237,13 +272,44 @@ static struct sg_table *camera_map(struct dma_buf_attachment *a, enum dma_data_d
 	struct smmu_proxy_map_req *req = (void *)wire;
 	struct smmu_proxy_map_resp resp;
 	struct sg_table *sgt;
+	bool eva = camera_eva_cb(a->dev);
 	bool sent;
 	int ret;
 
-	if (!(a->dma_map_attrs & DMA_ATTR_QTI_SMMU_PROXY_MAP) || dir == DMA_NONE ||
-	    of_property_read_u32(a->dev->of_node, "qti,smmu-proxy-cb-id", &req->cb_id) ||
-	    req->cb_id > QTI_SMMU_PROXY_ROTATOR_CB)
+	if (dir == DMA_NONE)
+		return ERR_PTR(-EINVAL);
+	if (eva) {
+		struct iommu_domain *domain = iommu_get_domain_for_dev(a->dev);
+
+		/* A platform CB with page-aligned CMA uses the IOMMU SG path.
+		 * Refuse to map if an entire IOMMU granule is not owned by EVA.
+		 */
+		if (!b->peripheral || b->count != 1 ||
+		    le16_to_cpu(b->acl[0].vmid) != CANOE_VMID_CP_NON_PIXEL ||
+		    !domain || !iommu_is_dma_domain(domain) || !domain->pgsize_bitmap ||
+		    !IS_ALIGNED(page_to_phys(b->pages) | b->len,
+				1UL << __ffs(domain->pgsize_bitmap)) ||
+		    a->dma_map_attrs & DMA_ATTR_QTI_SMMU_PROXY_MAP)
+			return ERR_PTR(-EACCES);
+	} else if (of_property_read_u32(a->dev->of_node, "qti,smmu-proxy-cb-id", &req->cb_id) ||
+		   req->cb_id > QTI_SMMU_PROXY_ROTATOR_CB) {
 		return ERR_PTR(-EACCES);
+	} else if (b->peripheral && camera_preview_buffer(b) &&
+		   req->cb_id == QTI_SMMU_PROXY_DISPLAY_CB &&
+		   of_device_is_compatible(a->dev->of_node, "qcom,sde-kms")) {
+		/* SDE has already switched the SID to the preview read-only domain. */
+		if (a->dma_map_attrs & DMA_ATTR_QTI_SMMU_PROXY_MAP)
+			return ERR_PTR(-EACCES);
+	} else if (b->peripheral) {
+		if (camera_preview_buffer(b) && b->count == 1)
+			return ERR_PTR(-EACCES);
+		if (a->dma_map_attrs & DMA_ATTR_QTI_SMMU_PROXY_MAP ||
+		    !of_device_is_compatible(a->dev->of_node, "qcom,msm-cam-smmu-cb") ||
+		    !of_property_read_bool(a->dev->of_node, "qcom,secure-cb") || req->cb_id)
+			return ERR_PTR(-EACCES);
+	} else if (!(a->dma_map_attrs & DMA_ATTR_QTI_SMMU_PROXY_MAP)) {
+		return ERR_PTR(-EACCES);
+	}
 	sgt = kzalloc(sizeof(*sgt), GFP_KERNEL);
 	if (!sgt)
 		return ERR_PTR(-ENOMEM);
@@ -252,7 +318,14 @@ static struct sg_table *camera_map(struct dma_buf_attachment *a, enum dma_data_d
 		goto free_sgt;
 	mutex_lock(&sender_lock);
 	ret = sender ? camera_lend(b) : -ENODEV;
-	if (!ret) {
+	if (!ret && eva) {
+		sg_set_page(sgt->sgl, b->pages, b->len, 0);
+		ret = dma_map_sgtable(a->dev, sgt, dir, DMA_ATTR_SKIP_CPU_SYNC);
+	} else if (!ret && b->peripheral) {
+		/* The legacy secure CB returns the stage-2 physical extent. */
+		resp.iova = page_to_phys(b->pages);
+		resp.mapping_len = b->len;
+	} else if (!ret) {
 		req->hdr.msg_type = SMMU_PROXY_MAP;
 		req->hdr.msg_size = sizeof(*req) + b->count * sizeof(*b->acl);
 		req->hdl = b->handle;
@@ -269,6 +342,8 @@ static struct sg_table *camera_map(struct dma_buf_attachment *a, enum dma_data_d
 		sg_free_table(sgt);
 		goto free_sgt;
 	}
+	if (eva)
+		return sgt;
 	sg_set_page(sgt->sgl, b->pages, b->len, 0);
 	sg_dma_address(sgt->sgl) = resp.iova;
 	sg_dma_len(sgt->sgl) = resp.mapping_len;
@@ -281,14 +356,16 @@ free_sgt:
 static void camera_unmap(struct dma_buf_attachment *a, struct sg_table *sgt,
 			 enum dma_data_direction dir)
 {
-	/* The trusted VM caches mappings by parcel and context bank until UNMAP. */
+	/* The trusted VM caches its mappings. The EVA bank is mapped locally. */
+	if (camera_eva_cb(a->dev))
+		dma_unmap_sgtable(a->dev, sgt, dir, DMA_ATTR_SKIP_CPU_SYNC);
 	sg_free_table(sgt);
 	kfree(sgt);
 }
 
 static void camera_free_buffer(struct camera_buffer *b)
 {
-	qcom_camera_free_pages(b->pages, b->len);
+	dma_buf_put(b->backing);
 	kfree(b);
 }
 
@@ -345,48 +422,154 @@ static const struct dma_buf_ops camera_buf_ops = {
 	.end_cpu_access = camera_deny_cpu,
 };
 
-bool qcom_camera_can_proxy(struct dma_buf *buf)
+struct camera_loan {
+	enum qcom_camera_region region;
+	u16 vmids[2];
+	unsigned int count;
+	u32 handle;
+};
+
+static bool camera_owns(struct dma_buf *buf)
 {
 	return buf && buf->ops == &camera_buf_ops;
 }
+
+static int camera_query(struct dma_buf **backing, struct dma_buf **secure, void *data)
+{
+	struct camera_buffer *b;
+
+	if (!camera_owns(*secure))
+		return -ENODATA;
+	b = (*secure)->priv;
+	return data && b->peripheral ? -EOPNOTSUPP : 0;
+}
+
+bool qcom_camera_is_protected(struct dma_buf *buf)
+{
+	return camera_owns(buf) ||
+		!qcom_camera_heap_transaction(buf, QCOM_HEAP_QUERY, camera_query, NULL);
+}
+EXPORT_SYMBOL_GPL(qcom_camera_is_protected);
+
+bool qcom_camera_can_proxy(struct dma_buf *buf)
+{
+	if (camera_owns(buf))
+		return !((struct camera_buffer *)buf->priv)->peripheral;
+	return !qcom_camera_heap_transaction(buf, QCOM_HEAP_QUERY, camera_query, &sender);
+}
 EXPORT_SYMBOL_GPL(qcom_camera_can_proxy);
 
-struct dma_buf *qcom_camera_alloc_protected(size_t len)
+static int camera_display_mode(struct dma_buf *buf)
+{
+	struct camera_buffer *b;
+
+	if (!camera_owns(buf))
+		return -EOPNOTSUPP;
+	b = buf->priv;
+	if (!b->peripheral)
+		return QCOM_CAM_DISPLAY_TRUSTED;
+	return camera_preview_buffer(b) ? QCOM_CAM_DISPLAY_PREVIEW : -EACCES;
+}
+
+static int camera_display_query(struct dma_buf **backing, struct dma_buf **secure, void *data)
+{
+	return camera_display_mode(*secure);
+}
+
+int qcom_camera_display_usage(struct dma_buf *buf)
+{
+	if (camera_owns(buf))
+		return camera_display_mode(buf);
+	return qcom_camera_heap_transaction(buf, QCOM_HEAP_QUERY, camera_display_query, NULL);
+}
+EXPORT_SYMBOL_GPL(qcom_camera_display_usage);
+
+/* Static firmware domains use SCM. Only the two Gunyah VMs get an RM parcel. */
+static int camera_set_acl(struct camera_buffer *b, const struct camera_loan *loan,
+			  const struct csf_version *ver)
+{
+	unsigned int i;
+	u16 ids[2];
+
+	switch (loan->region) {
+	case QCOM_CAM_TRUSTED:
+		if (ver->arch_ver != 2 || ver->max_ver != 5 || ver->min_ver > 1)
+			return -EOPNOTSUPP;
+		ids[0] = trusted_vmid;
+		ids[1] = oem_vmid;
+		b->count = 1 + ver->min_ver;
+		break;
+	case QCOM_CAM_LEGACY:
+	case QCOM_CAM_CDSP:
+		ids[0] = CANOE_VMID_CP_CAMERA;
+		ids[1] = CANOE_VMID_CP_CDSP;
+		b->count = loan->region == QCOM_CAM_CDSP ? 2 : 1;
+		b->peripheral = true;
+		break;
+	case QCOM_CAM_PREVIEW:
+		if (loan->count != 1 && loan->count != 2)
+			return -EINVAL;
+		b->count = loan->count;
+		ids[0] = b->count == 2 ? CANOE_VMID_CP_CAMERA : CANOE_VMID_CP_CAMERA_PREVIEW;
+		ids[b->count - 1] = CANOE_VMID_CP_CAMERA_PREVIEW;
+		b->peripheral = true;
+		break;
+	case QCOM_CAM_EVA:
+		ids[0] = CANOE_VMID_CP_NON_PIXEL;
+		b->count = 1;
+		b->peripheral = true;
+		break;
+	default:
+		return -EINVAL;
+	}
+	/* A supplied userspace ACL must exactly match the firmware protocol. */
+	if (loan->count && loan->count != b->count)
+		return -EACCES;
+	for (i = 0; i < b->count; i++) {
+		if (!ids[i] || (loan->count && ids[i] != loan->vmids[i]))
+			return -EACCES;
+		b->acl[i].vmid = cpu_to_le16(ids[i]);
+		b->acl[i].perms = ids[i] == CANOE_VMID_CP_CAMERA_PREVIEW ?
+			GUNYAH_RM_ACL_R : GUNYAH_RM_ACL_R | GUNYAH_RM_ACL_W;
+	}
+	return 0;
+}
+
+static struct dma_buf *camera_new(size_t len, struct dma_buf *offered,
+				  struct camera_loan *loan)
 {
 	DEFINE_DMA_BUF_EXPORT_INFO(info);
-	struct csf_version ver;
+	struct csf_version ver = {};
 	struct camera_buffer *b;
 	struct dma_buf *buf;
 	int ret;
 
-	if (!len || !IS_ALIGNED(len, SMMU_PROXY_MEM_ALIGNMENT) || len > UINT_MAX)
+	if (!len || len > UINT_MAX - (PAGE_SIZE - 1))
 		return ERR_PTR(-EINVAL);
-	ret = smmu_proxy_get_csf_version(&ver);
-	if (ret)
-		return ERR_PTR(ret < 0 ? ret : -EREMOTEIO);
-	if (ver.arch_ver != 2 || ver.max_ver != 5 || ver.min_ver > 1)
-		return ERR_PTR(-EOPNOTSUPP);
+	len = PAGE_ALIGN(len);
+	if (loan->region == QCOM_CAM_TRUSTED) {
+		if (!IS_ALIGNED(len, SMMU_PROXY_MEM_ALIGNMENT))
+			return ERR_PTR(-EINVAL);
+		ret = smmu_proxy_get_csf_version(&ver);
+		if (ret)
+			return ERR_PTR(ret < 0 ? ret : -EREMOTEIO);
+	}
 	b = kzalloc(sizeof(*b), GFP_KERNEL);
 	if (!b)
 		return ERR_PTR(-ENOMEM);
 	mutex_lock(&sender_lock);
-	ret = !sender ? -ENODEV : 0;
-	if (!ret && ver.min_ver && !oem_vmid)
-		ret = -ENODEV;
+	ret = !sender ? -ENODEV : camera_set_acl(b, loan, &ver);
 	if (!ret && atomic_read(&reclaim_pending))
 		ret = -EBUSY;
-	b->acl[0].vmid = cpu_to_le16(trusted_vmid);
-	b->acl[1].vmid = cpu_to_le16(oem_vmid);
 	mutex_unlock(&sender_lock);
 	if (ret)
 		goto free;
-	b->count = 1 + ver.min_ver;
-	b->acl[0].perms = b->acl[1].perms = GUNYAH_RM_ACL_R | GUNYAH_RM_ACL_W;
 	b->owners = BIT_ULL(QCOM_SCM_VMID_HLOS);
 	b->len = len;
-	b->pages = qcom_camera_alloc_pages(len);
-	if (!b->pages) {
-		ret = -ENOMEM;
+	b->handle = U32_MAX;
+	b->backing = qcom_camera_cma_backing(offered, len, b->peripheral, &b->pages);
+	if (IS_ERR(b->backing)) {
+		ret = PTR_ERR(b->backing);
 		goto free;
 	}
 	INIT_DELAYED_WORK(&b->reclaim, camera_retry_reclaim);
@@ -402,7 +585,134 @@ free:
 	kfree(b);
 	return ERR_PTR(ret);
 }
+
+struct dma_buf *qcom_camera_alloc_protected(size_t len)
+{
+	struct camera_loan loan = { .region = QCOM_CAM_TRUSTED };
+
+	return camera_new(len, NULL, &loan);
+}
 EXPORT_SYMBOL_GPL(qcom_camera_alloc_protected);
+
+struct dma_buf *qcom_camera_alloc_legacy(size_t len, enum qcom_camera_region region)
+{
+	struct camera_loan loan = { .region = region };
+	struct dma_buf *buf;
+	int ret;
+
+	if (region == QCOM_CAM_TRUSTED)
+		return ERR_PTR(-EINVAL);
+	buf = camera_new(len, NULL, &loan);
+	if (IS_ERR(buf))
+		return buf;
+	mutex_lock(&sender_lock);
+	ret = camera_lend(buf->priv);
+	mutex_unlock(&sender_lock);
+	if (ret) {
+		dma_buf_put(buf);
+		return ERR_PTR(ret);
+	}
+	return buf;
+}
+EXPORT_SYMBOL_GPL(qcom_camera_alloc_legacy);
+
+static int camera_lend_external(struct dma_buf **backing, struct dma_buf **secure, void *data)
+{
+	struct camera_loan *loan = data;
+	struct dma_buf *buf = camera_new((*backing)->size, *backing, loan);
+	struct camera_buffer *b;
+	int ret;
+
+	if (IS_ERR(buf))
+		return PTR_ERR(buf);
+	b = buf->priv;
+	mutex_lock(&sender_lock);
+	ret = camera_lend(b);
+	if (!ret || b->owners != BIT_ULL(QCOM_SCM_VMID_HLOS) || b->unknown_handle) {
+		/* Both refs keep the range alive. An uncertain transfer seals the fd. */
+		get_dma_buf(b->backing);
+		dma_buf_put(*backing);
+		*backing = b->backing;
+		*secure = buf;
+		loan->handle = b->handle;
+	}
+	mutex_unlock(&sender_lock);
+	if (!*secure)
+		dma_buf_put(buf);
+	return ret;
+}
+
+int canoe_camera_lend_fd(struct dma_buf *buf, enum qcom_camera_region region,
+			 const u16 *ids, unsigned int nr, u32 *handle)
+{
+	struct camera_loan loan = { .region = region, .count = nr };
+	int ret;
+
+	if (nr > ARRAY_SIZE(loan.vmids))
+		return -EINVAL;
+	if (nr)
+		memcpy(loan.vmids, ids, nr * sizeof(*ids));
+	ret = qcom_camera_heap_transaction(buf, QCOM_HEAP_LEND, camera_lend_external, &loan);
+	if (!ret)
+		*handle = loan.handle;
+	return ret;
+}
+
+int qcom_camera_prepare_import(struct dma_buf *buf, bool proxy)
+{
+	u32 handle;
+	int ret;
+
+	if (!proxy)
+		return qcom_camera_is_protected(buf) ? 0 : -EACCES;
+	if (qcom_camera_can_proxy(buf))
+		return 0;
+	ret = canoe_camera_lend_fd(buf, QCOM_CAM_TRUSTED, NULL, 0, &handle);
+	/* Two secure context banks may import the same fresh fd concurrently. */
+	return ret == -EBUSY && qcom_camera_can_proxy(buf) ? 0 : ret;
+}
+EXPORT_SYMBOL_GPL(qcom_camera_prepare_import);
+
+static int camera_return_external(struct dma_buf **backing, struct dma_buf **secure, void *data)
+{
+	struct camera_buffer *b;
+	int ret;
+
+	if (!camera_owns(*secure))
+		return -ENODATA;
+	b = (*secure)->priv;
+	mutex_lock(&sender_lock);
+	ret = camera_reclaim(b);
+	mutex_unlock(&sender_lock);
+	if (!ret) {
+		dma_buf_put(*secure);
+		*secure = NULL;
+	}
+	return ret;
+}
+
+int canoe_camera_return_fd(struct dma_buf *buf)
+{
+	return qcom_camera_heap_transaction(buf, QCOM_HEAP_RECLAIM, camera_return_external, NULL);
+}
+
+static int camera_get_handle(struct dma_buf **backing, struct dma_buf **secure, void *data)
+{
+	struct camera_buffer *b;
+
+	if (!camera_owns(*secure))
+		return -ENODATA;
+	b = (*secure)->priv;
+	if (!b->parcel)
+		return -ENODATA;
+	*(u32 *)data = b->handle;
+	return 0;
+}
+
+int canoe_camera_fd_handle(struct dma_buf *buf, u32 *handle)
+{
+	return qcom_camera_heap_transaction(buf, QCOM_HEAP_QUERY, camera_get_handle, handle);
+}
 
 static long proxy_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 {
@@ -443,7 +753,12 @@ static int proxy_probe(struct platform_device *pdev)
 		ret = -EBUSY;
 	} else {
 		proxy_misc.parent = &pdev->dev;
-		ret = misc_register(&proxy_misc);
+		ret = canoe_membuf_register(&pdev->dev, tvm, oem);
+		if (!ret) {
+			ret = misc_register(&proxy_misc);
+			if (ret)
+				canoe_membuf_unregister();
+		}
 		if (!ret) {
 			sender = &pdev->dev;
 			trusted_vmid = tvm;
@@ -459,6 +774,7 @@ static int proxy_probe(struct platform_device *pdev)
 static void proxy_remove(struct platform_device *pdev)
 {
 	misc_deregister(&proxy_misc);
+	canoe_membuf_unregister();
 	mutex_lock(&sender_lock);
 	sender = NULL;
 	mutex_unlock(&sender_lock);

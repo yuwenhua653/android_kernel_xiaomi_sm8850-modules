@@ -32,7 +32,7 @@ CFLAGS_hdcp/hdcp_smcinvoke.o += -DSMCINVOKE_TRACE_INCLUDE_PATH=$(src)/smcinvoke/
 obj-m += smmu_proxy_dlkm.o
 smmu_proxy_dlkm-y := smmu-proxy/qti-smmu-proxy-common.o
 ifeq ($(CONFIG_QCOM_CANOE_SMCINVOKE),y)
-smmu_proxy_dlkm-y += smmu-proxy/qti-smmu-proxy-canoe.o
+smmu_proxy_dlkm-y += smmu-proxy/qti-smmu-proxy-canoe.o smmu-proxy/canoe-membuf.o
 CFLAGS_smmu-proxy/qti-smmu-proxy-canoe.o += -DSMMU_PROXY_NATIVE_GUNYAH
 CFLAGS_smmu-proxy/qti-smmu-proxy-common.o += -DSMMU_PROXY_NATIVE_GUNYAH
 else

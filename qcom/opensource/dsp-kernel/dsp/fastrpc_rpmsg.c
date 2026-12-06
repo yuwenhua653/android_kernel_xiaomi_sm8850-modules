@@ -269,6 +269,16 @@ static int fastrpc_configure_device_nodes(struct fastrpc_channel_ctx *data,
 	return 0;
 }
 
+static void fastrpc_release_service_locators(struct fastrpc_channel_ctx *cctx)
+{
+	int i;
+
+	for (i = 0; i < FASTRPC_MAX_SPD; i++) {
+		if (cctx->spd[i].pdrhandle)
+			pdr_handle_release(cctx->spd[i].pdrhandle);
+	}
+}
+
 static void fastrpc_remove_device_nodes(struct fastrpc_channel_ctx *cctx)
 {
 	if (cctx->fdevice)
@@ -328,22 +338,20 @@ static int fastrpc_rpmsg_probe(struct rpmsg_device *rpdev)
 
 	dev_info(rdev, "%s started\n", __func__);
 
-	if (of_reserved_mem_device_init_by_idx(rdev, rdev->of_node, 0))
-		dev_info(rdev, "no reserved DMA memory for FASTRPC\n");
-
 	vmcount = of_property_read_variable_u32_array(rdev->of_node,
 				"qcom,vmids", &vmids[0], 0, FASTRPC_MAX_VMIDS);
 	if (vmcount < 0)
 		vmcount = 0;
 	else if (!qcom_scm_is_available())
 		return -EPROBE_DEFER;
-	data = kvzalloc(sizeof(*data), GFP_KERNEL);
-	if (!data)
-		return -ENOMEM;
-
 	err = fastrpc_populate_domain_from_dt(rdev, &domain);
 	if (err)
 		return err;
+	data = kvzalloc(sizeof(*data), GFP_KERNEL);
+	if (!data)
+		return -ENOMEM;
+	if (of_reserved_mem_device_init_by_idx(rdev, rdev->of_node, 0))
+		dev_info(rdev, "no reserved DMA memory for FASTRPC\n");
 
 	err = fastrpc_init_privileged_gids(rdev, "qcom,fastrpc-gids", &data->gidlist);
 	if (err)
@@ -381,6 +389,8 @@ static int fastrpc_rpmsg_probe(struct rpmsg_device *rpdev)
 
 	kref_init(&data->refcount);
 	dev_set_drvdata(&rpdev->dev, data);
+	data->dev = rdev;
+	data->saved_dma_mask = rdev->dma_mask;
 	rdev->dma_mask = &data->dma_mask;
 	dma_set_mask_and_coherent(rdev, DMA_BIT_MASK(32));
 	INIT_LIST_HEAD(&data->users);
@@ -411,39 +421,46 @@ static int fastrpc_rpmsg_probe(struct rpmsg_device *rpdev)
 		data->cpuinfo_todsp = FASTRPC_CPUINFO_EARLY_WAKEUP;
 	}
 
-	/* Configure device nodes for DSP */
-	err = fastrpc_configure_device_nodes(data, rdev);
-		if (err)
-			goto fdev_error;
-
-	/* Configure service locators for DSP */
-	err = fastrpc_configure_service_locator(data);
-		if (err)
-			goto fdev_error;
-
-	/* Configure_wakeup_sources */
-	fastrpc_configure_wakeup_source(data);
-
-	/* Create default user for channel */
+	/* An RPMSG announcement can precede the SMMU supplier for ROOT_PD. */
 	err = fastrpc_channel_default_user_create(data);
+	if (err == -ENOSR) {
+		for_each_available_child_of_node_scoped(rdev->of_node, cb) {
+			u32 pd;
+
+			if (!of_property_read_u32(cb, "pd-type", &pd) && pd == ROOT_PD) {
+				err = -EPROBE_DEFER;
+				break;
+			}
+		}
+	}
 	if (err)
-		goto fdev_error;
+		goto populate_error;
+
+	err = fastrpc_configure_service_locator(data);
+	if (err)
+		goto populate_error;
+	err = fastrpc_configure_device_nodes(data, rdev);
+	if (err)
+		goto populate_error;
+	fastrpc_configure_wakeup_source(data);
 
 	/* Update domain status and global ctx */
 	domain->status = DSP_STATUS_UP;
 	domain->cctx = data;
+	smp_store_release(&data->rpmsg_ready, true);
 	dev_info(rdev, "Opened rpmsg channel for %s", domain->name);
 	return 0;
 
-fdev_error:
-	if (data->default_user)
-		fastrpc_channel_default_user_delete(data);
-
 populate_error:
-	if (data->fdevice)
-		misc_deregister(&data->fdevice->miscdev);
-
-	kvfree(data);
+	atomic_set(&data->teardown, 1);
+	fastrpc_remove_device_nodes(data);
+	fastrpc_release_service_locators(data);
+	of_platform_depopulate(rdev);
+	dev_set_drvdata(rdev, NULL);
+	rdev->dma_mask = data->saved_dma_mask;
+	of_reserved_mem_device_release(rdev);
+	kfree(data->gidlist.gids);
+	fastrpc_channel_ctx_put(data);
 	return err;
 }
 
@@ -462,7 +479,7 @@ static void fastrpc_rpmsg_remove(struct rpmsg_device *rpdev)
 	struct fastrpc_domain *domain = cctx->domain;
 	struct fastrpc_user *user, *n;
 	unsigned long flags;
-	int i = 0, err;
+	int err;
 	struct list_head active_users_list;
 
 	INIT_LIST_HEAD(&active_users_list);
@@ -515,10 +532,7 @@ static void fastrpc_rpmsg_remove(struct rpmsg_device *rpdev)
 		fastrpc_notify_users(cctx->default_user);
 	spin_unlock_irqrestore(&cctx->lock, flags);
 	fastrpc_remove_device_nodes(cctx);
-	for (i = 0; i < FASTRPC_MAX_SPD; i++) {
-		if (cctx->spd[i].pdrhandle)
-			pdr_handle_release(cctx->spd[i].pdrhandle);
-	}
+	fastrpc_release_service_locators(cctx);
 
 	spin_lock_irqsave(&cctx->lock, flags);
 	/*
@@ -557,6 +571,9 @@ static void fastrpc_rpmsg_remove(struct rpmsg_device *rpdev)
 	kfree(cctx->gidlist.gids);
 	of_platform_depopulate(&rpdev->dev);
 	fastrpc_mmap_remove_ssr(cctx);
+	dev_set_drvdata(&rpdev->dev, NULL);
+	rpdev->dev.dma_mask = cctx->saved_dma_mask;
+	of_reserved_mem_device_release(&rpdev->dev);
 	cctx->dev = NULL;
 	cctx->rpdev = NULL;
 	cctx->domain = NULL;
@@ -575,7 +592,7 @@ static int fastrpc_rpmsg_callback(struct rpmsg_device *rpdev, void *data,
 	is_glink_wakeup = qcom_glink_is_wakeup(true);
 #endif
 
-	return fastrpc_handle_rpc_response(cctx, data, len, is_glink_wakeup);
+	return cctx ? fastrpc_handle_rpc_response(cctx, data, len, is_glink_wakeup) : -ENODEV;
 }
 
 static const struct of_device_id fastrpc_rpmsg_of_match[] = {

@@ -18,6 +18,9 @@
  */
 
 #include "msm_drv.h"
+#if __has_include(<linux/firmware/qcom/camera-dmabuf.h>)
+#include <linux/firmware/qcom/camera-dmabuf.h>
+#endif
 #include "msm_gem.h"
 #include "msm_mmu.h"
 #include "msm_kms.h"
@@ -165,6 +168,26 @@ static int msm_gem_prime_get_vmid_flags(struct dma_buf *dma_buf, struct msm_kms 
 	kfree(vmid_list);
 	kfree(perms_list);
 	return ret;
+#elif defined(QCOM_CAMERA_DMABUF_NATIVE)
+	/* Keep the desktop load list usable before the optional camera provider. */
+	typeof(&qcom_camera_display_usage) usage = symbol_get(qcom_camera_display_usage);
+	int kind;
+
+	if (!usage)
+		return -EOPNOTSUPP;
+	kind = usage(dma_buf);
+	symbol_put(qcom_camera_display_usage);
+	if (kind < 0)
+		return kind;
+	if (kind == QCOM_CAM_DISPLAY_PREVIEW) {
+		vmid_flags->is_cam_preview = true;
+	} else if (kind == QCOM_CAM_DISPLAY_TRUSTED) {
+		vmid_flags->is_tvm = true;
+		*dma_map_attrs = DMA_ATTR_QTI_SMMU_PROXY_MAP;
+	} else {
+		return -EACCES;
+	}
+	return 0;
 #else
 	/* A foreign export requires the owning hypervisor's VM permission list. */
 	return -EOPNOTSUPP;
@@ -267,6 +290,19 @@ struct drm_gem_object *msm_gem_prime_import(struct drm_device *dev,
 		attach->dma_map_attrs |= DMA_ATTR_DELAYED_UNMAP;
 #endif
 
+#ifdef QCOM_CAMERA_DMABUF_NATIVE
+	if (vmid_flags.is_tvm || vmid_flags.is_cam_preview) {
+		struct msm_gem_prime_vmid_flags active = {};
+		unsigned long attrs = 0;
+
+		ret = msm_gem_prime_get_vmid_flags(dma_buf, kms, &active, &attrs);
+		if (ret || active.is_tvm != vmid_flags.is_tvm ||
+		    active.is_cam_preview != vmid_flags.is_cam_preview) {
+			ret = ret ?: -EAGAIN;
+			goto fail_detach;
+		}
+	}
+#endif
 	attach->dma_map_attrs |= dma_map_attrs;
 
 	/*

@@ -896,6 +896,8 @@ struct fastrpc_channel_ctx {
 	struct qcom_scm_vmperm vmperms[FASTRPC_MAX_VMIDS];
 #if !IS_ENABLED(CONFIG_QCOM_FASTRPC_TRUSTED)
 	struct rpmsg_device *rpdev;
+	bool rpmsg_ready;
+	u64 *saved_dma_mask;
 #else
 	struct frpc_transport_session_control session_control;
 #endif

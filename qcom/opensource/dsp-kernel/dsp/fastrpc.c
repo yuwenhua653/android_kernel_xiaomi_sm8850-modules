@@ -1030,6 +1030,7 @@ static void fastrpc_channel_ctx_free(struct kref *ref)
 	for (i = 0; i < FASTRPC_MAX_SESSIONS; i++)
 		for (j = 0; j < cctx->session[i].smmucount; j++)
 			mutex_destroy(&cctx->session[i].smmucb[j].map_mutex);
+	idr_destroy(&cctx->ctx_idr);
 	ida_destroy(&cctx->tgid_frpc_ida);
 	kvfree(cctx);
 }
@@ -4627,6 +4628,8 @@ static int fastrpc_user_obj_create(struct file *filp,
 	if (filp) {
 		fdevice = miscdev_to_fdevice(filp->private_data);
 		cctx = fdevice->cctx;
+		if (cctx->rpdev && !smp_load_acquire(&cctx->rpmsg_ready))
+			return -EAGAIN;
 	}
 
 	if (atomic_read(&cctx->teardown))
