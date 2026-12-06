@@ -7,8 +7,13 @@
 #define __SMCINVOKE_OBJECT_H
 
 #include <linux/types.h>
+#if IS_ENABLED(CONFIG_QCOM_CANOE_SMCINVOKE)
+#include <linux/firmware/qcom/camera_object.h>
+struct qtee_shm;
+#else
 #include <linux/firmware.h>
 #include <linux/qtee_shmbridge.h>
+#endif
 #include "smcinvoke.h"
 
 /*
@@ -115,8 +120,8 @@
 	((nObjectsIn) << 8)  |			\
 	((nObjectsOut) << 12)))
 
+#if !IS_ENABLED(CONFIG_QCOM_CANOE_SMCINVOKE)
 union ObjectArg;
-struct smcinvoke_cmd_req;
 
 typedef int32_t (*ObjectInvoke)(void *h,
 				uint32_t op,
@@ -143,6 +148,8 @@ union ObjectArg {
 	struct ObjectBufIn bi;
 	struct Object o;
 };
+
+#endif
 
 static inline int32_t Object_invoke(struct Object o, uint32_t op,
 				union ObjectArg *args, uint32_t k)

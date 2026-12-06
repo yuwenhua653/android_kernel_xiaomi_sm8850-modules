@@ -582,42 +582,38 @@ static int synx_handle_merge_n(struct synx_private_ioctl_arg *k_ioctl,
 			k_ioctl->size))
 		return -EFAULT;
 
-	if (merge_n_info.type == SYNX_MERGE_INDV_PARAMS) {
+	if (merge_n_info.type != SYNX_MERGE_INDV_PARAMS)
+		return -SYNX_INVALID;
 
-		if (merge_n_info.indv.num_objs >= SYNX_MAX_OBJS)
-			return -SYNX_INVALID;
+	if (merge_n_info.indv.num_objs >= SYNX_MAX_OBJS)
+		return -SYNX_INVALID;
 
-		h_synxs = kcalloc(merge_n_info.indv.num_objs,
-					sizeof(*h_synxs), GFP_KERNEL);
-		if (IS_ERR_OR_NULL(h_synxs)) {
-			dprintk(SYNX_ERR, "h_synxs allocation failed\n");
-			return -ENOMEM;
-		}
-
-		if (copy_from_user(h_synxs,
-			u64_to_user_ptr(merge_n_info.indv.synx_objs),
-			sizeof(u32) * merge_n_info.indv.num_objs)) {
-			kfree(h_synxs);
-			return -EFAULT;
-		}
-
-		params.type = SYNX_MERGE_INDV_PARAMS;
-		params.indv.num_objs = merge_n_info.indv.num_objs;
-		params.indv.h_synxs = h_synxs;
-		params.indv.flags = merge_n_info.indv.flags;
-		params.indv.h_merged_obj = &merge_n_info.indv.merged;
-		params.indv.security_key_hi = merge_n_info.indv.security_key_hi;
-		params.indv.security_key_lo = merge_n_info.indv.security_key_lo;
-
-		result = synx_merge_n(session, &params);
-		if (!result)
-			if (copy_to_user(u64_to_user_ptr(k_ioctl->ioctl_ptr),
-					&merge_n_info,
-					k_ioctl->size)) {
-				kfree(h_synxs);
-				return -EFAULT;
-		}
+	h_synxs = kcalloc(merge_n_info.indv.num_objs,
+				sizeof(*h_synxs), GFP_KERNEL);
+	if (IS_ERR_OR_NULL(h_synxs)) {
+		dprintk(SYNX_ERR, "h_synxs allocation failed\n");
+		return -ENOMEM;
 	}
+
+	if (copy_from_user(h_synxs,
+		u64_to_user_ptr(merge_n_info.indv.synx_objs),
+		sizeof(u32) * merge_n_info.indv.num_objs)) {
+		kfree(h_synxs);
+		return -EFAULT;
+	}
+
+	params.type = SYNX_MERGE_INDV_PARAMS;
+	params.indv.num_objs = merge_n_info.indv.num_objs;
+	params.indv.h_synxs = h_synxs;
+	params.indv.flags = merge_n_info.indv.flags;
+	params.indv.h_merged_obj = &merge_n_info.indv.merged;
+	params.indv.security_key_hi = merge_n_info.indv.security_key_hi;
+	params.indv.security_key_lo = merge_n_info.indv.security_key_lo;
+
+	result = synx_merge_n(session, &params);
+	if (!result && copy_to_user(u64_to_user_ptr(k_ioctl->ioctl_ptr),
+				    &merge_n_info, k_ioctl->size))
+		result = -EFAULT;
 
 	kfree(h_synxs);
 	return result;

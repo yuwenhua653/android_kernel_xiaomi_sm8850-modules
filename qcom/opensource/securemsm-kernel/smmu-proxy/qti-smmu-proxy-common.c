@@ -16,6 +16,7 @@ static dev_t smmu_proxy_dev_no;
 static struct class *smmu_proxy_class;
 static struct cdev smmu_proxy_char_dev;
 
+static DEFINE_MUTEX(csf_version_lock);
 static struct csf_version cached_csf_version;
 
 int smmu_proxy_get_csf_version(struct csf_version *csf_version)
@@ -24,16 +25,18 @@ int smmu_proxy_get_csf_version(struct csf_version *csf_version)
 	struct Object client_env = Object_NULL;
 	struct Object sc_object = Object_NULL;
 
-	/* Assumption is that cached_csf_version.arch_ver !=0 ==> other vals are set */
-	if (cached_csf_version.arch_ver != 0) {
-		csf_version->arch_ver = cached_csf_version.arch_ver;
-		csf_version->max_ver = cached_csf_version.max_ver;
-		csf_version->min_ver = cached_csf_version.min_ver;
+	struct csf_version version = {};
 
+	if (!csf_version)
+		return -EINVAL;
+	mutex_lock(&csf_version_lock);
+	if (cached_csf_version.arch_ver) {
+		*csf_version = cached_csf_version;
+		mutex_unlock(&csf_version_lock);
 		return 0;
 	}
 
-	ret = get_client_env_object(&client_env);
+	ret = trusted_camera_client_env(&client_env);
 	if (ret) {
 		pr_err("%s: Failed to get env object rc: %d\n", __func__,
 		       ret);
@@ -49,21 +52,17 @@ int smmu_proxy_get_csf_version(struct csf_version *csf_version)
 		goto cleanup;
 	}
 
-	ret = ITrustedCameraDriver_getVersion(sc_object, &csf_version->arch_ver,
-					      &csf_version->max_ver,
-					      &csf_version->min_ver);
-
-	/*
-	 * Once we set cached_csf_version.arch_ver, concurrent callers will get
-	 * the cached value.
-	 */
-	cached_csf_version.min_ver = csf_version->min_ver;
-	cached_csf_version.max_ver = csf_version->max_ver;
-	cached_csf_version.arch_ver = csf_version->arch_ver;
+	ret = ITrustedCameraDriver_getVersion(sc_object, &version.arch_ver,
+					      &version.max_ver, &version.min_ver);
+	if (!ret) {
+		cached_csf_version = version;
+		*csf_version = version;
+	}
 
 cleanup:
 	Object_ASSIGN_NULL(sc_object);
 	Object_ASSIGN_NULL(client_env);
+	mutex_unlock(&csf_version_lock);
 	return ret;
 }
 EXPORT_SYMBOL(smmu_proxy_get_csf_version);

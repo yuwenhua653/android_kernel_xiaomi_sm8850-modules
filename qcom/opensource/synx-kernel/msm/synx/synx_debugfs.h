@@ -142,4 +142,12 @@ struct dentry *synx_init_debugfs_dir(struct synx_device *dev);
  */
 void synx_remove_debugfs_dir(struct synx_device *dev);
 
+void populate_bound_rows(
+	struct synx_coredata *row, char *cur, char *end);
+
+void synx_test_fence_release(struct dma_fence *fence);
+
+void synx_dma_fence_callback(struct dma_fence *fence,
+	struct dma_fence_cb *cb);
+
 #endif /* __SYNX_DEBUGFS_H__ */

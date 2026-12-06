@@ -1397,7 +1397,7 @@ static int cam_cpas_handle_fd_port_config(uint32_t is_secure)
 		goto remove_default_vote;
 	}
 
-	rc = get_client_env_object(&client_env);
+	rc = trusted_camera_client_env(&client_env);
 	if (rc) {
 		CAM_ERR(CAM_CPAS, "Failed getting mink env object, rc: %d", rc);
 		rc = -EINVAL;
@@ -1531,12 +1531,17 @@ static int cam_cpas_get_scm_port_info(struct cam_cpas_cp_mapping_config_info *co
 	int rc = 0;
 	int i;
 
+	if (config->num_ports > ARRAY_SIZE(config->port_ids))
+		return -EINVAL;
+
 	switch (config->device_type) {
 	/* Add support for more devices as per the requirements */
 	case CAM_CPAS_HW_TYPE_IPE:
 		for (i = 0; i < config->num_ports; i++) {
 			/* Add support for more ports as per the requirements */
 			if (config->port_ids[i] == CAM_CPAS_IPE_OUTPUT_IMAGE_DISPLAY) {
+				if (port_info->num_ports > ARRAY_SIZE(port_info->port_id) - 2)
+					return -E2BIG;
 				port_info->port_id[port_info->num_ports++] = IPE_DISP_C;
 				port_info->port_id[port_info->num_ports++] = IPE_DISP_Y;
 			} else {
@@ -1602,7 +1607,7 @@ int cam_cpas_config_cp_mapping_ctrl(
 		}
 	}
 
-	rc = get_client_env_object(&client_env);
+	rc = trusted_camera_client_env(&client_env);
 	if (rc) {
 		CAM_ERR(CAM_CPAS, "Failed getting mink env object, rc: %d", rc);
 		rc = -EINVAL;

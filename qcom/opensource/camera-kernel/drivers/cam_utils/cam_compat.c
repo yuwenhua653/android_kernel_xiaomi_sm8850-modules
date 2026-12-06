@@ -404,7 +404,7 @@ int cam_csiphy_notify_secure_mode(struct csiphy_device *csiphy_dev,
 	ITCDriverSensorInfo params = {0};
 	struct cam_csiphy_secure_info *secure_info;
 
-	if (offset >= CSIPHY_MAX_INSTANCES_PER_PHY) {
+	if (offset < 0 || offset >= CSIPHY_MAX_INSTANCES_PER_PHY) {
 		CAM_ERR(CAM_CSIPHY, "Invalid CSIPHY offset");
 		return -EINVAL;
 	}
@@ -412,7 +412,7 @@ int cam_csiphy_notify_secure_mode(struct csiphy_device *csiphy_dev,
 #if !IS_ENABLED(CONFIG_QCOM_SI_CORE) && defined(CONFIG_SPECTRA_SECURE_SCM_API)
 	if (!is_shutdown) {
 #endif
-		rc = get_client_env_object(&client_env);
+		rc = trusted_camera_client_env(&client_env);
 		if (rc) {
 			CAM_ERR(CAM_CSIPHY, "Failed getting mink env object, rc: %d", rc);
 			return -EINVAL;
@@ -482,7 +482,7 @@ int cam_csiphy_notify_secure_mode(struct csiphy_device *csiphy_dev,
 	int rc = 0;
 
 #ifdef CONFIG_SPECTRA_SECURE_SCM_API
-	if (offset >= CSIPHY_MAX_INSTANCES_PER_PHY) {
+	if (offset < 0 || offset >= CSIPHY_MAX_INSTANCES_PER_PHY) {
 		CAM_ERR(CAM_CSIPHY, "Invalid CSIPHY offset");
 		rc = -EINVAL;
 	} else if (qcom_scm_camera_protect_phy_lanes(protect,
@@ -509,7 +509,7 @@ int cam_csiphy_notify_secure_mode(struct csiphy_device *csiphy_dev,
 			.csiphy_cpas_cp_reg_mask,
 	};
 
-	if (offset >= CSIPHY_MAX_INSTANCES_PER_PHY) {
+	if (offset < 0 || offset >= CSIPHY_MAX_INSTANCES_PER_PHY) {
 		CAM_ERR(CAM_CSIPHY, "Invalid CSIPHY offset");
 		rc = -EINVAL;
 	} else if (scm_call2(SCM_SIP_FNID(0x18, 0x7), &description)) {

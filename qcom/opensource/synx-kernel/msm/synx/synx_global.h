@@ -437,4 +437,6 @@ int synx_global_recover_index(enum synx_core_id core_id, bool global_unlock,
  */
 int synx_global_recover_interop(enum synx_core_id core_id,
 	struct synx_hwfence_interops *hwfence_shared_ops);
+u32 synx_global_get_parents_num(u32 idx);
+
 #endif /* __SYNX_SHARED_MEM_H__ */
