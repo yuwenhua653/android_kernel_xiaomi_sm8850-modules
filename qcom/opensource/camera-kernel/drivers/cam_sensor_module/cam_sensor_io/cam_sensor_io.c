@@ -249,6 +249,7 @@ int32_t camera_io_init(struct camera_io_master *io_master_info)
 						io_master_info->qup_client->i3c_wait_for_hotjoin);
 					rc = pm_runtime_get_sync(parent_dev);
 					if (rc < 0) {
+						pm_runtime_put_noidle(parent_dev);
 						CAM_WARN(CAM_SENSOR_IO,
 							"Fail I3C getsync rc: %d for parent: %s",
 							rc,	dev_name(parent_dev));
@@ -266,19 +267,22 @@ int32_t camera_io_init(struct camera_io_master *io_master_info)
 				}
 			}
 		}
-		return 0;
+		return rc < 0 ? rc : 0;
 	case I2C_MASTER:
 		if ((io_master_info->qup_client != NULL) &&
 			(io_master_info->qup_client->i2c_client != NULL) &&
 			(io_master_info->qup_client->i2c_client->adapter != NULL) &&
 			(io_master_info->qup_client->pm_ctrl_client_enable)) {
+			struct device *parent_dev =
+				io_master_info->qup_client->i2c_client->adapter->dev.parent;
+
 			CAM_DBG(CAM_SENSOR_IO, "%s:%d: %s: I2C_MASTER: Calling get_sync",
 				__func__, __LINE__, io_master_info->sensor_name);
-			rc = pm_runtime_get_sync(
-				io_master_info->qup_client->i2c_client->adapter->dev.parent);
+			rc = pm_runtime_get_sync(parent_dev);
 			if (rc < 0) {
+				pm_runtime_put_noidle(parent_dev);
 				CAM_ERR(CAM_SENSOR_IO, "Failed to get sync rc: %d", rc);
-				return -EINVAL;
+				return rc;
 			}
 		}
 		return 0;

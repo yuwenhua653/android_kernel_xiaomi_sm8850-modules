@@ -1051,10 +1051,6 @@ int cam_register_subdev(struct cam_subdev *csd)
 	sd->entity.pads = NULL;
 	sd->entity.function = csd->ent_function;
 
-	list_add(&csd->list, &cam_req_mgr_ordered_sd_list);
-	list_sort(NULL, &cam_req_mgr_ordered_sd_list,
-		cam_req_mgr_ordered_list_cmp);
-
 	rc = v4l2_device_register_subdev(g_dev.v4l2_dev, sd);
 	if (rc) {
 		CAM_ERR(CAM_CRM, "register subdev failed");
@@ -1065,6 +1061,7 @@ int cam_register_subdev(struct cam_subdev *csd)
 	if (rc) {
 		CAM_ERR(CAM_CRM, "Failed to register subdev node: %s, rc: %d",
 			sd->name, rc);
+		v4l2_device_unregister_subdev(sd);
 		goto reg_fail;
 	}
 
@@ -1073,7 +1070,12 @@ int cam_register_subdev(struct cam_subdev *csd)
 		CAM_DBG(CAM_CRM, "created node :%s", sd->entity.name);
 	}
 
+	cam_req_mgr_rwsem_write_op(CAM_SUBDEV_LOCK);
+	list_add(&csd->list, &cam_req_mgr_ordered_sd_list);
+	list_sort(NULL, &cam_req_mgr_ordered_sd_list,
+		cam_req_mgr_ordered_list_cmp);
 	g_dev.count++;
+	cam_req_mgr_rwsem_write_op(CAM_SUBDEV_UNLOCK);
 
 reg_fail:
 	mutex_unlock(&g_dev.dev_lock);
@@ -1089,8 +1091,13 @@ int cam_unregister_subdev(struct cam_subdev *csd)
 	}
 
 	mutex_lock(&g_dev.dev_lock);
-	v4l2_device_unregister_subdev(&csd->sd);
-	g_dev.count--;
+	if (csd->sd.v4l2_dev == g_dev.v4l2_dev) {
+		cam_req_mgr_rwsem_write_op(CAM_SUBDEV_LOCK);
+		list_del_init(&csd->list);
+		g_dev.count--;
+		cam_req_mgr_rwsem_write_op(CAM_SUBDEV_UNLOCK);
+		v4l2_device_unregister_subdev(&csd->sd);
+	}
 	mutex_unlock(&g_dev.dev_lock);
 
 	return 0;
@@ -1177,7 +1184,7 @@ static int cam_req_mgr_component_master_bind(struct device *dev)
 		CAM_ERR(CAM_CRM,
 			"Error in populate io resource in rm rc: %d, Camera initialization failed!",
 			rc);
-		goto req_mgr_device_deinit;
+		goto unbind_components;
 	}
 
 	rc = cam_vmrm_register_gh_callback();
@@ -1185,14 +1192,14 @@ static int cam_req_mgr_component_master_bind(struct device *dev)
 		CAM_ERR(CAM_CRM,
 			"Error in register gh callback in rm rc: %d, Camera initialization failed!",
 			rc);
-		goto req_mgr_device_deinit;
+		goto unbind_components;
 	}
 
 	rc = sysfs_create_file(&dev->kobj, &camera_debug_sysfs_attr.attr);
 	if (rc < 0) {
 		CAM_ERR(CAM_CPAS,
 			"Failed to create debug attribute, rc=%d\n", rc);
-		goto req_mgr_device_deinit;
+		goto unregister_vm_callback;
 	}
 
 	/* Set up debugfs and worker for thread property update */
@@ -1206,6 +1213,10 @@ static int cam_req_mgr_component_master_bind(struct device *dev)
 
 sysfs_remove:
 	sysfs_remove_file(&dev->kobj, &camera_debug_sysfs_attr.attr);
+unregister_vm_callback:
+	cam_vmrm_unregister_gh_callback();
+unbind_components:
+	component_unbind_all(dev, NULL);
 req_mgr_device_deinit:
 	cam_req_mgr_destroy_timer_slab();
 	cam_req_mgr_core_device_deinit();

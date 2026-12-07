@@ -231,8 +231,10 @@ static int cam_eeprom_i2c_component_bind(struct device *dev,
 	}
 
 	soc_private = CAM_MEM_ZALLOC(sizeof(*soc_private), GFP_KERNEL);
-	if (!soc_private)
+	if (!soc_private) {
+		rc = -ENOMEM;
 		goto ectrl_qup_free;
+	}
 
 	e_ctrl->soc_info.soc_private = soc_private;
 
@@ -287,7 +289,10 @@ static int cam_eeprom_i2c_component_bind(struct device *dev,
 
 	return rc;
 free_soc:
-	CAM_MEM_FREE(soc_private);
+	of_node_put(np);
+	i2c_set_clientdata(client, NULL);
+	/* The parser may already have released the private data and QUP client. */
+	CAM_MEM_FREE(e_ctrl->soc_info.soc_private);
 ectrl_qup_free:
 	CAM_MEM_FREE(e_ctrl->io_master_info.qup_client);
 ectrl_free:
@@ -334,6 +339,7 @@ static void cam_eeprom_i2c_component_unbind(struct device *dev,
 	cam_unregister_subdev(&(e_ctrl->v4l2_dev_str));
 	cam_sensor_util_release_resources(&(e_ctrl->io_master_info), soc_info);
 	v4l2_set_subdevdata(&e_ctrl->v4l2_dev_str.sd, NULL);
+	i2c_set_clientdata(client, NULL);
 	CAM_MEM_FREE(e_ctrl);
 }
 
@@ -443,8 +449,10 @@ static int cam_eeprom_spi_setup(struct spi_device *spi)
 	}
 
 	eb_info = CAM_MEM_ZALLOC(sizeof(*eb_info), GFP_KERNEL);
-	if (!eb_info)
+	if (!eb_info) {
+		rc = -ENOMEM;
 		goto spi_free;
+	}
 	e_ctrl->soc_info.soc_private = eb_info;
 
 	e_ctrl->eeprom_device_type = MSM_CAMERA_SPI_DEVICE;
@@ -586,7 +594,7 @@ static int cam_eeprom_component_bind(struct device *dev,
 
 	return rc;
 free_soc:
-	CAM_MEM_FREE(soc_private);
+	CAM_MEM_FREE(e_ctrl->soc_info.soc_private);
 free_cci_client:
 	CAM_MEM_FREE(e_ctrl->io_master_info.cci_client);
 free_e_ctrl:

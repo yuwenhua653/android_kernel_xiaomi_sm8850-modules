@@ -447,6 +447,8 @@ free_perframe:
 unreg_subdev:
 	cam_unregister_subdev(&(s_ctrl->v4l2_dev_str));
 free_qup:
+	of_node_put(np);
+	i2c_set_clientdata(client, NULL);
 	CAM_MEM_FREE(s_ctrl->io_master_info.qup_client);
 free_s_ctrl:
 	CAM_MEM_FREE(s_ctrl);
@@ -484,6 +486,7 @@ static void cam_sensor_i2c_component_unbind(struct device *dev,
 	CAM_MEM_FREE(s_ctrl->i2c_data.bubble_update);
 	v4l2_set_subdevdata(&(s_ctrl->v4l2_dev_str.sd), NULL);
 	mutex_destroy(&(s_ctrl->cam_sensor_mutex));
+	i2c_set_clientdata(client, NULL);
 	CAM_MEM_FREE(s_ctrl);
 }
 

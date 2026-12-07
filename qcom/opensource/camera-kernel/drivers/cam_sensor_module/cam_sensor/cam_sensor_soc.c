@@ -154,8 +154,8 @@ int32_t cam_sensor_parse_dt(struct cam_sensor_ctrl_t *s_ctrl)
 	rc = cam_sensor_util_parse_and_request_resources(&(s_ctrl->io_master_info),
 		soc_info);
 	if (rc < 0) {
-		CAM_ERR(CAM_EEPROM, "Failed in parse_and_request_resources rc : %d", rc);
-		return rc;
+		CAM_ERR(CAM_SENSOR, "Failed in parse_and_request_resources rc : %d", rc);
+		goto release_resources;
 	}
 
 	CAM_INFO(CAM_SENSOR,

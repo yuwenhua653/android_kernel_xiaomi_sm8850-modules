@@ -2789,14 +2789,15 @@ int cam_sensor_util_power_down(struct cam_sensor_power_ctrl_t *ctrl,
 void cam_sensor_utils_parse_pm_ctrl_flag(struct device_node *of_node,
 	struct camera_io_master *io_master_info)
 {
-	struct device_node *of_parent = of_get_next_parent(of_node);
+	struct device_node *parent;
 
-	if ((of_parent != NULL) &&
-		(io_master_info != NULL) &&
-		(io_master_info->qup_client != NULL)) {
-		io_master_info->qup_client->pm_ctrl_client_enable =
-			of_property_read_bool(of_parent, "qcom,pm-ctrl-client");
-	}
+	if (!io_master_info || !io_master_info->qup_client)
+		return;
+
+	parent = of_get_parent(of_node);
+	io_master_info->qup_client->pm_ctrl_client_enable =
+		of_property_read_bool(parent, "qcom,pm-ctrl-client");
+	of_node_put(parent);
 }
 
 int cam_sensor_util_parse_and_request_resources(struct camera_io_master *io_master_info,
@@ -2838,7 +2839,6 @@ int cam_sensor_util_parse_and_request_resources(struct camera_io_master *io_mast
 	if (io_master_info->master_type == CCI_MASTER) {
 		cci_i2c_master = &io_master_info->cci_client->cci_i2c_master;
 		cci_num = (u32 *)(&io_master_info->cci_client->cci_device);
-		of_parent = of_get_parent(of_node);
 
 		rc = of_property_read_u32(of_node, "cci-master",
 			cci_i2c_master);
@@ -2850,9 +2850,11 @@ int cam_sensor_util_parse_and_request_resources(struct camera_io_master *io_mast
 		CAM_DBG(CAM_SENSOR_UTIL, "cci-master is %d for %s", *cci_i2c_master,
 			io_master_info->sensor_name);
 
+		of_parent = of_get_parent(of_node);
 		if (of_property_read_u32(of_parent, "cell-index", cci_num) < 0)
 			/* Set default master 0 */
 			*cci_num = CCI_DEVICE_0;
+		of_node_put(of_parent);
 
 		CAM_DBG(CAM_SENSOR_UTIL, "cci-index is %d for %s", *cci_num,
 			io_master_info->sensor_name);
@@ -2863,7 +2865,7 @@ int cam_sensor_util_parse_and_request_resources(struct camera_io_master *io_mast
 		soc_info->clk[i] = devm_clk_get(soc_info->dev,
 			soc_info->clk_name[i]);
 		if (IS_ERR_OR_NULL(soc_info->clk[i])) {
-			rc = PTR_ERR(soc_info->rgltr[i]);
+			rc = PTR_ERR(soc_info->clk[i]);
 			rc = rc ? rc : -EINVAL;
 			CAM_ERR(CAM_SENSOR_UTIL, "get failed for %s",
 				soc_info->clk_name[i]);
