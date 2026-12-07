@@ -27,11 +27,6 @@
 
 #define LPASS_BT_SWR_CHILD_DEVICES_MAX 1
 
-/* Hold instance to soundwire platform device */
-struct lpass_bt_swr_ctrl_data {
-	struct platform_device *lpass_bt_swr_pdev;
-};
-
 struct lpass_bt_swr_ctrl_platform_data {
 	void *handle; /* holds parent private data */
 	int (*read)(void *handle, int reg);
@@ -53,6 +48,7 @@ struct lpass_bt_swr_priv {
 	struct mutex ssr_lock;
 	bool dev_up;
 	bool initial_boot;
+	bool mclk_enabled;
 
 	struct clk *lpass_core_hw_vote;
 	struct clk *lpass_audio_hw_vote;
@@ -62,7 +58,6 @@ struct lpass_bt_swr_priv {
 	struct clk *clk_handle;
 	struct clk *clk_handle_2x;
 
-	struct lpass_bt_swr_ctrl_data *swr_ctrl_data;
 	struct lpass_bt_swr_ctrl_platform_data swr_plat_data;
 	struct work_struct lpass_bt_swr_add_child_devices_work;
 	struct platform_device *pdev_child_devices
@@ -79,16 +74,12 @@ struct lpass_bt_swr_priv {
 	struct device *clk_dev;
 };
 
-static struct lpass_bt_swr_priv *lpass_bt_priv;
-
 static void lpass_bt_swr_add_child_devices(struct work_struct *work)
 {
 	struct lpass_bt_swr_priv *priv;
 	struct platform_device *pdev;
 	struct device_node *node;
-	struct lpass_bt_swr_ctrl_data *swr_ctrl_data = NULL, *temp;
 	int ret;
-	u16 count = 0, ctrl_num = 0;
 	struct lpass_bt_swr_ctrl_platform_data *platdata;
 	char plat_dev_name[LPASS_BT_SWR_STRING_LEN];
 
@@ -116,41 +107,27 @@ static void lpass_bt_swr_add_child_devices(struct work_struct *work)
 		else
 			continue;
 
+		if (priv->child_count >= LPASS_BT_SWR_CHILD_DEVICES_MAX) {
+			dev_err(priv->dev, "unexpected extra BT SoundWire controller\n");
+			of_node_put(node);
+			return;
+		}
 		pdev = platform_device_alloc(plat_dev_name, -1);
 		if (!pdev) {
 			dev_err(priv->dev, "%s: pdev memory alloc failed\n",
 				__func__);
-			ret = -ENOMEM;
+			of_node_put(node);
 			return;
 		}
 		pdev->dev.parent = priv->dev;
-		pdev->dev.of_node = node;
+		pdev->dev.of_node = of_node_get(node);
 
 		ret = platform_device_add_data(pdev, platdata,
 					       sizeof(*platdata));
 		if (ret) {
-			dev_err(&pdev->dev,
-				"%s: cannot add plat data ctrl:%d\n",
-				__func__, ctrl_num);
+			dev_err(&pdev->dev, "%s: cannot add controller data\n", __func__);
 			goto fail_pdev_add;
 		}
-
-		temp = krealloc(swr_ctrl_data,
-				(ctrl_num + 1) * sizeof(
-				struct lpass_bt_swr_ctrl_data),
-				GFP_KERNEL);
-		if (!temp) {
-			dev_err(&pdev->dev, "out of memory\n");
-			ret = -ENOMEM;
-			goto fail_pdev_add;
-		}
-		swr_ctrl_data = temp;
-		swr_ctrl_data[ctrl_num].lpass_bt_swr_pdev = pdev;
-		ctrl_num++;
-
-		dev_dbg(&pdev->dev, "%s: Adding soundwire ctrl device(s)\n",
-			__func__);
-		priv->swr_ctrl_data = swr_ctrl_data;
 
 		ret = platform_device_add(pdev);
 		if (ret) {
@@ -160,17 +137,13 @@ static void lpass_bt_swr_add_child_devices(struct work_struct *work)
 			goto fail_pdev_add;
 		}
 
-		if (priv->child_count < LPASS_BT_SWR_CHILD_DEVICES_MAX)
-			priv->pdev_child_devices[
-					priv->child_count++] = pdev;
-		else
-			return;
+		WRITE_ONCE(priv->pdev_child_devices[priv->child_count++], pdev);
 	}
 
 	return;
 fail_pdev_add:
-	for (count = 0; count < priv->child_count; count++)
-		platform_device_put(priv->pdev_child_devices[count]);
+	platform_device_put(pdev);
+	of_node_put(node);
 }
 
 
@@ -179,7 +152,7 @@ static bool lpass_bt_swr_check_core_votes(struct lpass_bt_swr_priv *priv)
 	bool ret = true;
 
 	mutex_lock(&priv->vote_lock);
-	if (!priv->dev_up ||
+	if (!READ_ONCE(priv->dev_up) ||
 		(priv->lpass_core_hw_vote && !priv->core_hw_vote_count) ||
 		(priv->lpass_audio_hw_vote && !priv->core_audio_vote_count))
 		ret = false;
@@ -198,20 +171,24 @@ static int lpass_bt_swr_core_vote(void *handle, bool enable)
 		return -EINVAL;
 	}
 
-	if (!priv->dev_up && enable) {
+	if (!READ_ONCE(priv->dev_up) && enable) {
 		pr_err("%s: adsp is not up\n", __func__);
 		return -EINVAL;
 	}
 
 	if (enable) {
-		pm_runtime_get_sync(priv->dev);
-		if (lpass_bt_swr_check_core_votes(priv))
-			rc = 0;
-		else
-			rc = -ENOTSYNC;
+		rc = pm_runtime_resume_and_get(priv->dev);
+		if (rc < 0)
+			return rc;
+		if (!lpass_bt_swr_check_core_votes(priv)) {
+			pm_runtime_mark_last_busy(priv->dev);
+			pm_runtime_put_autosuspend(priv->dev);
+			return -ENOTSYNC;
+		}
+		rc = 0;
 	} else {
-		pm_runtime_put_autosuspend(priv->dev);
 		pm_runtime_mark_last_busy(priv->dev);
+		pm_runtime_put_autosuspend(priv->dev);
 	}
 	return rc;
 }
@@ -224,6 +201,8 @@ static int lpass_bt_swr_mclk_enable(
 
 	dev_dbg(priv->dev, "%s: mclk_enable = %u\n",
 		__func__, mclk_enable);
+	if (priv->mclk_enabled == mclk_enable)
+		return 0;
 
 	if (mclk_enable) {
 		ret = clk_prepare_enable(priv->clk_handle);
@@ -241,10 +220,13 @@ static int lpass_bt_swr_mclk_enable(
 				clk_disable_unprepare(priv->clk_handle);
 			}
 		}
+		if (!ret)
+			priv->mclk_enabled = true;
 	} else {
-		clk_disable_unprepare(priv->clk_handle);
 		if (priv->clk_handle_2x)
 			clk_disable_unprepare(priv->clk_handle_2x);
+		clk_disable_unprepare(priv->clk_handle);
+		priv->mclk_enabled = false;
 	}
 
 error:
@@ -256,12 +238,26 @@ static int lpass_bt_swrm_clock(void *handle, bool enable)
 	struct lpass_bt_swr_priv *priv = (struct lpass_bt_swr_priv *) handle;
 	int ret = 0;
 
+	if (!priv)
+		return -EINVAL;
 	mutex_lock(&priv->swr_clk_lock);
 
 	dev_dbg(priv->dev, "%s: swrm clock %s\n",
 		__func__, (enable ? "enable" : "disable"));
 	if (enable) {
-		pm_runtime_get_sync(priv->dev);
+		if (!READ_ONCE(priv->dev_up)) {
+			ret = -EHOSTDOWN;
+			goto exit;
+		}
+		ret = pm_runtime_resume_and_get(priv->dev);
+		if (ret < 0)
+			goto exit;
+		if (!lpass_bt_swr_check_core_votes(priv)) {
+			pm_runtime_mark_last_busy(priv->dev);
+			pm_runtime_put_autosuspend(priv->dev);
+			ret = -ENOTSYNC;
+			goto exit;
+		}
 		if (priv->swr_clk_users == 0) {
 			ret = msm_cdc_pinctrl_select_active_state(
 						priv->bt_swr_gpio_p);
@@ -318,34 +314,38 @@ exit:
 static void lpass_bt_swr_ssr_disable(struct device *dev, void *data)
 {
 	struct lpass_bt_swr_priv *priv = data;
+	struct platform_device *child;
 
-	if (!priv->dev_up) {
+	if (!READ_ONCE(priv->dev_up)) {
 		dev_err_ratelimited(priv->dev,
 				    "%s: already disabled\n", __func__);
 		return;
 	}
 
 	mutex_lock(&priv->ssr_lock);
-	priv->dev_up = false;
+	WRITE_ONCE(priv->dev_up, false);
 	mutex_unlock(&priv->ssr_lock);
 
-	swrm_wcd_notify(priv->swr_ctrl_data->lpass_bt_swr_pdev,
-				 SWR_DEVICE_SSR_DOWN, NULL);
+	child = READ_ONCE(priv->pdev_child_devices[0]);
+	if (child && platform_get_drvdata(child))
+		swrm_wcd_notify(child, SWR_DEVICE_SSR_DOWN, NULL);
 
 }
 
 static int lpass_bt_swr_ssr_enable(struct device *dev, void *data)
 {
 	struct lpass_bt_swr_priv *priv = data;
-	int ret;
+	struct platform_device *child;
+	int ret = 0;
 
 	if (priv->initial_boot) {
 		priv->initial_boot = false;
+		WRITE_ONCE(priv->dev_up, true);
 		return 0;
 	}
 
 	mutex_lock(&priv->ssr_lock);
-	priv->dev_up = true;
+	WRITE_ONCE(priv->dev_up, true);
 	mutex_unlock(&priv->ssr_lock);
 
 	mutex_lock(&priv->swr_clk_lock);
@@ -357,33 +357,46 @@ static int lpass_bt_swr_ssr_enable(struct device *dev, void *data)
 		lpass_bt_swr_mclk_enable(priv, false);
 		ret = msm_cdc_pinctrl_select_sleep_state(
 					priv->bt_swr_gpio_p);
-		if (ret < 0) {
-			dev_err_ratelimited(priv->dev,
-				"%s: bt swr pinctrl disable failed\n",
-				__func__);
-		}
-
-		lpass_bt_swr_mclk_enable(priv, true);
+		if (ret < 0)
+			goto out_unlock;
+		ret = lpass_bt_swr_mclk_enable(priv, true);
+		if (ret < 0)
+			goto out_unlock;
 		ret = msm_cdc_pinctrl_select_active_state(
 					priv->bt_swr_gpio_p);
-		if (ret < 0) {
-			dev_err_ratelimited(priv->dev,
-				"%s: bt swr pinctrl enable failed\n",
-				__func__);
-		}
+		if (ret < 0)
+			lpass_bt_swr_mclk_enable(priv, false);
 	}
+out_unlock:
 	mutex_unlock(&priv->swr_clk_lock);
-
-	swrm_wcd_notify(priv->swr_ctrl_data->lpass_bt_swr_pdev,
-				 SWR_DEVICE_SSR_UP, NULL);
-
-	return 0;
+	if (ret)
+		goto failed;
+	child = READ_ONCE(priv->pdev_child_devices[0]);
+	if (child && platform_get_drvdata(child))
+		ret = swrm_wcd_notify(child, SWR_DEVICE_SSR_UP, NULL);
+	if (!ret)
+		return 0;
+failed:
+	WRITE_ONCE(priv->dev_up, false);
+	return ret;
 }
 
 static const struct snd_event_ops lpass_bt_swr_ssr_ops = {
 	.enable = lpass_bt_swr_ssr_enable,
 	.disable = lpass_bt_swr_ssr_disable,
 };
+
+static void lpass_bt_swr_put_node(void *node)
+{
+	of_node_put(node);
+}
+
+static struct clk *lpass_bt_swr_get_clk(struct device *dev, const char *name)
+{
+	if (of_property_match_string(dev->of_node, "clock-names", name) >= 0)
+		return devm_clk_get(dev, name);
+	return devm_clk_get_optional(dev, name);
+}
 
 static int lpass_bt_swr_probe(struct platform_device *pdev)
 {
@@ -417,31 +430,31 @@ static int lpass_bt_swr_probe(struct platform_device *pdev)
 			__func__);
 		return -EINVAL;
 	}
-	if (msm_cdc_pinctrl_get_state(priv->bt_swr_gpio_p) < 0) {
-		dev_info(&pdev->dev, "%s: failed to get swr pin state\n",
-			__func__);
-		return -EPROBE_DEFER;
-	}
+	ret = devm_add_action_or_reset(&pdev->dev, lpass_bt_swr_put_node,
+				     priv->bt_swr_gpio_p);
+	if (ret)
+		return ret;
+	ret = msm_cdc_pinctrl_get_state(priv->bt_swr_gpio_p);
+	if (ret < 0)
+		return dev_err_probe(&pdev->dev, ret, "BT SoundWire pinctrl\n");
 
 	/* Register LPASS core hw vote */
-	lpass_core_hw_vote = devm_clk_get(&pdev->dev, "lpass_core_hw_vote");
+	lpass_core_hw_vote = lpass_bt_swr_get_clk(&pdev->dev, "lpass_core_hw_vote");
 	if (IS_ERR(lpass_core_hw_vote)) {
 		ret = PTR_ERR(lpass_core_hw_vote);
 		dev_dbg(&pdev->dev, "%s: clk get %s failed %d\n",
 			__func__, "lpass_core_hw_vote", ret);
-		lpass_core_hw_vote = NULL;
-		ret = 0;
+		return ret;
 	}
 	priv->lpass_core_hw_vote = lpass_core_hw_vote;
 
 	/* Register LPASS audio hw vote */
-	lpass_audio_hw_vote = devm_clk_get(&pdev->dev, "lpass_audio_hw_vote");
+	lpass_audio_hw_vote = lpass_bt_swr_get_clk(&pdev->dev, "lpass_audio_hw_vote");
 	if (IS_ERR(lpass_audio_hw_vote)) {
 		ret = PTR_ERR(lpass_audio_hw_vote);
 		dev_dbg(&pdev->dev, "%s: clk get %s failed %d\n",
 			__func__, "lpass_audio_hw_vote", ret);
-		lpass_audio_hw_vote = NULL;
-		ret = 0;
+		return ret;
 	}
 	priv->lpass_audio_hw_vote = lpass_audio_hw_vote;
 
@@ -451,18 +464,17 @@ static int lpass_bt_swr_probe(struct platform_device *pdev)
 		ret = PTR_ERR(bt_swr_clk);
 		dev_err(&pdev->dev, "%s: clk get %s failed %d\n",
 			__func__, "bt_swr_clk", ret);
-		return -EINVAL;
+		return ret;
 	}
 	priv->clk_handle = bt_swr_clk;
 
 	/* Register bt swr 2x clk vote */
-	bt_swr_2x_clk = devm_clk_get(&pdev->dev, "bt_swr_mclk_clk_2x");
+	bt_swr_2x_clk = lpass_bt_swr_get_clk(&pdev->dev, "bt_swr_mclk_clk_2x");
 	if (IS_ERR(bt_swr_2x_clk)) {
 		ret = PTR_ERR(bt_swr_2x_clk);
 		dev_dbg(&pdev->dev, "%s: clk get %s failed %d\n",
 			__func__, "bt_swr_2x_clk", ret);
-		bt_swr_2x_clk = NULL;
-		ret = 0;
+		return ret;
 	}
 	priv->clk_handle_2x = bt_swr_2x_clk;
 
@@ -478,29 +490,29 @@ static int lpass_bt_swr_probe(struct platform_device *pdev)
 	priv->swr_plat_data.core_vote = lpass_bt_swr_core_vote;
 	priv->swr_plat_data.handle_irq = NULL;
 
-	lpass_bt_priv = priv;
-
 	pm_runtime_set_autosuspend_delay(&pdev->dev, LPASS_BT_SWR_AUTO_SUSPEND_DELAY);
 	pm_runtime_use_autosuspend(&pdev->dev);
 	pm_runtime_set_suspended(&pdev->dev);
 	pm_suspend_ignore_children(&pdev->dev, true);
 	pm_runtime_enable(&pdev->dev);
 
-	/* call scheduler to add child devices. */
-	schedule_work(&priv->lpass_bt_swr_add_child_devices_work);
-
 	priv->initial_boot = true;
 	ret = snd_event_client_register(priv->dev, &lpass_bt_swr_ssr_ops, priv);
-	if (!ret) {
-		snd_event_notify(priv->dev, SND_EVENT_UP);
-		dev_err(&pdev->dev, "%s: Registered SSR ops\n", __func__);
-	} else {
-		dev_err(&pdev->dev,
-			"%s: Registration with SND event FWK failed ret = %d\n",
-			__func__, ret);
+	if (ret)
+		goto err_pm;
+	ret = snd_event_notify(priv->dev, SND_EVENT_UP);
+	if (ret) {
+		snd_event_client_deregister(priv->dev);
+		goto err_pm;
 	}
+	/* Do not publish a child until the parent has all real suppliers. */
+	schedule_work(&priv->lpass_bt_swr_add_child_devices_work);
 
 	return 0;
+err_pm:
+	pm_runtime_disable(&pdev->dev);
+	pm_runtime_dont_use_autosuspend(&pdev->dev);
+	return dev_err_probe(&pdev->dev, ret, "register BT SoundWire SSR client\n");
 }
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 10, 0)
@@ -517,9 +529,22 @@ static int lpass_bt_swr_remove(struct platform_device *pdev)
 		goto exit;
 	}
 
+	cancel_work_sync(&priv->lpass_bt_swr_add_child_devices_work);
+	snd_event_client_deregister(priv->dev);
+	while (priv->child_count)
+		platform_device_unregister(priv->pdev_child_devices[--priv->child_count]);
+	pm_runtime_barrier(&pdev->dev);
 	pm_runtime_disable(&pdev->dev);
+	if (priv->swr_clk_users > 0) {
+		lpass_bt_swr_mclk_enable(priv, false);
+		msm_cdc_pinctrl_select_sleep_state(priv->bt_swr_gpio_p);
+	}
+	if (priv->core_audio_vote_count > 0)
+		digital_cdc_rsc_mgr_hw_vote_disable(priv->lpass_audio_hw_vote, priv->dev);
+	if (priv->core_hw_vote_count > 0)
+		digital_cdc_rsc_mgr_hw_vote_disable(priv->lpass_core_hw_vote, priv->dev);
 	pm_runtime_set_suspended(&pdev->dev);
-	of_platform_depopulate(&pdev->dev);
+	pm_runtime_dont_use_autosuspend(&pdev->dev);
 	mutex_destroy(&priv->vote_lock);
 	mutex_destroy(&priv->swr_clk_lock);
 	mutex_destroy(&priv->ssr_lock);
@@ -537,9 +562,14 @@ static int lpass_bt_swr_runtime_resume(struct device *dev)
 	struct platform_device *pdev = to_platform_device(dev);
 	struct lpass_bt_swr_priv *priv = platform_get_drvdata(pdev);
 	int ret = 0;
+	bool core_acquired = false;
 
 	dev_dbg(dev, "%s, enter\n", __func__);
 	mutex_lock(&priv->vote_lock);
+	if (!READ_ONCE(priv->dev_up)) {
+		ret = -EHOSTDOWN;
+		goto done;
+	}
 	if (priv->lpass_core_hw_vote == NULL) {
 		dev_dbg(dev, "%s: Invalid lpass core hw node\n", __func__);
 		goto audio_vote;
@@ -550,8 +580,9 @@ static int lpass_bt_swr_runtime_resume(struct device *dev)
 		if (ret < 0) {
 			dev_err_ratelimited(dev, "%s:lpass core hw enable failed\n",
 				__func__);
-			goto audio_vote;
+			goto done;
 		}
+		core_acquired = true;
 	}
 	priv->core_hw_vote_count++;
 
@@ -566,6 +597,9 @@ audio_vote:
 		if (ret < 0) {
 			dev_err_ratelimited(dev, "%s:lpass audio hw enable failed\n",
 				__func__);
+			if (priv->lpass_core_hw_vote && --priv->core_hw_vote_count == 0 &&
+			    core_acquired)
+				digital_cdc_rsc_mgr_hw_vote_disable(priv->lpass_core_hw_vote, dev);
 			goto done;
 		}
 	}
@@ -577,7 +611,7 @@ done:
 			priv->core_hw_vote_count, priv->core_audio_vote_count);
 	pm_runtime_set_autosuspend_delay(priv->dev, LPASS_BT_SWR_AUTO_SUSPEND_DELAY);
 
-	return 0;
+	return ret;
 }
 
 static int lpass_bt_swr_runtime_suspend(struct device *dev)
@@ -588,7 +622,7 @@ static int lpass_bt_swr_runtime_suspend(struct device *dev)
 	dev_dbg(dev, "%s, enter\n", __func__);
 	mutex_lock(&priv->vote_lock);
 	if (priv->lpass_core_hw_vote != NULL) {
-		if (--priv->core_hw_vote_count == 0)
+		if (priv->core_hw_vote_count > 0 && --priv->core_hw_vote_count == 0)
 			digital_cdc_rsc_mgr_hw_vote_disable(
 					priv->lpass_core_hw_vote, dev);
 		if (priv->core_hw_vote_count < 0)
@@ -599,7 +633,7 @@ static int lpass_bt_swr_runtime_suspend(struct device *dev)
 	}
 
 	if (priv->lpass_audio_hw_vote != NULL) {
-		if (--priv->core_audio_vote_count == 0)
+		if (priv->core_audio_vote_count > 0 && --priv->core_audio_vote_count == 0)
 			digital_cdc_rsc_mgr_hw_vote_disable(
 					priv->lpass_audio_hw_vote, dev);
 		if (priv->core_audio_vote_count < 0)
@@ -658,8 +692,7 @@ static void lpass_bt_swr_drv_exit(void)
 
 static int __init lpass_bt_swr_init(void)
 {
-	lpass_bt_swr_drv_init();
-	return 0;
+	return lpass_bt_swr_drv_init();
 }
 module_init(lpass_bt_swr_init);
 
@@ -668,6 +701,7 @@ static void __exit lpass_bt_swr_exit(void)
 	lpass_bt_swr_drv_exit();
 }
 module_exit(lpass_bt_swr_exit);
+MODULE_VERSION("myron-v45-asoc");
 
 MODULE_SOFTDEP("pre: bt_fm_swr");
 MODULE_DESCRIPTION("LPASS BT SWR driver");

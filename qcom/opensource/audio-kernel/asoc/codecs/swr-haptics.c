@@ -120,6 +120,7 @@ struct swr_haptics_dev {
 	u8				flags;
 	u8				visense_enable;
 	bool				is_ssr;
+	bool				hboost_registered;
 };
 
 
@@ -841,7 +842,13 @@ static int swr_haptics_probe(struct swr_device *sdev)
 	}
 
 	swr_hap->hboost_nb.notifier_call = hboost_notifier;
-	register_hboost_event_notifier(&swr_hap->hboost_nb);
+	rc = register_hboost_event_notifier(&swr_hap->hboost_nb);
+	/* The board has no external HAP_PWR regulator. Its legacy charger
+	 * notifier may be compiled out. If an external boost is declared,
+	 * never operate it without the existing concurrency protection. */
+	if (rc && (rc != -EOPNOTSUPP || swr_hap->hpwr_vreg))
+		goto err_component;
+	swr_hap->hboost_registered = !rc;
 	if (swr_hap->flags & HAP_ENUM_AFTER_SSR) {
 		swr_hap->ssr_nb.notifier_call = lpass_ssr_notifier;
 		swr_hap->ssr_handle =
@@ -850,14 +857,24 @@ static int swr_haptics_probe(struct swr_device *sdev)
 			rc = PTR_ERR(swr_hap->ssr_handle);
 			dev_err(swr_hap->dev, "%s: register SSR notifier failed, rc:%d\n", __func__,
 					rc);
-			goto error;
+			goto err_hboost;
 		}
 	}
 
-	return swr_haptics_runtime_disable(swr_hap);
+	rc = swr_haptics_runtime_disable(swr_hap);
+	if (!rc)
+		return 0;
+	if (swr_hap->flags & HAP_ENUM_AFTER_SSR)
+		qcom_unregister_ssr_notifier(swr_hap->ssr_handle, &swr_hap->ssr_nb);
+err_hboost:
+	if (swr_hap->hboost_registered)
+		unregister_hboost_event_notifier(&swr_hap->hboost_nb);
+err_component:
+	snd_soc_unregister_component(&sdev->dev);
 error:
 	swr_haptics_slave_disable(swr_hap);
-	swr_remove_device(sdev);
+	/* Enumeration can legitimately defer while the master is starting.
+	 * Its bus owns this device and list entry across probe retries. */
 clean:
 	mutex_destroy(&swr_hap->play_lock);
 	swr_set_dev_data(sdev, NULL);
@@ -867,31 +884,28 @@ clean:
 static int swr_haptics_remove(struct swr_device *sdev)
 {
 	struct swr_haptics_dev *swr_hap;
-	int rc = 0;
+	int rc, ret;
 
 	swr_hap = swr_get_dev_data(sdev);
 	if (!swr_hap) {
 		dev_err(&sdev->dev, "%s: no data for swr_hap\n", __func__);
-		rc = -ENODEV;
-		goto clean;
+		return -ENODEV;
 	}
 
 	if (swr_hap->flags & HAP_ENUM_AFTER_SSR)
 		qcom_unregister_ssr_notifier(swr_hap->ssr_handle, &swr_hap->ssr_nb);
 
-	unregister_hboost_event_notifier(&swr_hap->hboost_nb);
+	if (swr_hap->hboost_registered)
+		unregister_hboost_event_notifier(&swr_hap->hboost_nb);
+	snd_soc_unregister_component(&sdev->dev);
+	ret = swr_hap_disable_hpwr_vreg(swr_hap);
 	rc = swr_haptics_slave_disable(swr_hap);
-	if (rc < 0) {
+	if (rc < 0)
 		dev_err(swr_hap->dev, "%s: disable swr-slave failed, rc=%d\n",
 				__func__, rc);
-		goto clean;
-	}
-clean:
-	snd_soc_unregister_component(&sdev->dev);
-	if (!swr_hap)
-		mutex_destroy(&swr_hap->play_lock);
+	mutex_destroy(&swr_hap->play_lock);
 	swr_set_dev_data(sdev, NULL);
-	return rc;
+	return rc ? rc : ret;
 }
 
 static int swr_haptics_device_up(struct swr_device *sdev)
@@ -1022,4 +1036,5 @@ module_init(swr_haptics_init);
 module_exit(swr_haptics_exit);
 
 MODULE_DESCRIPTION("SWR haptics driver");
+MODULE_VERSION("myron-v45-asoc");
 MODULE_LICENSE("GPL v2");

@@ -34,13 +34,17 @@
 #define APM_MODULE_INSTANCE_ID   0x00000001
 #define GPR_SVC_ADSP_CORE 0x3
 #define ADD_CHILD_DEVICES_APM_TIMEOUT_MS 300000
+#define ADD_CHILD_DEVICES_RETRY_MS 250
 
 struct spf_core {
 	struct gpr_device *adev;
 	wait_queue_head_t wait;
 	struct mutex lock;
+	spinlock_t response_lock;
 	bool resp_received;
 	int32_t status;
+	u32 pending_opcode;
+	u32 token;
 };
 
 struct spf_core_private {
@@ -48,7 +52,9 @@ struct spf_core_private {
 	struct mutex lock;
         struct spf_core *spf_core_drv;
         bool is_initial_boot;
-        struct work_struct add_chld_dev_work;
+	bool removing;
+	unsigned long child_deadline;
+	struct delayed_work add_chld_dev_work;
 };
 
 static struct spf_core_private *spf_core_priv;
@@ -71,46 +77,82 @@ struct apm_cmd_rsp_get_spf_status_t
 
 };
 
+static u32 spf_core_begin_request(struct spf_core *core, u32 opcode)
+{
+	unsigned long flags;
+	u32 token;
+
+	spin_lock_irqsave(&core->response_lock, flags);
+	token = ++core->token;
+	core->pending_opcode = opcode;
+	WRITE_ONCE(core->resp_received, false);
+	spin_unlock_irqrestore(&core->response_lock, flags);
+	return token;
+}
+
+static void spf_core_end_request(struct spf_core *core)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&core->response_lock, flags);
+	core->pending_opcode = 0;
+	WRITE_ONCE(core->resp_received, false);
+	spin_unlock_irqrestore(&core->response_lock, flags);
+}
+
 static int spf_core_callback(struct gpr_device *adev, void *data)
 {
 	struct spf_core *core = dev_get_drvdata(&adev->dev);
 	struct apm_cmd_rsp_get_spf_status_t *spf_status_rsp;
 	struct spf_cmd_basic_rsp *basic_rsp;
 	struct gpr_hdr *hdr = data;
+	u32 command, payload;
+	s32 status;
+	unsigned long flags;
 
+	if (!core || !hdr)
+		return -EINVAL;
+	payload = GPR_PKT_GET_PAYLOAD_BYTE_SIZE(hdr->header);
 
 	dev_info_ratelimited(&adev->dev, "%s: Payload %x", __func__, hdr->opcode);
 	switch (hdr->opcode) {
 	case GPR_IBASIC_RSP_RESULT:
+		if (payload < sizeof(*basic_rsp))
+			return -EINVAL;
 		basic_rsp = GPR_PKT_GET_PAYLOAD(
 				struct spf_cmd_basic_rsp,
 				data);
 		dev_info_ratelimited(&adev->dev, "%s: op %x status %d", __func__,
 				basic_rsp->opcode, basic_rsp->status);
-		if (basic_rsp->opcode == APM_CMD_CLOSE_ALL) {
-			core->status = basic_rsp->status;
-		} else {
-			dev_err_ratelimited(&adev->dev, "%s: Failed response received",
-					__func__);
-		}
-		core->resp_received = true;
+		if (basic_rsp->opcode != APM_CMD_CLOSE_ALL)
+			return 0;
+		command = APM_CMD_CLOSE_ALL;
+		status = basic_rsp->status;
 		break;
 	case APM_CMD_RSP_GET_SPF_STATE:
+		if (payload < sizeof(*spf_status_rsp))
+			return -EINVAL;
 		spf_status_rsp =
 				GPR_PKT_GET_PAYLOAD(
 					struct apm_cmd_rsp_get_spf_status_t,
 					data);
 		dev_info_ratelimited(&adev->dev, "%s: sucess response received", __func__);
-		core->status = spf_status_rsp->status;
-		core->resp_received = true;
+		command = APM_CMD_GET_SPF_STATE;
+		status = spf_status_rsp->status;
 		break;
 	default:
 		dev_err_ratelimited(&adev->dev, "Message ID from apm: 0x%x\n",
 			hdr->opcode);
-		break;
+		return 0;
 	}
-	if (core->resp_received)
+	spin_lock_irqsave(&core->response_lock, flags);
+	if (core->pending_opcode == command && core->token == hdr->token &&
+	    !core->resp_received) {
+		core->status = status;
+		smp_store_release(&core->resp_received, true);
 		wake_up(&core->wait);
+	}
+	spin_unlock_irqrestore(&core->response_lock, flags);
 
 	return 0;
 }
@@ -118,7 +160,7 @@ static int spf_core_callback(struct gpr_device *adev, void *data)
 static bool __spf_core_is_apm_ready(struct spf_core *core)
 {
 	struct gpr_device *adev = core->adev;
-	struct gpr_pkt pkt;
+	struct gpr_pkt pkt = {};
 	int rc;
 	bool ret = false;
 
@@ -131,6 +173,7 @@ static bool __spf_core_is_apm_ready(struct spf_core *core)
 	pkt.hdr.dst_domain_id = GPR_IDS_DOMAIN_ID_ADSP_V;
 	pkt.hdr.src_domain_id = GPR_IDS_DOMAIN_ID_APPS_V;
 	pkt.hdr.opcode = APM_CMD_GET_SPF_STATE;
+	pkt.hdr.token = spf_core_begin_request(core, APM_CMD_GET_SPF_STATE);
 
 	dev_err_ratelimited(spf_core_priv->dev, "%s: send_command ret\n", __func__);
 
@@ -140,18 +183,19 @@ static bool __spf_core_is_apm_ready(struct spf_core *core)
 		goto done;
 	}
 
-	rc = wait_event_timeout(core->wait, (core->resp_received),
+	rc = wait_event_timeout(core->wait, smp_load_acquire(&core->resp_received),
 				msecs_to_jiffies(Q6_READY_TIMEOUT_MS));
 	dev_dbg(spf_core_priv->dev, "%s: wait event unblocked \n", __func__);
 
 	if (rc > 0 && core->resp_received) {
-		ret = core->status;
+		/* The protocol defines exactly 1 as ready. */
+		ret = core->status == 1;
 	} else {
 		dev_err_ratelimited(spf_core_priv->dev, "%s: command timedout, ret\n",
 			__func__);
         }
 done:
-	core->resp_received = false;
+	spf_core_end_request(core);
 	return ret;
 }
 
@@ -207,7 +251,7 @@ void spf_core_apm_close_all(void)
 {
 	int rc = 0;
 	struct spf_core *core;
-	struct gpr_pkt pkt;
+	struct gpr_pkt pkt = {};
 	struct gpr_device *adev = NULL;
 
 	if (!spf_core_priv)
@@ -235,6 +279,7 @@ void spf_core_apm_close_all(void)
 	pkt.hdr.dst_domain_id = GPR_IDS_DOMAIN_ID_ADSP_V;
 	pkt.hdr.src_domain_id = GPR_IDS_DOMAIN_ID_APPS_V;
 	pkt.hdr.opcode = APM_CMD_CLOSE_ALL;
+	pkt.hdr.token = spf_core_begin_request(core, APM_CMD_CLOSE_ALL);
 
 	dev_info_ratelimited(spf_core_priv->dev, "%s: send_command \n", __func__);
 
@@ -257,7 +302,7 @@ void spf_core_apm_close_all(void)
 	 * because the AGM timeout for the graph_open is 4sec, so increase the timeout
 	 * for spf_close_all cmd response until graph open completes or timed out.
 	*/
-	rc = wait_event_timeout(core->wait, (core->resp_received),
+	rc = wait_event_timeout(core->wait, smp_load_acquire(&core->resp_received),
 				msecs_to_jiffies(Q6_CLOSE_ALL_TIMEOUT_MS));
 	dev_info_ratelimited(spf_core_priv->dev, "%s: wait event unblocked \n", __func__);
 	if (rc > 0 && core->resp_received) {
@@ -270,7 +315,7 @@ void spf_core_apm_close_all(void)
         }
 
 done:
-	core->resp_received = false;
+	spf_core_end_request(core);
 	mutex_unlock(&core->lock);
 	mutex_unlock(&spf_core_priv->lock);
 	return;
@@ -296,11 +341,15 @@ static int spf_core_probe(struct gpr_device *adev)
 	dev_set_drvdata(&adev->dev, core);
 
 	mutex_init(&core->lock);
+	spin_lock_init(&core->response_lock);
 	core->adev = adev;
 	init_waitqueue_head(&core->wait);
 	spf_core_priv->spf_core_drv = core;
-	if (spf_core_priv->is_initial_boot)
-		schedule_work(&spf_core_priv->add_chld_dev_work);
+	if (spf_core_priv->is_initial_boot && !spf_core_priv->removing) {
+		spf_core_priv->child_deadline = jiffies +
+			msecs_to_jiffies(ADD_CHILD_DEVICES_APM_TIMEOUT_MS);
+		mod_delayed_work(system_wq, &spf_core_priv->add_chld_dev_work, 0);
+	}
 	mutex_unlock(&spf_core_priv->lock);
 
 	return 0;
@@ -338,26 +387,35 @@ static struct gpr_driver qcom_spf_core_driver = {
 
 static void spf_core_add_child_devices(struct work_struct *work)
 {
+	struct spf_core_private *priv = container_of(to_delayed_work(work),
+					struct spf_core_private, add_chld_dev_work);
 	int ret;
-        pr_err("%s:enumarate machine driver\n", __func__);
 
-	if (spf_core_is_apm_ready(ADD_CHILD_DEVICES_APM_TIMEOUT_MS)) {
-		dev_err(spf_core_priv->dev, "%s: apm is up\n",
-			__func__);
-	} else {
-		dev_err(spf_core_priv->dev, "%s: apm is not up\n",
-			__func__);
+	if (READ_ONCE(priv->removing) || !READ_ONCE(priv->is_initial_boot))
 		return;
+	/* One real APM request per attempt; release the DSP lock between
+	 * attempts so a firmware restart or platform remove can proceed. */
+	if (!spf_core_is_apm_ready(0))
+		goto retry;
+	if (READ_ONCE(priv->removing))
+		return;
+
+	ret = of_platform_populate(priv->dev->of_node, NULL, NULL, priv->dev);
+	if (ret) {
+		dev_err(priv->dev, "populate audio children: %d\n", ret);
+		of_platform_depopulate(priv->dev);
+		goto retry;
 	}
-
-	ret = of_platform_populate(spf_core_priv->dev->of_node,
-			NULL, NULL, spf_core_priv->dev);
-	if (ret)
-		dev_err(spf_core_priv->dev, "%s: failed to add child nodes, ret=%d\n",
-			__func__, ret);
-
-        spf_core_priv->is_initial_boot = false;
-
+	WRITE_ONCE(priv->is_initial_boot, false);
+	dev_info(priv->dev, "APM ready; audio children populated\n");
+	return;
+retry:
+	if (!READ_ONCE(priv->removing) &&
+	    time_before(jiffies, READ_ONCE(priv->child_deadline)))
+		mod_delayed_work(system_wq, &priv->add_chld_dev_work,
+				 msecs_to_jiffies(ADD_CHILD_DEVICES_RETRY_MS));
+	else
+		dev_warn(priv->dev, "audio children await a real APM restart\n");
 }
 
 static int spf_core_platform_driver_probe(struct platform_device *pdev)
@@ -373,14 +431,18 @@ static int spf_core_platform_driver_probe(struct platform_device *pdev)
 
 	mutex_init(&spf_core_priv->lock);
 
-	INIT_WORK(&spf_core_priv->add_chld_dev_work, spf_core_add_child_devices);
+	INIT_DELAYED_WORK(&spf_core_priv->add_chld_dev_work, spf_core_add_child_devices);
 
 	spf_core_priv->is_initial_boot = true;
+	/* A GPR probe can schedule a child immediately during registration. */
+	digital_cdc_rsc_mgr_init();
 	ret = gpr_driver_register(&qcom_spf_core_driver);
 	if (ret) {
 		pr_err("%s: gpr driver register failed = %d\n",
 			__func__, ret);
-		ret = 0;
+		digital_cdc_rsc_mgr_exit();
+		spf_core_priv = NULL;
+		return ret;
 	}
 
 #if 0
@@ -391,8 +453,6 @@ static int spf_core_platform_driver_probe(struct platform_device *pdev)
 		ret = 0;
 	}
 #endif
-    digital_cdc_rsc_mgr_init();
-
 	return ret;
 }
 
@@ -402,8 +462,10 @@ static void spf_core_platform_driver_remove(struct platform_device *pdev)
 static int spf_core_platform_driver_remove(struct platform_device *pdev)
 #endif
 {
-	//snd_event_client_deregister(&pdev->dev);
-        gpr_driver_unregister(&qcom_spf_core_driver);
+	WRITE_ONCE(spf_core_priv->removing, true);
+	cancel_delayed_work_sync(&spf_core_priv->add_chld_dev_work);
+	of_platform_depopulate(&pdev->dev);
+	gpr_driver_unregister(&qcom_spf_core_driver);
 	spf_core_priv = NULL;
 	digital_cdc_rsc_mgr_exit();
 #if LINUX_VERSION_CODE < KERNEL_VERSION(6, 10, 0)
@@ -429,4 +491,5 @@ static struct platform_driver spf_core_driver = {
 module_platform_driver(spf_core_driver);
 
 MODULE_DESCRIPTION("q6 core");
+MODULE_VERSION("myron-v45-asoc");
 MODULE_LICENSE("GPL v2");

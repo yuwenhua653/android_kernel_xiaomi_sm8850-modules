@@ -181,7 +181,7 @@ int snd_event_client_register(struct device *dev,
 {
 	struct snd_event_client *c;
 
-	if (!dev) {
+	if (!dev || !snd_ev_ops) {
 		pr_err_ratelimited("%s: dev is NULL\n", __func__);
 		return -EINVAL;
 	}
@@ -198,6 +198,11 @@ int snd_event_client_register(struct device *dev,
 		__func__, snd_ev_ops);
 
 	mutex_lock(&snd_event_mutex);
+	if (find_snd_event_client(dev)) {
+		mutex_unlock(&snd_event_mutex);
+		kfree(c);
+		return -EALREADY;
+	}
 	list_add_tail(&c->node, &snd_event_client_list);
 
 	if (master && !master->clients_found) {
@@ -215,6 +220,45 @@ exit:
 }
 EXPORT_SYMBOL(snd_event_client_register);
 
+/* Called with snd_event_mutex held. Partial matches are valid during
+ * boot and after a client is removed on an ADSP restart. */
+static int snd_event_detach_client(struct snd_event_client *c)
+{
+	int ret = 0;
+	unsigned int i;
+
+	c->state = false;
+	if (!master)
+		return 0;
+	for (i = 0; i < master->clients->num_clients; i++) {
+		struct snd_event_client_array *entry = &master->clients->cl_arr[i];
+
+		if (entry->clnt != c)
+			continue;
+		if (master->clients_found) {
+			ret = check_and_update_fwk_state();
+			master->clients_found = false;
+		}
+		entry->dev = NULL;
+		entry->clnt = NULL;
+		c->attached = false;
+		break;
+	}
+	return ret;
+}
+
+static void snd_event_detach_all(struct snd_master *m)
+{
+	unsigned int i;
+
+	for (i = 0; i < m->clients->num_clients; i++) {
+		struct snd_event_client *c = m->clients->cl_arr[i].clnt;
+
+		if (c)
+			c->attached = false;
+	}
+}
+
 /*
  * snd_event_client_deregister - Remove a client from the SND event FW
  *
@@ -226,7 +270,6 @@ int snd_event_client_deregister(struct device *dev)
 {
 	struct snd_event_client *c;
 	int ret = 0;
-	int i = 0;
 
 	if (!dev) {
 		pr_err_ratelimited("%s: dev is NULL\n", __func__);
@@ -250,27 +293,7 @@ int snd_event_client_deregister(struct device *dev)
 		goto exit;
 	}
 
-	c->state = false;
-
-	if (master) {
-		struct snd_event_client *d;
-		bool dev_found = false;
-
-		for (i = 0; i < master->clients->num_clients; i++) {
-			d = master->clients->cl_arr[i].clnt;
-			if (c->dev == d->dev) {
-				dev_found = true;
-				break;
-			}
-		}
-		if (dev_found ) {
-			if(master->clients_found) {
-				ret = check_and_update_fwk_state();
-				master->clients_found = false;
-			}
-			master->clients->cl_arr[i].dev = NULL;
-		}
-	}
+	ret = snd_event_detach_client(c);
 
 	list_del(&c->node);
 	kfree(c);
@@ -279,6 +302,14 @@ exit:
 	return ret;
 }
 EXPORT_SYMBOL(snd_event_client_deregister);
+
+static void snd_event_free_clients(struct snd_event_clients *clients)
+{
+	if (IS_ERR_OR_NULL(clients))
+		return;
+	kfree(clients->cl_arr);
+	kfree(clients);
+}
 
 /*
  * snd_event_mstr_add_client - Add a client to the master's list of clients
@@ -309,6 +340,7 @@ void snd_event_mstr_add_client(struct snd_event_clients **snd_clients,
 		client->cl_arr = kzalloc(sizeof(struct snd_event_client_array),
 					 GFP_KERNEL);
 		if (!client->cl_arr) {
+			kfree(client);
 			*snd_clients = ERR_PTR(-ENOMEM);
 			return;
 		}
@@ -316,10 +348,11 @@ void snd_event_mstr_add_client(struct snd_event_clients **snd_clients,
 	} else {
 		struct snd_event_client_array *new;
 
-		new = krealloc(client->cl_arr,
-			       (client->num_clients + 1) * sizeof(*new),
+		new = krealloc_array(client->cl_arr,
+			       client->num_clients + 1, sizeof(*new),
 			       GFP_KERNEL | __GFP_ZERO);
 		if (!new) {
+			snd_event_free_clients(client);
 			*snd_clients = ERR_PTR(-ENOMEM);
 			return;
 		}
@@ -343,6 +376,7 @@ EXPORT_SYMBOL(snd_event_mstr_add_client);
  * @data: Pointer to any additional data that the caller wants to get back
  *        with callback functions
  *
+ * Consumes the supplied clients list, including on registration failure.
  * Returns 0 on success or error on failure.
  *
  * Prerequisite:
@@ -359,28 +393,25 @@ int snd_event_master_register(struct device *dev,
 	struct snd_master *new_master;
 	int ret = 0;
 
-	if (!dev) {
+	if (!dev || !ops) {
 		pr_err_ratelimited("%s: dev is NULL\n", __func__);
+		snd_event_free_clients(clients);
 		return -EINVAL;
 	}
 
-	mutex_lock(&snd_event_mutex);
-	if (master) {
-		dev_err(dev, "%s: master already allocated with %pK\n",
-			__func__, master->dev);
-		ret = -EALREADY;
-		goto exit;
-	}
-	mutex_unlock(&snd_event_mutex);
-
-	if (!clients || IS_ERR(clients)) {
+	if (IS_ERR(clients))
+		return PTR_ERR(clients);
+	if (!clients || !clients->num_clients) {
 		dev_err(dev, "%s: Invalid clients ptr\n", __func__);
+		snd_event_free_clients(clients);
 		return -EINVAL;
 	}
 
 	new_master = kzalloc(sizeof(*new_master), GFP_KERNEL);
-	if (!new_master)
+	if (!new_master) {
+		snd_event_free_clients(clients);
 		return -ENOMEM;
+	}
 
 	new_master->dev = dev;
 	new_master->ops = ops;
@@ -390,6 +421,14 @@ int snd_event_master_register(struct device *dev,
 	dev_dbg(dev, "adding master to SND event FW (ops %pK)\n", ops);
 
 	mutex_lock(&snd_event_mutex);
+	if (master) {
+		dev_err(dev, "%s: master already allocated with %pK\n",
+			__func__, master->dev);
+		mutex_unlock(&snd_event_mutex);
+		snd_event_free_clients(clients);
+		kfree(new_master);
+		return -EALREADY;
+	}
 
 	master = new_master;
 
@@ -441,8 +480,9 @@ int snd_event_master_deregister(struct device *dev)
 	if (master && master->clients_found)
 		ret = check_and_update_fwk_state();
 
-	kfree(master->clients->cl_arr);
-	kfree(master->clients);
+	/* Release partial as well as complete attachments before a re-probe. */
+	snd_event_detach_all(master);
+	snd_event_free_clients(master->clients);
 	kfree(master);
 	master = NULL;
 exit:
@@ -502,3 +542,4 @@ EXPORT_SYMBOL(snd_event_notify);
 
 MODULE_LICENSE("GPL v2");
 MODULE_DESCRIPTION("SND event module");
+MODULE_VERSION("myron-v45-asoc");

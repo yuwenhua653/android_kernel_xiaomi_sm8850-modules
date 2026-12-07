@@ -47,6 +47,7 @@ struct msm_common_pdata {
 	struct kobject aud_dev_kobj;
 	struct mutex aud_dev_lock;
 	uint32_t num_aud_devs;
+	bool mixer_controls_registered;
 	struct device_node *mi2s_gpio_p[MI2S_TDM_AUXPCM_MAX];
 	struct mutex lock[MI2S_TDM_AUXPCM_MAX];
 	u32 tdm_max_slots; /* Max TDM slots used */
@@ -68,6 +69,7 @@ void msm_common_set_pdata(struct snd_soc_card *card,
 			  struct msm_common_pdata *pdata);
 
 int snd_card_sysfs_init(void);
+void snd_card_sysfs_deinit(void);
 
 int msm_common_snd_hw_params(struct snd_pcm_substream *substream,
 			struct snd_pcm_hw_params *params);

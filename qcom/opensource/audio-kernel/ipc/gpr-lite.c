@@ -278,7 +278,7 @@ static int gpr_callback(struct rpmsg_device *rpdev, void *buf,
 				  int len, void *priv, u32 addr)
 {
 	struct gpr *gpr = dev_get_drvdata(&rpdev->dev);
-	uint16_t hdr_size, pkt_size, svc_id;
+	unsigned int hdr_size, pkt_size, svc_id;
 	//uint16_t ver;
 	struct gpr_device *svc = NULL;
 	struct gpr_driver *adrv = NULL;
@@ -303,7 +303,7 @@ static int gpr_callback(struct rpmsg_device *rpdev, void *buf,
 	pkt_size = GPR_PKT_GET_PACKET_BYTE_SIZE(hdr->header);
 	dev_dbg(gpr->dev,"Header %x", hdr->header);
 
-	if (pkt_size < GPR_HDR_SIZE || pkt_size != len) {
+	if (pkt_size < hdr_size || pkt_size != len) {
 		dev_err_ratelimited(gpr->dev, "GPR: Wrong packet size\n");
 		return -EINVAL;
 	}
@@ -530,37 +530,41 @@ static int gpr_probe(struct rpmsg_device *rpdev)
 	spin_lock_init(&gpr_priv->svcs_lock);
 	idr_init(&gpr_priv->svcs_idr);
 
-	ret = snd_event_client_register(&rpdev->dev, &gpr_ssr_ops, NULL);
-	if (ret) {
-		dev_err(dev,"%s: Registration with SND event fwk failed ret = %d\n",
-			__func__, ret);
-		ret = 0;
-	}
-
 	ret = of_property_read_u32(dev->of_node, "reg", &gpr_priv->dest_domain_id);
 	if (ret) {
 		dev_err(dev, "GPR Domain ID not specified in DT\n");
-		return ret;
+		goto err_idr;
 	}
+	if (gpr_priv->dest_domain_id != GPR_DOMAIN_ADSP &&
+	    gpr_priv->dest_domain_id != GPR_DOMAIN_MODEM) {
+		ret = -EINVAL;
+		goto err_idr;
+	}
+	gpr_priv->wsource = wakeup_source_register(gpr_priv->dev, "audio-gpr");
+	if (!gpr_priv->wsource) {
+		ret = -ENOMEM;
+		goto err_idr;
+	}
+	ret = snd_event_client_register(&rpdev->dev, &gpr_ssr_ops, NULL);
+	if (ret)
+		goto err_wsource;
 
 	of_register_gpr_devices(dev);
 
 	INIT_WORK(&gpr_priv->notifier_reg_work, gpr_notifier_register);
 
-	if (GPR_DOMAIN_ADSP == gpr_priv->dest_domain_id ||
-		GPR_DOMAIN_MODEM == gpr_priv->dest_domain_id) {
-		schedule_work(&gpr_priv->notifier_reg_work);
-	} else {
-		dev_err(dev, "%s: invalid dest_domain_id %d\n", __func__,
-		  gpr_priv->dest_domain_id);
-		return -EINVAL;
-	}
-
-	gpr_priv->wsource = wakeup_source_register(gpr_priv->dev, "audio-gpr");
+	schedule_work(&gpr_priv->notifier_reg_work);
 	dev_info(dev, "%s: gpr-lite probe success\n",
 		__func__);
 
 	return 0;
+err_wsource:
+	wakeup_source_unregister(gpr_priv->wsource);
+err_idr:
+	idr_destroy(&gpr_priv->svcs_idr);
+	dev_set_drvdata(dev, NULL);
+	gpr_priv = NULL;
+	return ret;
 }
 
 static int gpr_remove_device(struct device *dev, void *null)
@@ -640,9 +644,10 @@ static int __init gpr_init(void)
 	int ret;
 
 	ret = bus_register(&gprbus);
-	if (!ret)
-		ret = register_rpmsg_driver(&gpr_driver);
-	else
+	if (ret)
+		return ret;
+	ret = register_rpmsg_driver(&gpr_driver);
+	if (ret)
 		bus_unregister(&gprbus);
 
 	return ret;
@@ -650,8 +655,8 @@ static int __init gpr_init(void)
 
 static void __exit gpr_exit(void)
 {
-	bus_unregister(&gprbus);
 	unregister_rpmsg_driver(&gpr_driver);
+	bus_unregister(&gprbus);
 }
 
 subsys_initcall(gpr_init);
@@ -659,3 +664,4 @@ module_exit(gpr_exit);
 
 MODULE_LICENSE("GPL v2");
 MODULE_DESCRIPTION("QTI GPR Bus");
+MODULE_VERSION("myron-v45-asoc");
