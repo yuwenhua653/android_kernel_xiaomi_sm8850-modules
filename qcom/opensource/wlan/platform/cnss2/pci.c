@@ -7313,6 +7313,19 @@ static inline int cnss_pci_set_coherent_dma_mask(struct pci_dev *pci_dev,
 }
 #endif /* (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 18, 0)) */
 
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 18, 0)
+/* The downstream IOVA partition is consumed by the DMA-IOMMU allocator.
+ * Devices advertising a wider DMA mask must still respect that partition.
+ */
+static u64 cnss_dma_window_mask(u64 mask, u64 start, u64 len, bool translated)
+{
+	if (translated && len && start <= U32_MAX &&
+	    len - 1 <= U32_MAX - start)
+		return min_t(u64, mask, DMA_BIT_MASK(32));
+	return mask;
+}
+#endif
+
 static int cnss_pci_enable_bus(struct cnss_pci_data *pci_priv)
 {
 	int ret = 0;
@@ -7363,6 +7376,11 @@ static int cnss_pci_enable_bus(struct cnss_pci_data *pci_priv)
 		pci_priv->dma_bit_mask = PCI_DMA_MASK_32_BIT;
 		break;
 	}
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 18, 0)
+	pci_priv->dma_bit_mask = cnss_dma_window_mask(
+		pci_priv->dma_bit_mask, pci_priv->smmu_iova_start,
+		pci_priv->smmu_iova_len, pci_priv->smmu_s1_enable);
+#endif
 
 	cnss_pr_dbg("Set PCI DMA MASK (0x%llx)\n", pci_priv->dma_bit_mask);
 
@@ -8530,6 +8548,9 @@ static int cnss_pci_get_mhi_msi(struct cnss_pci_data *pci_priv)
 	if (ret)
 		return ret;
 
+	if (num_vectors <= 0)
+		return -EINVAL;
+
 	cnss_pr_dbg("Number of assigned MSI for MHI is %d, base vector is %d\n",
 		    num_vectors, base_vector);
 
@@ -8540,6 +8561,13 @@ static int cnss_pci_get_mhi_msi(struct cnss_pci_data *pci_priv)
 	for (i = 0; i < num_vectors; i++) {
 		msi_data = base_vector + i;
 		irq[i] = cnss_get_msi_irq(&pci_priv->pci_dev->dev, msi_data);
+		if (irq[i] <= 0) {
+			ret = irq[i] < 0 ? irq[i] : -EINVAL;
+			cnss_pr_err("MHI MSI vector %u unavailable: %d\n",
+				    msi_data, ret);
+			kfree(irq);
+			return ret;
+		}
 	}
 
 	pci_priv->mhi_ctrl->irq = irq;
@@ -8823,7 +8851,11 @@ static int cnss_pci_register_mhi(struct cnss_pci_data *pci_priv)
 	if (pci_priv->smmu_s1_enable) {
 		mhi_ctrl->iova_start = pci_priv->smmu_iova_start;
 		mhi_ctrl->iova_stop = pci_priv->smmu_iova_start +
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 18, 0)
+					pci_priv->smmu_iova_len - 1;
+#else
 					pci_priv->smmu_iova_len;
+#endif
 	} else {
 		mhi_ctrl->iova_start = 0;
 		mhi_ctrl->iova_stop = pci_priv->dma_bit_mask;

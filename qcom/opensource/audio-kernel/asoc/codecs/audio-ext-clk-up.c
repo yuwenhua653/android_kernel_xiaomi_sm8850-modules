@@ -84,6 +84,7 @@ static int audio_ext_clk_prepare(struct clk_hw *hw)
 	struct audio_ext_clk_priv *clk_priv = to_audio_clk(hw);
 	struct pinctrl_info *pnctrl_info = &clk_priv->audio_clk.pnctrl_info;
 	int ret;
+	bool voted = false;
 	static DEFINE_RATELIMIT_STATE(rtl, 1 * HZ, 1);
 
 	if ((clk_priv->clk_src >= AUDIO_EXT_CLK_LPASS) &&
@@ -111,6 +112,7 @@ static int audio_ext_clk_prepare(struct clk_hw *hw)
 			return ret;
 		}
 		clk_priv->enable = 1;
+		voted = true;
 	}
 
 	if (pnctrl_info->pinctrl) {
@@ -119,7 +121,19 @@ static int audio_ext_clk_prepare(struct clk_hw *hw)
 		if (ret) {
 			pr_err("%s: active state select failed with %d\n",
 				__func__, ret);
-			return -EIO;
+#ifdef CONFIG_AUDIO_PRM
+			if (voted) {
+				int undo = audio_prm_set_lpass_clk_cfg(
+						&clk_priv->prm_clk_cfg, 0);
+
+				if (undo)
+					pr_err("%s: failed to unwind LPASS clock: %d\n",
+					       __func__, undo);
+				/* A later prepare must obtain a fresh acknowledgement. */
+				clk_priv->enable = 0;
+			}
+#endif
+			return ret;
 		}
 	}
 
@@ -141,7 +155,6 @@ static void audio_ext_clk_unprepare(struct clk_hw *hw)
 		if (ret) {
 			pr_err("%s: active state select failed with %d\n",
 				__func__, ret);
-			return;
 		}
 	}
 
@@ -167,22 +180,32 @@ static void audio_ext_clk_unprepare(struct clk_hw *hw)
 		iowrite32(0, pnctrl_info->base);
 }
 
+static const char * const audio_ext_pmi_div_clk[] = {
+	"qpnp_clkdiv_1",
+	"pms405_div_clk1",
+	"pm6150_div_clk1",
+	"pm6125_div_clk1",
+};
+
+/* clk_hw.init is consumed and cleared by the common-clock framework. */
+static u8 audio_ext_clk_parent_index(int src, const char *name)
+{
+	u8 i;
+
+	if (src != AUDIO_EXT_CLK_PMI || !name)
+		return 0;
+	for (i = 0; i < ARRAY_SIZE(audio_ext_pmi_div_clk); i++)
+		if (!strcmp(audio_ext_pmi_div_clk[i], name))
+			return i;
+	/* Invalid parent: do not silently select a different clock. */
+	return ARRAY_SIZE(audio_ext_pmi_div_clk);
+}
+
 static u8 audio_ext_clk_get_parent(struct clk_hw *hw)
 {
 	struct audio_ext_clk_priv *clk_priv = to_audio_clk(hw);
-	int num_parents = clk_hw_get_num_parents(hw);
-	const char * const *parent_names = hw->init->parent_names;
-	u8 i = 0, ret = hw->init->num_parents + 1;
 
-	if ((clk_priv->clk_src == AUDIO_EXT_CLK_PMI) && clk_priv->clk_name) {
-		for (i = 0; i < num_parents; i++) {
-			if (!strcmp(parent_names[i], clk_priv->clk_name))
-				ret = i;
-		}
-		pr_debug("%s: parent index = %u\n", __func__, ret);
-		return ret;
-	} else
-		return 0;
+	return audio_ext_clk_parent_index(clk_priv->clk_src, clk_priv->clk_name);
 }
 
 static int lpass_hw_vote_prepare(struct clk_hw *hw)
@@ -294,13 +317,6 @@ static const struct clk_ops audio_ext_clk_ops = {
 static const struct clk_ops lpass_hw_vote_ops = {
 	.prepare = lpass_hw_vote_prepare,
 	.unprepare = lpass_hw_vote_unprepare,
-};
-
-static const char * const audio_ext_pmi_div_clk[] = {
-	"qpnp_clkdiv_1",
-	"pms405_div_clk1",
-	"pm6150_div_clk1",
-	"pm6125_div_clk1",
 };
 
 static int audio_ext_clk_dummy_prepare(struct clk_hw *hw)
@@ -574,7 +590,7 @@ static int audio_get_pinctrl(struct platform_device *pdev)
 	if (IS_ERR_OR_NULL(pinctrl)) {
 		dev_err(dev, "%s: Unable to get pinctrl handle\n",
 			__func__);
-		return -EINVAL;
+		return pinctrl ? PTR_ERR(pinctrl) : -ENODEV;
 	}
 	pnctrl_info->pinctrl = pinctrl;
 	/* get all state handles from Device Tree */
@@ -582,12 +598,14 @@ static int audio_get_pinctrl(struct platform_device *pdev)
 	if (IS_ERR(pnctrl_info->sleep)) {
 		dev_err(dev, "%s: could not get sleep pinstate\n",
 			__func__);
+		ret = PTR_ERR(pnctrl_info->sleep);
 		goto err;
 	}
 	pnctrl_info->active = pinctrl_lookup_state(pinctrl, "active");
 	if (IS_ERR(pnctrl_info->active)) {
 		dev_err(dev, "%s: could not get active pinstate\n",
 			__func__);
+		ret = PTR_ERR(pnctrl_info->active);
 		goto err;
 	}
 	/* Reset the TLMM pins to a default state */
@@ -603,9 +621,10 @@ static int audio_get_pinctrl(struct platform_device *pdev)
 	if (ret < 0) {
 		dev_dbg(dev, "%s: miss mclk reg\n", __func__);
 	} else {
-		pnctrl_info->base = ioremap(reg, sizeof(u32));
+		pnctrl_info->base = devm_ioremap(dev, reg, sizeof(u32));
 		if (pnctrl_info->base ==  NULL) {
 			dev_err(dev, "%s ioremap failed\n", __func__);
+			ret = -ENOMEM;
 			goto err;
 		}
 	}
@@ -614,21 +633,12 @@ static int audio_get_pinctrl(struct platform_device *pdev)
 
 err:
 	devm_pinctrl_put(pnctrl_info->pinctrl);
-	return -EINVAL;
+	return ret;
 }
 
-static int audio_put_pinctrl(struct platform_device *pdev)
+static void audio_ref_clk_del_provider(void *data)
 {
-	struct audio_ext_clk_priv *clk_priv = platform_get_drvdata(pdev);
-	struct pinctrl_info *pnctrl_info = NULL;
-
-	pnctrl_info = &clk_priv->audio_clk.pnctrl_info;
-	if (pnctrl_info && pnctrl_info->pinctrl) {
-		devm_pinctrl_put(pnctrl_info->pinctrl);
-		pnctrl_info->pinctrl = NULL;
-	}
-
-	return 0;
+	of_clk_del_provider(data);
 }
 
 static int audio_get_clk_data(struct platform_device *pdev)
@@ -667,7 +677,10 @@ static int audio_get_clk_data(struct platform_device *pdev)
 		dev_err(&pdev->dev, "%s: clock add failed for clk_src = %d\n",
 			__func__, clk_priv->clk_src);
 
-	return ret;
+	if (ret)
+		return ret;
+	return devm_add_action_or_reset(&pdev->dev, audio_ref_clk_del_provider,
+					pdev->dev.of_node);
 }
 
 static int audio_ref_clk_probe(struct platform_device *pdev)
@@ -761,7 +774,6 @@ static int audio_ref_clk_probe(struct platform_device *pdev)
 	if (ret) {
 		dev_err(&pdev->dev, "%s: clk_init is failed\n",
 			__func__);
-		audio_put_pinctrl(pdev);
 		return ret;
 	}
 	return 0;
@@ -773,7 +785,7 @@ static void audio_ref_clk_remove(struct platform_device *pdev)
 static int audio_ref_clk_remove(struct platform_device *pdev)
 #endif
 {
-	audio_put_pinctrl(pdev);
+	/* Managed provider removal precedes the clock and pinctrl release. */
 
 #if LINUX_VERSION_CODE < KERNEL_VERSION(6, 10, 0)
 	return 0;

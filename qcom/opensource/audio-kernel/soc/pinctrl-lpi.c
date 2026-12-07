@@ -1037,3 +1037,4 @@ module_platform_driver(lpi_pinctrl_driver);
 
 MODULE_DESCRIPTION("QTI LPI GPIO pin control driver");
 MODULE_LICENSE("GPL v2");
+MODULE_VERSION("myron-v44-lpass");

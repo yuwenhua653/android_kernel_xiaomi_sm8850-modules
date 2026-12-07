@@ -18,10 +18,12 @@
 #include <linux/of_platform.h>
 #include <linux/pinctrl/qcom-pinctrl.h>
 #include <linux/pinctrl/consumer.h>
+#include <linux/mutex.h>
 #include <asoc/msm-cdc-pinctrl.h>
 #include <linux/version.h>
 
 #define MAX_GPIOS 16
+static DEFINE_MUTEX(cdc_pinctrl_lock);
 
 struct msm_cdc_pinctrl_info {
 	struct pinctrl *pinctrl;
@@ -47,21 +49,36 @@ static struct msm_cdc_pinctrl_info *msm_cdc_pinctrl_get_gpiodata(
 
 	if (!np) {
 		pr_err_ratelimited("%s: device node is null\n", __func__);
-		return NULL;
+		return ERR_PTR(-EINVAL);
 	}
+	if (!of_device_is_available(np))
+		return ERR_PTR(-ENODEV);
 
 	pdev = of_find_device_by_node(np);
 	if (!pdev) {
 		pr_err_ratelimited("%s: platform device not found!\n", __func__);
-		return NULL;
+		return ERR_PTR(-EPROBE_DEFER);
 	}
 
 	gpio_data = dev_get_drvdata(&pdev->dev);
 	if (!gpio_data)
 		dev_err_ratelimited(&pdev->dev, "%s: cannot find cdc gpio info\n",
 			__func__);
+	put_device(&pdev->dev);
+	return gpio_data ?: ERR_PTR(-EPROBE_DEFER);
+}
 
-	return gpio_data;
+static int msm_cdc_pinctrl_apply(struct msm_cdc_pinctrl_info *data,
+				 struct pinctrl_state *state, bool active)
+{
+	int ret;
+
+	if (IS_ERR_OR_NULL(state))
+		return state ? PTR_ERR(state) : -EINVAL;
+	ret = pinctrl_select_state(data->pinctrl, state);
+	if (!ret)
+		data->state = active;
+	return ret;
 }
 
 /*
@@ -72,12 +89,13 @@ static struct msm_cdc_pinctrl_info *msm_cdc_pinctrl_get_gpiodata(
  */
 int msm_cdc_get_gpio_state(struct device_node *np)
 {
+	guard(mutex)(&cdc_pinctrl_lock);
 	struct msm_cdc_pinctrl_info *gpio_data;
 	int value = -EINVAL;
 
 	gpio_data = msm_cdc_pinctrl_get_gpiodata(np);
-	if (!gpio_data)
-		return value;
+	if (IS_ERR(gpio_data))
+		return PTR_ERR(gpio_data);
 
 	if (gpio_is_valid(gpio_data->gpio))
 		value = gpio_get_value_cansleep(gpio_data->gpio);
@@ -94,20 +112,13 @@ EXPORT_SYMBOL(msm_cdc_get_gpio_state);
  */
 int msm_cdc_pinctrl_select_sleep_state(struct device_node *np)
 {
+	guard(mutex)(&cdc_pinctrl_lock);
 	struct msm_cdc_pinctrl_info *gpio_data;
 
 	gpio_data = msm_cdc_pinctrl_get_gpiodata(np);
-	if (!gpio_data)
-		return -EINVAL;
-
-	if (!gpio_data->pinctrl_sleep) {
-		pr_err_ratelimited("%s: pinctrl sleep state is null\n", __func__);
-		return -EINVAL;
-	}
-	gpio_data->state = false;
-
-	return pinctrl_select_state(gpio_data->pinctrl,
-				    gpio_data->pinctrl_sleep);
+	if (IS_ERR(gpio_data))
+		return PTR_ERR(gpio_data);
+	return msm_cdc_pinctrl_apply(gpio_data, gpio_data->pinctrl_sleep, false);
 }
 EXPORT_SYMBOL(msm_cdc_pinctrl_select_sleep_state);
 
@@ -119,20 +130,13 @@ EXPORT_SYMBOL(msm_cdc_pinctrl_select_sleep_state);
  */
 int msm_cdc_pinctrl_select_alt_active_state(struct device_node *np)
 {
+	guard(mutex)(&cdc_pinctrl_lock);
 	struct msm_cdc_pinctrl_info *gpio_data;
 
 	gpio_data = msm_cdc_pinctrl_get_gpiodata(np);
-	if (!gpio_data)
-		return -EINVAL;
-
-	if (!gpio_data->pinctrl_alt_active) {
-		pr_err_ratelimited("%s: pinctrl alt_active state is null\n", __func__);
-		return -EINVAL;
-	}
-	gpio_data->state = true;
-
-	return pinctrl_select_state(gpio_data->pinctrl,
-				    gpio_data->pinctrl_alt_active);
+	if (IS_ERR(gpio_data))
+		return PTR_ERR(gpio_data);
+	return msm_cdc_pinctrl_apply(gpio_data, gpio_data->pinctrl_alt_active, true);
 }
 EXPORT_SYMBOL(msm_cdc_pinctrl_select_alt_active_state);
 
@@ -144,20 +148,13 @@ EXPORT_SYMBOL(msm_cdc_pinctrl_select_alt_active_state);
  */
 int msm_cdc_pinctrl_select_active_state(struct device_node *np)
 {
+	guard(mutex)(&cdc_pinctrl_lock);
 	struct msm_cdc_pinctrl_info *gpio_data;
 
 	gpio_data = msm_cdc_pinctrl_get_gpiodata(np);
-	if (!gpio_data)
-		return -EINVAL;
-
-	if (!gpio_data->pinctrl_active) {
-		pr_err_ratelimited("%s: pinctrl active state is null\n", __func__);
-		return -EINVAL;
-	}
-	gpio_data->state = true;
-
-	return pinctrl_select_state(gpio_data->pinctrl,
-				    gpio_data->pinctrl_active);
+	if (IS_ERR(gpio_data))
+		return PTR_ERR(gpio_data);
+	return msm_cdc_pinctrl_apply(gpio_data, gpio_data->pinctrl_active, true);
 }
 EXPORT_SYMBOL(msm_cdc_pinctrl_select_active_state);
 
@@ -170,11 +167,12 @@ EXPORT_SYMBOL(msm_cdc_pinctrl_select_active_state);
  */
 int msm_cdc_pinctrl_get_state(struct device_node *np)
 {
+	guard(mutex)(&cdc_pinctrl_lock);
 	struct msm_cdc_pinctrl_info *gpio_data;
 
 	gpio_data = msm_cdc_pinctrl_get_gpiodata(np);
-	if (!gpio_data)
-		return -EINVAL;
+	if (IS_ERR(gpio_data))
+		return PTR_ERR(gpio_data);
 
 	return gpio_data->state;
 }
@@ -189,13 +187,14 @@ EXPORT_SYMBOL(msm_cdc_pinctrl_get_state);
  */
 int msm_cdc_pinctrl_set_wakeup_capable(struct device_node *np, bool enable)
 {
+	guard(mutex)(&cdc_pinctrl_lock);
 	struct msm_cdc_pinctrl_info *gpio_data;
 	int ret = 0;
 	u32 i = 0, temp = 0;
 
 	gpio_data = msm_cdc_pinctrl_get_gpiodata(np);
-	if (!gpio_data)
-		return -EINVAL;
+	if (IS_ERR(gpio_data))
+		return PTR_ERR(gpio_data);
 
 	if (gpio_data->wakeup_capable) {
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 18, 0)
@@ -258,7 +257,7 @@ static int msm_cdc_pinctrl_probe(struct platform_device *pdev)
 	if (IS_ERR_OR_NULL(gpio_data->pinctrl)) {
 		dev_err(&pdev->dev, "%s: Cannot get cdc gpio pinctrl:%ld\n",
 			__func__, PTR_ERR(gpio_data->pinctrl));
-		ret = PTR_ERR(gpio_data->pinctrl);
+		ret = gpio_data->pinctrl ? PTR_ERR(gpio_data->pinctrl) : -ENODEV;
 		goto err_pctrl_get;
 	}
 
@@ -267,7 +266,8 @@ static int msm_cdc_pinctrl_probe(struct platform_device *pdev)
 	if (IS_ERR_OR_NULL(gpio_data->pinctrl_active)) {
 		dev_err(&pdev->dev, "%s: Cannot get aud_active pinctrl state:%ld\n",
 			__func__, PTR_ERR(gpio_data->pinctrl_active));
-		ret = PTR_ERR(gpio_data->pinctrl_active);
+		ret = gpio_data->pinctrl_active ?
+			PTR_ERR(gpio_data->pinctrl_active) : -ENODEV;
 		goto err_lookup_state;
 	}
 
@@ -276,7 +276,8 @@ static int msm_cdc_pinctrl_probe(struct platform_device *pdev)
 	if (IS_ERR_OR_NULL(gpio_data->pinctrl_sleep)) {
 		dev_err(&pdev->dev, "%s: Cannot get aud_sleep pinctrl state:%ld\n",
 			__func__, PTR_ERR(gpio_data->pinctrl_sleep));
-		ret = PTR_ERR(gpio_data->pinctrl_sleep);
+		ret = gpio_data->pinctrl_sleep ?
+			PTR_ERR(gpio_data->pinctrl_sleep) : -ENODEV;
 		goto err_lookup_state;
 	}
 
@@ -292,15 +293,21 @@ static int msm_cdc_pinctrl_probe(struct platform_device *pdev)
 		/* Set pinctrl state to aud_sleep by default */
 		ret = pinctrl_select_state(gpio_data->pinctrl,
 					   gpio_data->pinctrl_sleep);
-		if (ret)
+		if (ret) {
 			dev_err(&pdev->dev, "%s: set cdc gpio sleep state fail: %d\n",
 				__func__, ret);
+			goto err_lookup_state;
+		}
 	}
 
 
 	count = of_property_count_u32_elems(pdev->dev.of_node, "qcom,chip-wakeup-reg");
 	if (count <= 0)
 		goto cdc_tlmm_gpio;
+	if (count > MAX_GPIOS) {
+		ret = -EINVAL;
+		goto err_lookup_state;
+	}
 	if (!of_property_read_u32_array(pdev->dev.of_node, "qcom,chip-wakeup-reg",
 				chip_wakeup_reg, count)) {
 		if (of_property_read_u32_array(pdev->dev.of_node,
@@ -308,24 +315,31 @@ static int msm_cdc_pinctrl_probe(struct platform_device *pdev)
 					   gpio_data->chip_wakeup_maskbit, count)) {
 			dev_err(&pdev->dev,
 				"chip-wakeup-maskbit needed if chip-wakeup-reg is defined!\n");
-			goto cdc_tlmm_gpio;
+			ret = -EINVAL;
+			goto err_lookup_state;
 		}
-		gpio_data->chip_wakeup_reg = true;
 		for (i = 0; i < count; i++) {
+			if (gpio_data->chip_wakeup_maskbit[i] >= 32) {
+				ret = -EINVAL;
+				goto err_lookup_state;
+			}
 			gpio_data->chip_wakeup_register[i] =
 				devm_ioremap(&pdev->dev, chip_wakeup_reg[i], 0x4);
+			if (!gpio_data->chip_wakeup_register[i]) {
+				ret = -ENOMEM;
+				goto err_lookup_state;
+			}
 		}
+		gpio_data->chip_wakeup_reg = true;
 		if (!of_property_read_u32_array(pdev->dev.of_node,
 					"qcom,chip-wakeup-default-val",
 					chip_wakeup_default_val, count)) {
 			for (i = 0; i < count; i++) {
 				temp = ioread32(gpio_data->chip_wakeup_register[i]);
 				if (chip_wakeup_default_val[i])
-					temp |= (1 <<
-						 gpio_data->chip_wakeup_maskbit[i]);
+					temp |= BIT(gpio_data->chip_wakeup_maskbit[i]);
 				else
-					temp &= ~(1 <<
-						  gpio_data->chip_wakeup_maskbit[i]);
+					temp &= ~BIT(gpio_data->chip_wakeup_maskbit[i]);
 				iowrite32(temp, gpio_data->chip_wakeup_register[i]);
 			}
 		}
@@ -349,6 +363,10 @@ cdc_tlmm_gpio:
 cdc_rst:
 	gpio_data->gpio = of_get_named_gpio(pdev->dev.of_node,
 					    "qcom,cdc-rst-n-gpio", 0);
+	if (gpio_data->gpio == -EPROBE_DEFER) {
+		ret = -EPROBE_DEFER;
+		goto err_lookup_state;
+	}
 	if (gpio_is_valid(gpio_data->gpio)) {
 		ret = gpio_request(gpio_data->gpio, "MSM_CDC_RESET");
 		if (ret) {
@@ -358,7 +376,9 @@ cdc_rst:
 		}
 	}
 
+	mutex_lock(&cdc_pinctrl_lock);
 	dev_set_drvdata(&pdev->dev, gpio_data);
+	mutex_unlock(&cdc_pinctrl_lock);
 	return 0;
 
 err_lookup_state:
@@ -376,7 +396,10 @@ static int msm_cdc_pinctrl_remove(struct platform_device *pdev)
 {
 	struct msm_cdc_pinctrl_info *gpio_data;
 
+	mutex_lock(&cdc_pinctrl_lock);
 	gpio_data = dev_get_drvdata(&pdev->dev);
+	dev_set_drvdata(&pdev->dev, NULL);
+	mutex_unlock(&cdc_pinctrl_lock);
 
 	/* to free the requested gpio before exiting */
 	if (gpio_data) {
@@ -421,3 +444,4 @@ void msm_cdc_pinctrl_drv_exit(void)
 }
 MODULE_DESCRIPTION("MSM CODEC pin control platform driver");
 MODULE_LICENSE("GPL v2");
+MODULE_VERSION("myron-v44-lpass");
