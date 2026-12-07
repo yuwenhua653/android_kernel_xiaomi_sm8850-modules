@@ -8,6 +8,7 @@
 #include <cam_sensor_cmn_header.h>
 #include "cam_actuator_core.h"
 #include "cam_sensor_util.h"
+#include "cam_nezha_focus_trace.h"
 #include "cam_trace.h"
 #include "cam_common_util.h"
 #include "cam_packet_util.h"
@@ -271,6 +272,8 @@ int32_t cam_actuator_apply_settings(struct cam_actuator_ctrl_t *a_ctrl,
 		rc = cam_actuator_i2c_modes_util(
 			&(a_ctrl->io_master_info),
 			i2c_list, false);
+		cam_nezha_focus_trace("actuator", a_ctrl->soc_info.index,
+			i2c_set->request_id, i2c_list, rc);
 		if (rc < 0) {
 			CAM_ERR(CAM_ACTUATOR,
 				"Failed to apply settings: %d",
@@ -927,6 +930,8 @@ int32_t cam_actuator_i2c_pkt_parse(struct cam_actuator_ctrl_t *a_ctrl,
 			goto end;
 		}
 		rc = cam_actuator_update_req_mgr(a_ctrl, csl_packet);
+		cam_nezha_focus_submit("actuator", a_ctrl->soc_info.index,
+			csl_packet->header.request_id, false, rc);
 		if (rc) {
 			CAM_ERR(CAM_ACTUATOR,
 				"Failed in adding request to request manager");
@@ -964,6 +969,8 @@ int32_t cam_actuator_i2c_pkt_parse(struct cam_actuator_ctrl_t *a_ctrl,
 		}
 
 		rc = cam_actuator_update_req_mgr(a_ctrl, csl_packet);
+		cam_nezha_focus_submit("actuator", a_ctrl->soc_info.index,
+			csl_packet->header.request_id, true, rc);
 		if (rc) {
 			CAM_ERR(CAM_ACTUATOR,
 				"Failed in adding request to request manager");
@@ -1032,6 +1039,8 @@ int32_t cam_actuator_i2c_pkt_parse(struct cam_actuator_ctrl_t *a_ctrl,
 		rc = cam_sensor_i2c_read_lens_data(
 			&i2c_read_settings,
 			&a_ctrl->io_master_info);
+		cam_nezha_focus_reply("actuator", a_ctrl->soc_info.index,
+			csl_packet->header.request_id, &i2c_read_settings, rc);
 		if (rc < 0) {
 			CAM_ERR(CAM_ACTUATOR, "cannot read data, rc:%d", rc);
 			delete_request(&i2c_read_settings);
@@ -1236,6 +1245,7 @@ int32_t cam_actuator_driver_cmd(struct cam_actuator_ctrl_t *a_ctrl,
 		struct cam_sensor_acquire_dev actuator_acq_dev;
 		struct cam_create_dev_hdl bridge_params;
 
+		cam_nezha_focus_open("actuator", a_ctrl->soc_info.index);
 		if (READ_ONCE(a_ctrl->is_deferred_park_lens)) {
 			rc = cam_actuator_wait_for_park_done(a_ctrl);
 			if (rc)

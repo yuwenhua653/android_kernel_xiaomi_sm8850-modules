@@ -46,6 +46,7 @@ struct camera_io_master{int master_type;struct cci *cci_client;};
 #define CAM_ERR(...) ((void)0)
 #define CAM_WARN(...) ((void)0)
 #define CAM_DBG(...) ((void)0)
+#define cam_nezha_focus_open(...) ((void)0)
 #define READ_ONCE(x) (x)
 enum {CAM_ACTUATOR_INIT, CAM_ACTUATOR_ACQUIRE, CAM_ACTUATOR_CONFIG, CAM_ACTUATOR_START};
 enum {CAM_OIS_INIT, CAM_OIS_ACQUIRE, CAM_OIS_CONFIG, CAM_OIS_START};

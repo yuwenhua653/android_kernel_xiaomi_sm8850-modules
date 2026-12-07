@@ -8,6 +8,7 @@
 #include <cam_sensor_cmn_header.h>
 #include "cam_zoom_core.h"
 #include "cam_sensor_util.h"
+#include "cam_nezha_focus_trace.h"
 #include "cam_trace.h"
 #include "cam_common_util.h"
 #include "cam_packet_util.h"
@@ -360,6 +361,8 @@ int32_t cam_zoom_apply_settings(struct cam_zoom_ctrl_t *z_ctrl,
 		rc = cam_zoom_i2c_modes_util(
 			&(z_ctrl->io_master_info),
 			i2c_list);
+		cam_nezha_focus_trace("zoom", z_ctrl->soc_info.index,
+			i2c_set->request_id, i2c_list, rc);
 		if (rc < 0) {
 			CAM_ERR(CAM_ZOOM, "Failed to apply settings: %d", rc);
 		} else {
@@ -386,7 +389,11 @@ int32_t cam_zoom_apply_settings(struct cam_zoom_ctrl_t *z_ctrl,
 				}
 			}
 		}
-		/* xiaomi dev protection add*/
+		/* Keep the explicit vendor protection decision above. A later
+		 * successful write cannot complete an earlier failed move.
+		 */
+		if (IS_ENABLED(CONFIG_TARGET_PRODUCT_NEZHA) && rc < 0)
+			return rc;
 	}
 
 	return rc;
@@ -1207,6 +1214,8 @@ int32_t cam_zoom_i2c_pkt_parse(struct cam_zoom_ctrl_t *z_ctrl,
 			goto end;
 		}
 		rc = cam_zoom_update_req_mgr(z_ctrl, csl_packet);
+		cam_nezha_focus_submit("zoom", z_ctrl->soc_info.index,
+			csl_packet->header.request_id, false, rc);
 		if (rc) {
 			CAM_ERR(CAM_ZOOM,
 				"Failed in adding request to request manager");
@@ -1245,6 +1254,8 @@ int32_t cam_zoom_i2c_pkt_parse(struct cam_zoom_ctrl_t *z_ctrl,
 		}
 
 		rc = cam_zoom_update_req_mgr(z_ctrl, csl_packet);
+		cam_nezha_focus_submit("zoom", z_ctrl->soc_info.index,
+			csl_packet->header.request_id, true, rc);
 		if (rc) {
 			CAM_ERR(CAM_ZOOM,
 				"Failed in adding request to request manager");
@@ -1270,6 +1281,8 @@ int32_t cam_zoom_i2c_pkt_parse(struct cam_zoom_ctrl_t *z_ctrl,
 		uint64_t qtime_ns;
 		struct cam_buf_io_cfg *io_cfg;
 		struct i2c_settings_array i2c_read_settings;
+		LIST_HEAD(read_buffers);
+		int cleanup;
 
 		if (z_ctrl->cam_zoom_state < CAM_ZOOM_CONFIG) {
 			rc = -EINVAL;
@@ -1303,9 +1316,8 @@ int32_t cam_zoom_i2c_pkt_parse(struct cam_zoom_ctrl_t *z_ctrl,
 		cmd_desc = (struct cam_cmd_buf_desc *)(offset);
 		i2c_read_settings.is_settings_valid = 1;
 		i2c_read_settings.request_id = 0;
-		rc = cam_sensor_i2c_command_parser(&z_ctrl->io_master_info,
-			&i2c_read_settings,
-			cmd_desc, 1, io_cfg);
+		rc = cam_sensor_parse_lens_read(&z_ctrl->io_master_info,
+			&i2c_read_settings, cmd_desc, io_cfg, &read_buffers);
 		if (rc < 0) {
 			CAM_ERR(CAM_ZOOM,
 				"zoom read pkt parsing failed: %d", rc);
@@ -1315,18 +1327,18 @@ int32_t cam_zoom_i2c_pkt_parse(struct cam_zoom_ctrl_t *z_ctrl,
 		rc = cam_sensor_i2c_read_data(
 			&i2c_read_settings,
 			&z_ctrl->io_master_info);
+		cam_nezha_focus_reply("zoom", z_ctrl->soc_info.index,
+			csl_packet->header.request_id, &i2c_read_settings, rc);
 		if (rc < 0) {
 			CAM_ERR(CAM_ZOOM, "cannot read data, rc:%d", rc);
-			delete_request(&i2c_read_settings);
-			goto end;
+			goto release_zoom_read;
 		}
 
 		if (csl_packet->num_io_configs > 1) {
 			rc = cam_sensor_util_get_current_qtimer_ns(&qtime_ns);
 			if (rc < 0) {
-				CAM_ERR(CAM_SENSOR, "failed to get qtimer rc:%d");
-				delete_request(&i2c_read_settings);
-				return rc;
+				CAM_ERR(CAM_ZOOM, "Failed to get qtimer: %d", rc);
+				goto release_zoom_read;
 			}
 
 			rc = cam_sensor_util_write_qtimer_to_io_buffer(
@@ -1334,17 +1346,15 @@ int32_t cam_zoom_i2c_pkt_parse(struct cam_zoom_ctrl_t *z_ctrl,
 			if (rc < 0) {
 				CAM_ERR(CAM_ZOOM,
 					"write qtimer failed rc: %d", rc);
-				delete_request(&i2c_read_settings);
-				return rc;
+				goto release_zoom_read;
 			}
 		}
 
-		rc = delete_request(&i2c_read_settings);
-		if (rc < 0) {
-			CAM_ERR(CAM_ZOOM,
-				"Failed in deleting the read settings,rc=%d", rc);
-			goto end;
-		}
+release_zoom_read:
+		cam_sensor_util_release_read_buf(&read_buffers);
+		cleanup = delete_request(&i2c_read_settings);
+		if (!rc)
+			rc = cleanup;
 		break;
 	}
 	default:
@@ -1431,6 +1441,7 @@ int32_t cam_zoom_driver_cmd(struct cam_zoom_ctrl_t *z_ctrl,
 		struct cam_sensor_acquire_dev zoom_acq_dev;
 		struct cam_create_dev_hdl bridge_params;
 
+		cam_nezha_focus_open("zoom", z_ctrl->soc_info.index);
 		if (z_ctrl->bridge_intf.device_hdl != -1) {
 			CAM_ERR(CAM_ZOOM, "Device is already acquired");
 			rc = -EINVAL;
@@ -1603,6 +1614,8 @@ int32_t cam_zoom_driver_cmd(struct cam_zoom_ctrl_t *z_ctrl,
 
 		if (z_ctrl->setting_apply_state ==
 			ZOOM_APPLY_SETTINGS_NOW) {
+			int cleanup;
+
 			rc = cam_zoom_apply_settings(z_ctrl,
 				&z_ctrl->i2c_data.init_settings,
 				XM_CMD_DEV_I2C_ZOOM_CMD_TYPE_INIT);
@@ -1622,14 +1635,12 @@ int32_t cam_zoom_driver_cmd(struct cam_zoom_ctrl_t *z_ctrl,
 					rc);
 			}
 
-			/* Delete the request even if the apply is failed */
-			rc = delete_request(&z_ctrl->i2c_data.init_settings);
-			if (rc < 0) {
-				CAM_ERR(CAM_ZOOM,
-					"Failed in Deleting the Init Pkt: %d",
-					rc);
-				goto release_mutex;
-			}
+			cleanup = delete_request(&z_ctrl->i2c_data.init_settings);
+			if (cleanup < 0)
+				CAM_ERR(CAM_ZOOM, "Failed to free move settings: %d",
+					cleanup);
+			if (!IS_ENABLED(CONFIG_TARGET_PRODUCT_NEZHA) || rc >= 0)
+				rc = cleanup;
 		}
 	}
 		break;

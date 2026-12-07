@@ -34,6 +34,7 @@ typedef uint32_t u32;
 #define CAM_ERR(...) ((void)0)
 #define CAM_DBG(...) ((void)0)
 #define CAM_WARN(...) ((void)0)
+#define cam_nezha_focus_trace(...) ((void)0)
 #define I2C_COMPARE_MISMATCH 1
 #define CAMERA_SENSOR_I2C_TYPE_BYTE 1
 #define CAMERA_SENSOR_I2C_TYPE_MAX 5
