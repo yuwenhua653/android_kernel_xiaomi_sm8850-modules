@@ -8730,6 +8730,9 @@ static int cnss_mhi_pm_runtime_put_autosuspend(struct mhi_controller *mhi_ctrl)
 	return cnss_pci_pm_runtime_put_autosuspend(pci_priv, RTPM_ID_MHI);
 }
 
+#endif
+
+#if IS_ENABLED(CONFIG_MHI_BUS_MISC) || LINUX_VERSION_CODE >= KERNEL_VERSION(6, 18, 0)
 static bool cnss_is_tme_supported(struct cnss_pci_data *pci_priv)
 {
 	if (!pci_priv) {
@@ -8746,7 +8749,9 @@ static bool cnss_is_tme_supported(struct cnss_pci_data *pci_priv)
 		return false;
 	}
 }
+#endif
 
+#if IS_ENABLED(CONFIG_MHI_BUS_MISC)
 /**
  * cnss_mhi_misc_init() - Initialize MHI controller with misc functionality
  * @pci_priv: PCI device private data structure
@@ -8762,7 +8767,6 @@ static void cnss_mhi_misc_init(struct cnss_pci_data *pci_priv,
 #endif
 	mhi_ctrl->runtime_get_sync = cnss_mhi_pm_runtime_get_sync;
 	mhi_ctrl->runtime_put_autosuspend = cnss_mhi_pm_runtime_put_autosuspend;
-	mhi_ctrl->tme_supported_image = cnss_is_tme_supported(pci_priv);
 	cnss_set_standard_elf(pci_priv);
 }
 #else
@@ -8842,6 +8846,9 @@ static int cnss_pci_register_mhi(struct cnss_pci_data *pci_priv)
 
 	mhi_ctrl->seg_len = SZ_512K;
 	mhi_ctrl->fbc_download = true;
+#if IS_ENABLED(CONFIG_MHI_BUS_MISC) || LINUX_VERSION_CODE >= KERNEL_VERSION(6, 18, 0)
+	mhi_ctrl->tme_supported_image = cnss_is_tme_supported(pci_priv);
+#endif
 
 	ret = cnss_get_soc_info_pre_mhi(pci_priv);
 	if (ret)
