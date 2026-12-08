@@ -209,10 +209,6 @@ unsigned int rmnet_shs_cpu_prio_dur __read_mostly = 3;
 module_param(rmnet_shs_cpu_prio_dur, uint, 0644);
 MODULE_PARM_DESC(rmnet_shs_cpu_prio_dur, "Staying duration for netrx switch");
 
-unsigned int rmnet_oom_pkt_limit __read_mostly = 5000;
-module_param(rmnet_oom_pkt_limit, uint, 0644);
-MODULE_PARM_DESC(rmnet_oom_pkt_limit, "Max rmnet pre-backlog");
-
 /* Reserve mask is now only indicating audio reservations we are honoring*/
 unsigned int rmnet_shs_reserve_mask __read_mostly = 0;
 module_param(rmnet_shs_reserve_mask, uint, 0644);

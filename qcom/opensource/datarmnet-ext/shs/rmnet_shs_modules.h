@@ -52,7 +52,6 @@ extern unsigned int rmnet_shs_cpu_max_qdiff[MAX_CPUS];
 extern unsigned int rmnet_shs_cpu_ooo_count[MAX_CPUS];
 extern unsigned int rmnet_shs_cpu_max_coresum[MAX_CPUS];
 extern unsigned int rmnet_shs_cpu_prio_dur;
-extern unsigned int rmnet_oom_pkt_limit;
 extern unsigned int rmnet_shs_debug;
 extern unsigned int rmnet_shs_stats_enabled __read_mostly;
 extern unsigned long rmnet_shs_crit_err[RMNET_SHS_CRIT_ERR_MAX];
