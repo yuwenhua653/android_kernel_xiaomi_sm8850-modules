@@ -19,6 +19,11 @@
 #include <linux/msm_dma_iommu_mapping.h>
 #endif
 #include <linux/workqueue.h>
+#include <linux/version.h>
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 18, 0)
+#include <linux/notifier.h>
+#include <linux/qcom-smmu-context.h>
+#endif
 #include <linux/genalloc.h>
 #include <linux/debugfs.h>
 
@@ -167,6 +172,10 @@ struct cam_smmu_multi_region_info {
 };
 
 struct cam_context_bank_info {
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 18, 0)
+	struct notifier_block fault_notifier;
+	bool fault_notifier_registered;
+#endif
 	struct device *dev;
 	struct iommu_domain *domain;
 	dma_addr_t va_start;
@@ -235,7 +244,8 @@ struct cam_iommu_cb_set {
 	u32 cb_num;
 	u32 cb_init_count;
 	struct work_struct smmu_work;
-	struct mutex payload_list_lock;
+	bool fault_work_initialized;
+	spinlock_t payload_list_lock;
 	struct list_head payload_list;
 	struct cam_smmu_debug debug_cfg;
 	struct list_head buf_tracker_free_list;
@@ -683,34 +693,23 @@ static inline int cam_smmu_get_multiregion_client_dev_idx(
 	return 0;
 }
 
-static void cam_smmu_page_fault_work(struct work_struct *work)
+static void cam_smmu_process_fault(struct cam_smmu_work_payload *payload)
 {
-	int idx, j;
-	struct cam_smmu_work_payload *payload;
+	int idx, j, remaining;
 	uint32_t buf_info = 0;
 	struct cam_smmu_pf_info pf_info;
 	bool in_map = false;
-
-	mutex_lock(&iommu_cb_set.payload_list_lock);
-	if (list_empty(&iommu_cb_set.payload_list)) {
-		CAM_ERR(CAM_SMMU, "Payload list empty");
-		mutex_unlock(&iommu_cb_set.payload_list_lock);
-		return;
-	}
-
-	payload = list_first_entry(&iommu_cb_set.payload_list,
-		struct cam_smmu_work_payload,
-		list);
-	list_del(&payload->list);
-	mutex_unlock(&iommu_cb_set.payload_list_lock);
 
 	pf_info = payload->fault;
 
 	/* Dereference the payload to call the handler */
 	idx = payload->idx;
 	/* If fault address is null, found closest buffer is inaccurate */
+	mutex_lock(&iommu_cb_set.cb_info[idx].lock);
 	if (payload->iova)
 		buf_info = cam_smmu_find_closest_mapping(idx, (void *)payload->iova, &in_map);
+
+	mutex_unlock(&iommu_cb_set.cb_info[idx].lock);
 
 	if (buf_info != 0)
 		CAM_INFO(CAM_SMMU, "closest buf 0x%x idx %d", buf_info, idx);
@@ -725,17 +724,44 @@ static void cam_smmu_page_fault_work(struct work_struct *work)
 	pf_info.fault_dev_found = false;
 	pf_info.must_notify = false;
 
-	for (j = 0; j < iommu_cb_set.cb_info[idx].cb_count &&
-		!pf_info.fault_dev_found; j++) {
-		if ((iommu_cb_set.cb_info[idx].handler[j])) {
-			pf_info.must_notify = ((j+1) == iommu_cb_set.cb_info[idx].cb_count);
-			pf_info.token = iommu_cb_set.cb_info[idx].token[j];
-			iommu_cb_set.cb_info[idx].handler[j](&pf_info);
-		}
+	/* Registration can leave holes; cb_count is not the highest live slot. */
+	remaining = iommu_cb_set.cb_info[idx].cb_count;
+
+	for (j = 0; j < CAM_SMMU_CB_MAX && remaining > 0 && !pf_info.fault_dev_found; j++) {
+		if (!iommu_cb_set.cb_info[idx].handler[j])
+			continue;
+		pf_info.must_notify = (--remaining == 0);
+		pf_info.token = iommu_cb_set.cb_info[idx].token[j];
+		iommu_cb_set.cb_info[idx].handler[j](&pf_info);
 	}
 
+	mutex_lock(&iommu_cb_set.cb_info[idx].lock);
 	cam_smmu_dump_cb_info(idx);
-	CAM_MEM_FREE(payload);
+	mutex_unlock(&iommu_cb_set.cb_info[idx].lock);
+	if (iommu_cb_set.cb_info[idx].non_fatal_faults_en &&
+	    (iommu_cb_set.debug_cfg.fatal_pf_mask & BIT(idx)))
+		CAM_TRIGGER_PANIC("SMMU context fault from soc: %s[cb_idx: %u]",
+				  iommu_cb_set.cb_info[idx].name[0], idx);
+	kfree(payload);
+}
+
+static void cam_smmu_page_fault_work(struct work_struct *work)
+{
+	struct cam_smmu_work_payload *payload;
+	unsigned long flags;
+
+	/* schedule_work() coalesces arrivals; drain every queued snapshot. */
+	for (;;) {
+		spin_lock_irqsave(&iommu_cb_set.payload_list_lock, flags);
+		payload = list_first_entry_or_null(&iommu_cb_set.payload_list,
+					struct cam_smmu_work_payload, list);
+		if (payload)
+			list_del(&payload->list);
+		spin_unlock_irqrestore(&iommu_cb_set.payload_list_lock, flags);
+		if (!payload)
+			break;
+		cam_smmu_process_fault(payload);
+	}
 }
 
 static void cam_smmu_dump_cb_info(int idx)
@@ -938,7 +964,7 @@ void cam_smmu_set_client_page_fault_handler(int handle,
 
 		iommu_cb_set.cb_info[idx].cb_count++;
 
-		for (i = 0; i < iommu_cb_set.cb_info[idx].cb_count; i++) {
+		for (i = 0; i < CAM_SMMU_CB_MAX; i++) {
 			if (iommu_cb_set.cb_info[idx].token[i] == NULL) {
 				iommu_cb_set.cb_info[idx].token[i] = token;
 				iommu_cb_set.cb_info[idx].handler[i] =
@@ -1005,72 +1031,118 @@ void cam_smmu_unset_client_page_fault_handler(int handle, void *token)
 	mutex_unlock(&iommu_cb_set.cb_info[idx].lock);
 }
 
-static int cam_smmu_iommu_fault_handler(struct iommu_domain *domain,
-	struct device *dev, unsigned long iova,
-	int flags, void *token)
+static void cam_smmu_queue_fault(struct cam_context_bank_info *cb,
+				 unsigned long iova, int flags)
 {
-	char *cb_name;
-	int idx;
 	struct cam_smmu_work_payload *payload;
+	unsigned long irqflags;
 
-	if (!token) {
-		CAM_ERR(CAM_SMMU,
-			"token is NULL, domain = %pK, device = %pK,iova = 0x%lx, flags = 0x%x",
-			domain, dev, iova, flags);
-		return 0;
-	}
-
-	cb_name = (char *)token;
-	/* Check whether it is in the table */
-	for (idx = 0; idx < iommu_cb_set.cb_num; idx++) {
-		if (!strcmp(iommu_cb_set.cb_info[idx].name[0], cb_name))
-			break;
-	}
-
-	if (idx < 0 || idx >= iommu_cb_set.cb_num) {
-		CAM_ERR(CAM_SMMU,
-			"index is invalid, index = %d, token = %s, cb_num = %s",
-			idx, cb_name, iommu_cb_set.cb_num);
-		return 0;
-	}
-
-	if (++iommu_cb_set.cb_info[idx].pf_count > g_num_pf_handled) {
-		CAM_INFO_RATE_LIMIT(CAM_SMMU, "PF already handled %d %d %d",
-			g_num_pf_handled, idx,
-			iommu_cb_set.cb_info[idx].pf_count);
-		return 0;
-	}
-
-	payload = CAM_MEM_ZALLOC(sizeof(struct cam_smmu_work_payload), GFP_ATOMIC);
+	/* This runs in an atomic SMMU notifier. No mutexes or client callbacks. */
+	payload = kzalloc(sizeof(*payload), GFP_ATOMIC);
 	if (!payload)
-		return 0;
-
-	/* Capture the port IDs before another fault can reuse this context bank. */
-	cam_check_iommu_faults(domain, &payload->fault);
-	payload->domain = domain;
-	payload->dev = dev;
+		return;
+	/* Snapshot the syndrome before SMMU clears it or another IRQ replaces it. */
+	cam_check_iommu_faults(cb->domain, &payload->fault);
+	payload->domain = cb->domain;
+	payload->dev = cb->dev;
 	payload->iova = iova;
 	payload->flags = flags;
-	payload->token = token;
-	payload->idx = idx;
+	payload->token = (void *)cb->name[0];
+	payload->idx = cb - iommu_cb_set.cb_info;
 
-	mutex_lock(&iommu_cb_set.payload_list_lock);
-	list_add_tail(&payload->list, &iommu_cb_set.payload_list);
-	mutex_unlock(&iommu_cb_set.payload_list_lock);
-
-	cam_smmu_page_fault_work(&iommu_cb_set.smmu_work);
-
-	/*
-	 * If cb has faults marked as non-fatal, but if the debugfs is set for panic
-	 * trigger a panic on fault
-	 */
-	if (iommu_cb_set.cb_info[idx].non_fatal_faults_en) {
-		if (iommu_cb_set.debug_cfg.fatal_pf_mask & BIT(idx))
-			CAM_TRIGGER_PANIC("SMMU context fault from soc: %s[cb_idx: %u]",
-				iommu_cb_set.cb_info[idx].name[0], idx);
+	spin_lock_irqsave(&iommu_cb_set.payload_list_lock, irqflags);
+	if (cb->pf_count >= READ_ONCE(g_num_pf_handled)) {
+		spin_unlock_irqrestore(&iommu_cb_set.payload_list_lock, irqflags);
+		kfree(payload);
+		return;
 	}
+	cb->pf_count++;
+	list_add_tail(&payload->list, &iommu_cb_set.payload_list);
+	spin_unlock_irqrestore(&iommu_cb_set.payload_list_lock, irqflags);
+	schedule_work(&iommu_cb_set.smmu_work);
+}
 
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 18, 0)
+static int cam_smmu_fault_notify(struct notifier_block *nb,
+				 unsigned long flags, void *data)
+{
+	struct cam_context_bank_info *cb = container_of(nb,
+					struct cam_context_bank_info, fault_notifier);
+
+	cam_smmu_queue_fault(cb, *(u64 *)data, flags);
+	return NOTIFY_OK;
+}
+
+static int cam_smmu_start_fault_observer(struct cam_context_bank_info *cb)
+{
+	int rc;
+
+	cb->fault_notifier.notifier_call = cam_smmu_fault_notify;
+	rc = qcom_smmu_register_fault_notifier(cb->domain, &cb->fault_notifier);
+	cb->fault_notifier_registered = !rc;
+	return rc;
+}
+
+static void cam_smmu_stop_fault_observer(struct cam_context_bank_info *cb)
+{
+	if (!cb->fault_notifier_registered)
+		return;
+	qcom_smmu_unregister_fault_notifier(cb->domain, &cb->fault_notifier);
+	cb->fault_notifier_registered = false;
+}
+#else
+static int cam_smmu_iommu_fault_handler(struct iommu_domain *domain,
+	struct device *dev, unsigned long iova, int flags, void *token)
+{
+	cam_smmu_queue_fault(token, iova, flags);
 	return -ENOSYS;
+}
+
+static int cam_smmu_start_fault_observer(struct cam_context_bank_info *cb)
+{
+	iommu_set_fault_handler(cb->domain, cam_smmu_iommu_fault_handler, cb);
+	return 0;
+}
+
+static void cam_smmu_stop_fault_observer(struct cam_context_bank_info *cb)
+{
+	if (cb->io_support && cb->domain)
+		iommu_set_fault_handler(cb->domain, NULL, NULL);
+}
+#endif
+
+void cam_smmu_stop_faults(void)
+{
+	int i;
+
+	for (i = 0; i < iommu_cb_set.cb_num; i++)
+		cam_smmu_stop_fault_observer(&iommu_cb_set.cb_info[i]);
+	/* All IRQ producers are detached before callbacks or domains are freed. */
+	if (iommu_cb_set.fault_work_initialized)
+		flush_work(&iommu_cb_set.smmu_work);
+}
+
+int cam_smmu_start_faults(void)
+{
+	int i, rc;
+
+	/* Registration is delayed until every camera component/client is bound.
+	 * A partial component_bind_all() unwind therefore has no IRQ producers.
+	 */
+	for (i = 0; i < iommu_cb_set.cb_num; i++) {
+		struct cam_context_bank_info *cb = &iommu_cb_set.cb_info[i];
+
+		if (!cb->io_support || !cb->domain)
+			continue;
+		rc = cam_smmu_start_fault_observer(cb);
+		if (rc) {
+			CAM_ERR(CAM_SMMU, "%s: fault observer registration failed: %d",
+				cb->name[0], rc);
+			cam_smmu_stop_faults();
+			return rc;
+		}
+	}
+	return 0;
 }
 
 int cam_smmu_is_cb_non_fatal_fault_en(int smmu_hdl, bool *non_fatal_en)
@@ -1098,8 +1170,12 @@ void cam_smmu_reset_cb_page_fault_cnt(void)
 {
 	int idx;
 
+	unsigned long flags;
+
+	spin_lock_irqsave(&iommu_cb_set.payload_list_lock, flags);
 	for (idx = 0; idx < iommu_cb_set.cb_num; idx++)
 		iommu_cb_set.cb_info[idx].pf_count = 0;
+	spin_unlock_irqrestore(&iommu_cb_set.payload_list_lock, flags);
 
 }
 
@@ -4483,6 +4559,10 @@ int cam_smmu_destroy_handle(int handle)
 		iommu_cb_set.cb_info[idx].secure_count--;
 		if (iommu_cb_set.cb_info[idx].secure_count == 0) {
 			iommu_cb_set.cb_info[idx].cb_count = 0;
+			memset(iommu_cb_set.cb_info[idx].handler, 0,
+				sizeof(iommu_cb_set.cb_info[idx].handler));
+			memset(iommu_cb_set.cb_info[idx].token, 0,
+				sizeof(iommu_cb_set.cb_info[idx].token));
 			iommu_cb_set.cb_info[idx].handle = HANDLE_INIT;
 		}
 
@@ -4496,6 +4576,10 @@ int cam_smmu_destroy_handle(int handle)
 
 		if (!iommu_cb_set.cb_info[idx].device_count) {
 			iommu_cb_set.cb_info[idx].cb_count = 0;
+			memset(iommu_cb_set.cb_info[idx].handler, 0,
+				sizeof(iommu_cb_set.cb_info[idx].handler));
+			memset(iommu_cb_set.cb_info[idx].token, 0,
+				sizeof(iommu_cb_set.cb_info[idx].token));
 			iommu_cb_set.cb_info[idx].handle = HANDLE_INIT;
 		}
 		mutex_unlock(&iommu_cb_set.cb_info[idx].lock);
@@ -4504,6 +4588,10 @@ int cam_smmu_destroy_handle(int handle)
 
 	iommu_cb_set.cb_info[idx].device_count = 0;
 	iommu_cb_set.cb_info[idx].cb_count = 0;
+	memset(iommu_cb_set.cb_info[idx].handler, 0,
+		sizeof(iommu_cb_set.cb_info[idx].handler));
+	memset(iommu_cb_set.cb_info[idx].token, 0,
+		sizeof(iommu_cb_set.cb_info[idx].token));
 	iommu_cb_set.cb_info[idx].handle = HANDLE_INIT;
 	mutex_unlock(&iommu_cb_set.cb_info[idx].lock);
 	return 0;
@@ -4536,6 +4624,7 @@ static void cam_smmu_release_cb(struct platform_device *pdev)
 {
 	int i = 0;
 
+	cam_smmu_stop_faults();
 	for (i = 0; i < iommu_cb_set.cb_num; i++)
 		cam_smmu_deinit_cb(&iommu_cb_set.cb_info[i]);
 
@@ -5397,10 +5486,6 @@ static int cam_populate_smmu_context_banks(struct device *dev,
 		goto cb_init_fail;
 	}
 	if (cb->io_support && cb->domain) {
-		iommu_set_fault_handler(cb->domain,
-			cam_smmu_iommu_fault_handler,
-			(void *)cb->name[0]);
-
 		num_fault_props = of_property_count_strings(dev->of_node, "qcom,iommu-faults");
 		if (num_fault_props > 0) {
 			const char *fault_property = NULL;
@@ -5786,7 +5871,8 @@ static int cam_smmu_component_bind(struct device *dev,
 
 	CAM_GET_TIMESTAMP(ts_start);
 	INIT_WORK(&iommu_cb_set.smmu_work, cam_smmu_page_fault_work);
-	mutex_init(&iommu_cb_set.payload_list_lock);
+	iommu_cb_set.fault_work_initialized = true;
+	spin_lock_init(&iommu_cb_set.payload_list_lock);
 	spin_lock_init(&iommu_cb_set.s_lock);
 	INIT_LIST_HEAD(&iommu_cb_set.payload_list);
 	cam_smmu_create_debug_fs();
@@ -5822,7 +5908,8 @@ static void cam_smmu_component_unbind(struct device *dev,
 {
 	struct platform_device *pdev = to_platform_device(dev);
 
-	/* release all the context banks and memory allocated */
+	/* Stop producers and drain callbacks before resetting/freeing the table. */
+	cam_smmu_stop_faults();
 	cam_smmu_reset_iommu_table(CAM_SMMU_TABLE_DEINIT);
 	if (dev && dev->dma_parms) {
 		devm_kfree(dev, dev->dma_parms);

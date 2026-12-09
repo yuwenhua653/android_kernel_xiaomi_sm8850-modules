@@ -19,6 +19,7 @@
 #include <media/cam_defs.h>
 
 #include "cam_req_mgr_dev.h"
+#include "cam_smmu_api.h"
 #include "cam_req_mgr_util.h"
 #include "cam_req_mgr_core.h"
 #include "cam_subdev.h"
@@ -1209,6 +1210,11 @@ static int cam_req_mgr_component_master_bind(struct device *dev)
 		goto sysfs_remove;
 	}
 
+	rc = cam_smmu_start_faults();
+	if (rc) {
+		cam_worker_wrapper_prop_update_deinit();
+		goto sysfs_remove;
+	}
 	return rc;
 
 sysfs_remove:
@@ -1216,6 +1222,7 @@ sysfs_remove:
 unregister_vm_callback:
 	cam_vmrm_unregister_gh_callback();
 unbind_components:
+	cam_smmu_stop_faults();
 	component_unbind_all(dev, NULL);
 req_mgr_device_deinit:
 	cam_req_mgr_destroy_timer_slab();
@@ -1238,6 +1245,9 @@ static void cam_req_mgr_component_master_unbind(struct device *dev)
 {
 	int rc = 0;
 
+	/* Drain deferred SMMU callbacks before any client resources disappear. */
+	cam_smmu_stop_faults();
+
 	rc = cam_vmrm_unregister_gh_callback();
 	if (rc) {
 		CAM_ERR(CAM_CRM,
@@ -1245,7 +1255,7 @@ static void cam_req_mgr_component_master_unbind(struct device *dev)
 		return;
 	}
 
-	/* Unbinding all slave components first */
+	/* Unbind all slave components after their fault observers are stopped. */
 	component_unbind_all(dev, NULL);
 
 	/* Now proceed with unbinding master */

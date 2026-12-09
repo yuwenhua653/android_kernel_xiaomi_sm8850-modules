@@ -340,6 +340,12 @@ int cam_smmu_destroy_handle(int handle);
  */
 int cam_smmu_supports_shared_region(int handle, bool *is_shared);
 
+/* Master component lifetime: start after binding all clients; stop before
+ * unbinding any client so deferred callbacks cannot outlive their tokens.
+ */
+int cam_smmu_start_faults(void);
+void cam_smmu_stop_faults(void);
+
 /**
  * @brief       : Registers smmu fault handler for client
  *
