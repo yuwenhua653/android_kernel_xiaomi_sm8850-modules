@@ -2538,8 +2538,12 @@ int cam_soc_util_clk_enable(struct cam_hw_soc_info *soc_info, int cesta_client_i
 	uint32_t shared_clk_mask;
 	uint32_t clk_id;
 	bool is_src_clk = false;
+	bool hw_vote_attempted = false;
+	unsigned long old_high = 0, old_low = 0;
+	int restore_rc;
 
-	if (!soc_info || (clk_idx < 0) || (apply_level >= CAM_MAX_VOTE)) {
+	if (!soc_info || clk_idx < 0 || apply_level < -1 || apply_level >= CAM_MAX_VOTE ||
+		clk_idx >= (optional_clk ? CAM_SOC_MAX_OPT_CLK : CAM_SOC_MAX_CLK)) {
 		CAM_ERR(CAM_UTIL, "Invalid param %d %d", clk_idx, apply_level);
 		return -EINVAL;
 	}
@@ -2565,6 +2569,9 @@ int cam_soc_util_clk_enable(struct cam_hw_soc_info *soc_info, int cesta_client_i
 		return 0;
 
 	if (is_src_clk && soc_info->is_clk_drv_en && CAM_IS_VALID_CESTA_IDX(cesta_client_idx)) {
+		old_high = soc_info->applied_src_clk_rates.hw_client[cesta_client_idx].high;
+		old_low = soc_info->applied_src_clk_rates.hw_client[cesta_client_idx].low;
+		hw_vote_attempted = true;
 		rc = cam_soc_util_set_cesta_clk_rate(soc_info, cesta_client_idx, clk_rate, clk_rate,
 			&soc_info->applied_src_clk_rates.hw_client[cesta_client_idx].high,
 			&soc_info->applied_src_clk_rates.hw_client[cesta_client_idx].low);
@@ -2572,7 +2579,7 @@ int cam_soc_util_clk_enable(struct cam_hw_soc_info *soc_info, int cesta_client_i
 			CAM_ERR(CAM_UTIL,
 				"[%s] Failed in setting cesta clk rates[high low]:[%ld %ld] client_idx:%d rc:%d",
 				soc_info->dev_name, clk_rate, clk_rate, cesta_client_idx, rc);
-			return rc;
+			goto restore_hw_vote;
 		}
 
 		rc = cam_soc_util_cesta_channel_switch(cesta_client_idx, soc_info->dev_name);
@@ -2580,7 +2587,7 @@ int cam_soc_util_clk_enable(struct cam_hw_soc_info *soc_info, int cesta_client_i
 			CAM_ERR(CAM_UTIL,
 				"[%s] Failed to apply power states for cesta client:%d rc:%d",
 				soc_info->dev_name, cesta_client_idx, rc);
-			return rc;
+			goto restore_hw_vote;
 		}
 
 		if (!clk_ops_profiling_hw_and_sw_voting)
@@ -2592,21 +2599,40 @@ int cam_soc_util_clk_enable(struct cam_hw_soc_info *soc_info, int cesta_client_i
 	if (rc) {
 		CAM_ERR(CAM_UTIL, "[%s] Failed in setting clk rate %ld rc:%d",
 			soc_info->dev_name, clk_rate, rc);
-		return rc;
+		goto restore_hw_vote;
 	}
 
 end:
 	CAM_DBG(CAM_UTIL, "[%s] : clk enable %s", soc_info->dev_name, clk_name);
 
-	if (clk_idx == soc_info->src_clk_idx && soc_info->is_an_opp_device)
-		soc_info->current_main_src_clk_level = apply_level;
-
 	rc = cam_wrapper_clk_prepare_enable(clk, clk_name);
 	if (rc) {
 		CAM_ERR(CAM_UTIL, "enable failed for %s: rc(%d)", clk_name, rc);
-		return rc;
+		goto restore_hw_vote;
 	}
 
+	if (is_src_clk && soc_info->is_an_opp_device)
+		soc_info->current_main_src_clk_level = apply_level;
+	return 0;
+
+restore_hw_vote:
+	if (hw_vote_attempted) {
+		/* Do not disable an unprepared CCF clock. Restore only this client's
+		 * previous HW votes; preserve the original failure if cleanup fails.
+		 */
+		restore_rc = cam_soc_util_set_cesta_clk_rate(soc_info, cesta_client_idx,
+			old_high, old_low, NULL, NULL);
+		if (!restore_rc)
+			restore_rc = cam_soc_util_cesta_channel_switch(cesta_client_idx,
+				soc_info->dev_name);
+		if (restore_rc) {
+			CAM_ERR(CAM_UTIL, "[%s] cesta vote rollback failed client:%d rc:%d",
+				soc_info->dev_name, cesta_client_idx, restore_rc);
+		} else {
+			soc_info->applied_src_clk_rates.hw_client[cesta_client_idx].high = old_high;
+			soc_info->applied_src_clk_rates.hw_client[cesta_client_idx].low = old_low;
+		}
+	}
 	return rc;
 }
 
