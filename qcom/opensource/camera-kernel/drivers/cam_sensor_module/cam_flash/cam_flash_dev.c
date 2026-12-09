@@ -274,77 +274,6 @@ release_mutex:
 	return rc;
 }
 
-static inline int  precise_flash_timer_init(struct cam_flash_ctrl *flash_ctrl)
-{
-	int  rc = 0;
-	char worker_name[CAM_FLASH_WQ_NAME_SIZE];
-	struct cam_worker_wrapper_init_args worker_init_args = {0};
-
-	if (!flash_ctrl) {
-		CAM_ERR(CAM_FLASH, "Fctrl is NULL");
-		return -EINVAL;
-	}
-
-	flash_ctrl->precise_flash.on_time_ms = 0;
-	flash_ctrl->precise_flash.off_time_ms = 0;
-	cam_hrtimer_setup(&flash_ctrl->precise_flash.on_timer,
-		&flash_ctrl->precise_flash.off_timer,
-		on_timer_function, off_timer_function);
-	flash_ctrl->precise_flash.enabled = false;
-	flash_ctrl->precise_flash.timer_state = TIMER_STATE_INIT;
-
-	snprintf(worker_name, CAM_FLASH_WQ_NAME_SIZE, "%s%d%s", "camflash",
-			flash_ctrl->soc_info.index, "_wq");
-
-	worker_init_args.name = worker_name;
-	worker_init_args.num_tasks = CAM_FLASH_WORKER_NUM_TASK;
-	worker_init_args.max_active = 0;
-	worker_init_args.in_irq = WORKER_USAGE_IRQ;
-	worker_init_args.flag = 0;
-	worker_init_args.priv_data = NULL;
-	worker_init_args.index = 0;
-	worker_init_args.worker_ctx_priv = &flash_ctrl->precise_flash.timer_worker_ctx;
-	rc = cam_worker_wrapper_init(&worker_init_args, WORKER_CLASS_NRT);
-	if (rc) {
-		CAM_ERR(CAM_FLASH, "unable to create worker for %s", worker_name);
-		return rc;
-	}
-
-	for (int i = 0; i < CAM_FLASH_WORKER_NUM_TASK; i++)
-		cam_worker_wrapper_payload_bind(
-			flash_ctrl->precise_flash.timer_worker_ctx, flash_ctrl, i);
-
-	CAM_DBG(CAM_FLASH,
-		"fctrl: %p on_timer: %p off_timer: %p ",
-		flash_ctrl, &flash_ctrl->precise_flash.on_timer,
-		&flash_ctrl->precise_flash.off_timer);
-
-	return rc;
-}
-
-static int precise_flash_timer_deinit(struct cam_flash_ctrl *flash_ctrl)
-{
-	int rc = 0, ret = 0;
-
-	if (!flash_ctrl) {
-		CAM_ERR(CAM_FLASH, "Fctrl is NULL");
-		return -EINVAL;
-	}
-
-	flash_ctrl->precise_flash.enabled = false;
-	flash_ctrl->precise_flash.timer_state = TIMER_STATE_INVALID;
-	cam_worker_wrapper_deinit(flash_ctrl->precise_flash.timer_worker_ctx);
-	rc = hrtimer_cancel(&flash_ctrl->precise_flash.on_timer);
-	if (rc)
-		CAM_ERR(CAM_FLASH,
-			"The HR ON Timer was still in use...rc: %d", rc);
-	ret = hrtimer_cancel(&flash_ctrl->precise_flash.off_timer);
-	if (ret)
-		CAM_ERR(CAM_FLASH,
-			"The HR OFF Timer was still in use...rc: %d", rc);
-
-	return (rc | ret);
-}
 
 static int32_t cam_flash_init_default_params(struct cam_flash_ctrl *fctrl)
 {
@@ -533,15 +462,13 @@ static int cam_flash_init_subdev(struct cam_flash_ctrl *fctrl)
 	fctrl->v4l2_dev_str.token = fctrl;
 	fctrl->v4l2_dev_str.close_seq_prior = CAM_SD_CLOSE_MEDIUM_PRIORITY;
 
+	mutex_init(&fctrl->flash_mutex);
+	cam_flash_init_pulse(fctrl);
 	rc = cam_register_subdev(&(fctrl->v4l2_dev_str));
 	if (rc) {
 		CAM_ERR(CAM_FLASH, "Fail to create subdev with %d", rc);
 		return rc;
 	}
-	rc = precise_flash_timer_init(fctrl);
-	if (rc < 0)
-		CAM_ERR(CAM_FLASH, "Precise Flash Init Failed: rc: %d", rc);
-
 	return rc;
 }
 
@@ -687,8 +614,6 @@ static int cam_flash_component_bind(struct device *dev,
 	fctrl->bridge_intf.ops.flush_req = cam_flash_flush_request;
 	fctrl->last_flush_req = 0;
 
-	mutex_init(&(fctrl->flash_mutex));
-
 	fctrl->flash_state = CAM_FLASH_STATE_INIT;
 	CAM_DBG(CAM_FLASH, "Component bound successfully");
 	CAM_GET_TIMESTAMP(ts_end);
@@ -723,8 +648,8 @@ static void cam_flash_component_unbind(struct device *dev,
 	}
 
 	mutex_lock(&fctrl->flash_mutex);
-	if (precise_flash_timer_deinit(fctrl))
-		CAM_WARN(CAM_FLASH, "hrtimer deinit failed");
+	if (cam_flash_cancel_pulse(fctrl))
+		CAM_WARN(CAM_FLASH, "Failed to extinguish direct flash");
 	cam_flash_shutdown(fctrl);
 	mutex_unlock(&fctrl->flash_mutex);
 	cam_unregister_subdev(&(fctrl->v4l2_dev_str));
@@ -893,7 +818,6 @@ static int cam_flash_i2c_component_bind(struct device *dev,
 	fctrl->bridge_intf.ops.flush_req = cam_flash_flush_request;
 	fctrl->last_flush_req = 0;
 
-	mutex_init(&(fctrl->flash_mutex));
 	fctrl->flash_state = CAM_FLASH_STATE_INIT;
 	CAM_GET_TIMESTAMP(ts_end);
 	CAM_GET_TIMESTAMP_DIFF_IN_MICRO(ts_start, ts_end, microsec);
@@ -932,8 +856,8 @@ static void cam_flash_i2c_component_unbind(struct device *dev,
 		return;
 	}
 
-	if (precise_flash_timer_deinit(fctrl))
-		CAM_WARN(CAM_FLASH, "hrtimer deinit failed");
+	if (cam_flash_cancel_pulse(fctrl))
+		CAM_WARN(CAM_FLASH, "Failed to extinguish direct flash");
 	CAM_INFO(CAM_FLASH, "i2c driver remove invoked");
 	/*Free Allocated Mem */
 	CAM_MEM_FREE(fctrl->i2c_data.per_frame);

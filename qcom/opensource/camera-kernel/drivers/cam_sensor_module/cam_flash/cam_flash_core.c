@@ -262,6 +262,11 @@ int cam_flash_pmic_flush_request(struct cam_flash_ctrl *fctrl,
 		flash_data =
 			&fctrl->per_frame[frame_offset];
 
+		if (flash_data->cmn_attr.request_id != req_id) {
+			if (fctrl->led_cldev_en && fctrl->precise_flash.request_id == req_id)
+				return cam_flash_off(fctrl);
+			return 0;
+		}
 		if (flash_data->opcode ==
 			CAMERA_SENSOR_FLASH_OP_OFF) {
 			is_off_needed = true;
@@ -284,8 +289,9 @@ int cam_flash_pmic_flush_request(struct cam_flash_ctrl *fctrl,
 		return -EINVAL;
 	}
 
-	if (is_off_needed)
-		cam_flash_off(fctrl);
+	if (is_off_needed || (fctrl->led_cldev_en &&
+	    (type == FLUSH_ALL || req_id == fctrl->precise_flash.request_id)))
+		rc = cam_flash_off(fctrl);
 
 	return rc;
 }
@@ -377,139 +383,227 @@ end:
 	return rc;
 }
 
-enum hrtimer_restart off_timer_function(struct hrtimer *timer)
+/*
+ * The LED-class PMIC backend uses sleepable register and power-supply I/O.
+ * Timers only queue work. The flash mutex serializes requests; the workers
+ * never take that mutex, so OFF/flush can synchronously drain both edges.
+ */
+static int cam_flash_direct_off(struct cam_flash_ctrl *fctrl)
 {
-	struct precise_flash_ctrl_t *p_flash = NULL;
-	struct cam_flash_ctrl       *flash_ctrl = NULL;
-	int rc = 0;
-	int i;
+	struct precise_flash_ctrl_t *pulse = &fctrl->precise_flash;
+	int i, rc, first_error = 0;
 
-	if (!timer) {
-		CAM_ERR(CAM_FLASH, "Invalid Timer: %p", timer);
-		return HRTIMER_NORESTART;
+	for_each_set_bit(i, &pulse->active, CAM_FLASH_MAX_LED_TRIGGERS) {
+		if (pulse->torch)
+			rc = led_set_brightness_sync(fctrl->pmic_lcdev[i], LED_OFF);
+		else
+			rc = led_set_flash_strobe(fctrl->pmic_flcdev[i], false);
+		if (!rc)
+			clear_bit(i, &pulse->active);
+		else if (!first_error)
+			first_error = rc;
 	}
-
-	p_flash = container_of(timer,
-		struct precise_flash_ctrl_t, off_timer);
-	flash_ctrl = container_of(p_flash,
-		struct cam_flash_ctrl, precise_flash);
-
-	/* Issue Strobe signal for each channel */
-	for (i = 0; i < flash_ctrl->flash_num_sources; i++)	{
-		CAM_DBG(CAM_FLASH,
-			"LED_FLASH[%d]: set FALSE for LED Flash STROBE", i);
-		rc |= led_set_flash_strobe(flash_ctrl->pmic_flcdev[i], false);
-	}
-
-	if (rc)
-		CAM_ERR(CAM_FLASH,
-			"LED_Flash[%d]: set flash strobe failed, rc=%d", i, rc);
-	else
-		p_flash->enabled = false;
-
-	/* Reset the Timer */
-	flash_ctrl->precise_flash.off_time_ms = 0;
-	flash_ctrl->precise_flash.on_time_ms = 0;
-
-	return HRTIMER_NORESTART;
+	return first_error;
 }
 
-enum hrtimer_restart on_timer_function(struct hrtimer *timer)
+int cam_flash_cancel_pulse(struct cam_flash_ctrl *fctrl)
 {
-	struct precise_flash_ctrl_t *p_flash = NULL;
-	struct cam_flash_ctrl       *flash_ctrl = NULL;
-	int rc = 0;
-	int i;
+	struct precise_flash_ctrl_t *pulse = &fctrl->precise_flash;
 
-	if (!timer) {
-		CAM_ERR(CAM_FLASH, "Invalid Timer: %p", timer);
-		return HRTIMER_NORESTART;
-	}
+	hrtimer_cancel(&pulse->on_timer);
+	cancel_work_sync(&pulse->on_work);
+	hrtimer_cancel(&pulse->off_timer);
+	cancel_work_sync(&pulse->off_work);
+	return cam_flash_direct_off(fctrl);
+}
 
-	CAM_DBG(CAM_FLASH, "timer: %p", timer);
+static int cam_flash_direct_on(struct cam_flash_ctrl *fctrl)
+{
+	struct precise_flash_ctrl_t *pulse = &fctrl->precise_flash;
+	int i, rc;
 
-	p_flash = container_of(timer,
-		struct precise_flash_ctrl_t, on_timer);
-	flash_ctrl = container_of(p_flash,
-		struct cam_flash_ctrl, precise_flash);
-
-	/* Issue Strobe signal for each channel */
-	for (i = 0; i < flash_ctrl->flash_num_sources; i++)	{
-		CAM_DBG(CAM_FLASH,
-			"LED_FLASH[%d]: set TRUE for LED Flash STROBE", i);
-		rc |= led_set_flash_strobe(flash_ctrl->pmic_flcdev[i], true);
-	}
-
-	if (rc < 0) {
-		p_flash->enabled = false;
-		CAM_ERR(CAM_FLASH,
-			"LED_Flash[%d]:set flash strobe failed, rc=%d", i, rc);
-	} else {
-		if (p_flash->off_time_ms) {
-			hrtimer_start(&p_flash->off_timer,
-				ms_to_ktime(p_flash->off_time_ms),
-				HRTIMER_MODE_REL);
+	for_each_set_bit(i, &pulse->selected, CAM_FLASH_MAX_LED_TRIGGERS) {
+		/* A failed bus write can still have reached the PMIC. */
+		set_bit(i, &pulse->active);
+		if (pulse->torch)
+			rc = led_set_brightness_sync(fctrl->pmic_lcdev[i],
+				pulse->brightness[i]);
+		else
+			rc = led_set_flash_strobe(fctrl->pmic_flcdev[i], true);
+		if (rc) {
+			cam_flash_direct_off(fctrl);
+			return rc;
 		}
-		p_flash->enabled = true;
 	}
-
-	return HRTIMER_NORESTART;
-}
-
-static int cam_flash_task_handler(void *priv, void *data)
-{
-	struct cam_flash_ctrl *flash_ctrl = NULL;
-
-	if (!priv) {
-		CAM_ERR(CAM_FLASH,
-			"Invalid params, priv: 0x%x", priv);
-		return -EINVAL;
-	}
-
-	flash_ctrl = (struct cam_flash_ctrl *)priv;
-	hrtimer_start(&flash_ctrl->precise_flash.on_timer,
-		ms_to_ktime(flash_ctrl->precise_flash.on_time_ms),
-		HRTIMER_MODE_REL);
-
+	if (pulse->duration_ns)
+		hrtimer_start(&pulse->off_timer, ns_to_ktime(pulse->duration_ns),
+			HRTIMER_MODE_REL);
 	return 0;
 }
 
-static uint32_t cam_flash_get_max_current(
-	struct led_classdev   *pmic_lcdev,
-	uint32_t     static_max_current)
+static void cam_flash_on_work(struct work_struct *work)
 {
-	int  max_query_current_ma = 0;
-	uint32_t max_current_ma;
-#if IS_REACHABLE(CONFIG_LEDS_QCOM_FLASH)
-	int rc = 0;
+	struct cam_flash_ctrl *fctrl = container_of(work, struct cam_flash_ctrl,
+		precise_flash.on_work);
+	int rc = cam_flash_direct_on(fctrl);
 
-	/* Query the Dynamic max Current from Battery */
-	rc = qcom_flash_led_get_max_avail_current(
-		pmic_lcdev, &max_query_current_ma);
-	if (rc) {
-		CAM_ERR(CAM_FLASH, "Query Current Failed rc: %d", rc);
+	if (rc)
+		CAM_ERR(CAM_FLASH, "Timed flash on failed rc %d", rc);
+}
+
+static void cam_flash_off_work(struct work_struct *work)
+{
+	struct cam_flash_ctrl *fctrl = container_of(work, struct cam_flash_ctrl,
+		precise_flash.off_work);
+	int rc = cam_flash_direct_off(fctrl);
+
+	if (rc)
+		CAM_ERR(CAM_FLASH, "Timed flash off failed rc %d", rc);
+}
+
+static enum hrtimer_restart cam_flash_on_timer(struct hrtimer *timer)
+{
+	struct precise_flash_ctrl_t *pulse = container_of(timer,
+		struct precise_flash_ctrl_t, on_timer);
+
+	queue_work(system_highpri_wq, &pulse->on_work);
+	return HRTIMER_NORESTART;
+}
+
+static enum hrtimer_restart cam_flash_off_timer(struct hrtimer *timer)
+{
+	struct precise_flash_ctrl_t *pulse = container_of(timer,
+		struct precise_flash_ctrl_t, off_timer);
+
+	queue_work(system_highpri_wq, &pulse->off_work);
+	return HRTIMER_NORESTART;
+}
+
+void cam_flash_init_pulse(struct cam_flash_ctrl *fctrl)
+{
+	struct precise_flash_ctrl_t *pulse = &fctrl->precise_flash;
+
+	INIT_WORK(&pulse->on_work, cam_flash_on_work);
+	INIT_WORK(&pulse->off_work, cam_flash_off_work);
+	cam_hrtimer_setup(&pulse->on_timer, &pulse->off_timer,
+		cam_flash_on_timer, cam_flash_off_timer);
+}
+
+static int cam_flash_direct_fire(struct cam_flash_ctrl *fctrl,
+	struct cam_flash_frame_setting *data, enum camera_flash_opcode op)
+{
+	struct cam_flash_private_soc *soc = fctrl->soc_info.soc_private;
+	struct precise_flash_ctrl_t *pulse = &fctrl->precise_flash;
+	bool low = op == CAMERA_SENSOR_FLASH_OP_FIRELOW ||
+		op == CAMERA_SENSOR_FLASH_OP_LOW_FIREDURATION;
+	bool timed_low = op == CAMERA_SENSOR_FLASH_OP_LOW_FIREDURATION;
+	bool timed_high = op == CAMERA_SENSOR_FLASH_OP_FIREDURATION;
+	const u32 *limits = low ? soc->torch_max_current : soc->flash_max_current;
+	u32 target[CAM_FLASH_MAX_LED_TRIGGERS] = { 0 };
+	u32 num_sources = min(data->cmn_attr.count, fctrl->flash_num_sources);
+	u32 total = 0, timeout_us = USEC_PER_SEC;
+	int i, first = -1, budget, rc;
+	u64 duration = data->flash_active_time_ns;
+
+	rc = cam_flash_cancel_pulse(fctrl);
+	if (rc)
+		return rc;
+	if (op < CAMERA_SENSOR_FLASH_OP_FIRELOW || op >= CAMERA_SENSOR_FLASH_OP_MAX)
+		return -EINVAL;
+	if (data->cmn_attr.count > ARRAY_SIZE(target))
+		return -EINVAL;
+	if ((timed_low && !duration) ||
+	    ((timed_low || timed_high) && duration > KTIME_MAX) ||
+	    (timed_high && data->flash_on_wait_time_ns > KTIME_MAX))
+		return -ERANGE;
+
+	/* A camera route can expose one logical LED for a two-slot fire packet. */
+	for (i = 0; i < num_sources; i++) {
+		if (!data->led_current_ma[i])
+			continue;
+		if (!fctrl->pmic_lcdev[i] || !fctrl->pmic_flcdev[i])
+			return -ENODEV;
+		target[i] = min(data->led_current_ma[i], limits[i] / UA_PER_MA);
+		if (!target[i])
+			return -ERANGE;
+		total += target[i];
+		if (first < 0)
+			first = i;
+	}
+	if (!total) {
+		for (; i < data->cmn_attr.count; i++) {
+			if (data->led_current_ma[i])
+				return -ENODEV;
+		}
 		return 0;
 	}
-#else
-	max_query_current_ma = static_max_current / UA_PER_MA;
-#endif
-	/* Derive static max current from DT in mA */
-	max_current_ma = static_max_current / UA_PER_MA;
-	if (max_query_current_ma < max_current_ma) {
-		max_current_ma = max_query_current_ma;
-		CAM_WARN(CAM_FLASH,
-			"static_curr: %d mA > qcurr: %d mA",
-			max_current_ma, max_query_current_ma);
-	}
 
-	return max_current_ma;
+	/* The BQ/PMIC budget is shared by the two emitters. Keep their ratio. */
+	budget = INT_MAX;
+#if IS_REACHABLE(CONFIG_LEDS_QCOM_FLASH)
+	rc = qcom_flash_led_get_max_avail_current(fctrl->pmic_lcdev[first], &budget);
+	if (rc)
+		return rc;
+#endif
+	if (budget <= 0)
+		return -ERANGE;
+	pulse->selected = 0;
+	pulse->torch = low;
+	pulse->request_id = data->cmn_attr.request_id;
+	for (i = 0; i < num_sources; i++) {
+		struct led_classdev_flash *led = fctrl->pmic_flcdev[i];
+		u32 ma = target[i], ua;
+
+		if (!ma)
+			continue;
+		if (total > budget)
+			ma = div_u64((u64)ma * budget, total);
+		if (low) {
+			pulse->brightness[i] = div_u64((u64)ma * LED_FULL,
+				limits[i] / UA_PER_MA);
+			if (!pulse->brightness[i])
+				continue;
+		} else {
+			ua = ma * UA_PER_MA;
+			if (ua < led->brightness.min)
+				continue;
+			/* The LED core otherwise rounds up to the nearest step. */
+			if (led->brightness.step)
+				ua -= (ua - led->brightness.min) % led->brightness.step;
+			rc = led_set_flash_brightness(led, ua);
+			if (rc)
+				return rc;
+			timeout_us = min(timeout_us, led->timeout.max);
+			rc = led_set_flash_timeout(led, timeout_us);
+			if (rc)
+				return rc;
+		}
+		set_bit(i, &pulse->selected);
+	}
+	if (!pulse->selected)
+		return -ERANGE;
+	pulse->duration_ns = 0;
+	if (timed_low)
+		pulse->duration_ns = duration;
+	if (timed_high) {
+		u64 watchdog_ns = (u64)timeout_us * NSEC_PER_USEC;
+
+		if (!watchdog_ns)
+			return -ERANGE;
+		pulse->duration_ns = duration ? min(duration, watchdog_ns) : watchdog_ns;
+		if (data->flash_on_wait_time_ns) {
+			hrtimer_start(&pulse->on_timer, ns_to_ktime(data->flash_on_wait_time_ns),
+				HRTIMER_MODE_REL);
+			return 0;
+		}
+	}
+	return cam_flash_direct_on(fctrl);
 }
 
 static void cam_flash_set_brightness(struct cam_flash_ctrl *flash_ctrl,
 	struct cam_flash_frame_setting *flash_data)
 {
 	struct cam_flash_private_soc *soc_private = NULL;
-	enum led_brightness brightness = LED_OFF;
 	uint32_t curr = 0, max_current = 0;
 	int  i;
 
@@ -530,26 +624,6 @@ static void cam_flash_set_brightness(struct cam_flash_ctrl *flash_ctrl,
 		cam_res_mgr_led_trigger_event(
 			flash_ctrl->torch_trigger[i], curr);
 	}
-	if (flash_ctrl->led_cldev_en == 1) {
-		for (i = 0; (i < flash_ctrl->flash_num_sources) &&
-			(flash_ctrl->pmic_lcdev[i] != NULL); i++) {
-			max_current = cam_flash_get_max_current(flash_ctrl->pmic_lcdev[i],
-				soc_private->torch_max_current[i]);
-			if ((flash_data->led_current_ma[i]) <=
-				max_current)
-				curr = flash_data->led_current_ma[i];
-			else
-				curr = max_current;
-
-			brightness =
-				LED_CURRENT_TO_BRIGHTNESS(
-					curr, (uint32_t)max_current);
-			CAM_DBG(CAM_FLASH,
-				"Led_Torch[%d]: Current: %d max_curr: %d brightness: %d",
-				i, curr, max_current, brightness);
-			led_set_brightness(flash_ctrl->pmic_lcdev[i], brightness);
-		}
-	}
 }
 
 static int cam_flash_ops(struct cam_flash_ctrl *flash_ctrl,
@@ -558,13 +632,14 @@ static int cam_flash_ops(struct cam_flash_ctrl *flash_ctrl,
 	uint32_t curr = 0, max_current = 0;
 	struct cam_flash_private_soc *soc_private = NULL;
 	int i = 0;
-	int rc = 0;
-	struct cam_worker_wrapper_taskdata_args task;
 
 	if (!flash_ctrl || !flash_data) {
 		CAM_ERR(CAM_FLASH, "Fctrl or Data NULL");
 		return -EINVAL;
 	}
+
+	if (flash_ctrl->led_cldev_en)
+		return cam_flash_direct_fire(flash_ctrl, flash_data, op);
 
 	soc_private = (struct cam_flash_private_soc *)
 		flash_ctrl->soc_info.soc_private;
@@ -583,111 +658,8 @@ static int cam_flash_ops(struct cam_flash_ctrl *flash_ctrl,
 				else
 					curr = max_current;
 			}
-			if ((flash_ctrl->led_cldev_en == 1) &&
-				(flash_ctrl->pmic_lcdev[i] != NULL)) {
-				/*flash_max_current[i] is in micro amp*/
-				max_current =
-					cam_flash_get_max_current(flash_ctrl->pmic_lcdev[i],
-					soc_private->flash_max_current[i]);
-				if (flash_data->led_current_ma[i] <=
-					max_current)
-					curr = flash_data->led_current_ma[i];
-				else
-					curr = max_current;
-
-				CAM_DBG(CAM_FLASH, "Led_Flash[%d]: Current: %d mA max_curr: %d mA",
-					i, curr, max_current);
-				curr = curr * UA_PER_MA;
-				rc = led_set_flash_brightness(flash_ctrl->pmic_flcdev[i], curr);
-				if (rc) {
-					CAM_ERR(CAM_FLASH,
-						"LED_Flash[%d]:curr:%d uA set brightness failed, rc=%d",
-						i, curr, rc);
-					return rc;
-				}
-				rc = led_set_flash_timeout(flash_ctrl->pmic_flcdev[i], 1000000);
-				if (rc) {
-					CAM_ERR(CAM_FLASH,
-						"LED_Flash[%d]: set flash timeout failed, rc=%d",
-						i, rc);
-					return rc;
-				}
-				/*Regular Flash Scenario*/
-				if (op != CAMERA_SENSOR_FLASH_OP_FIREDURATION) {
-					rc = led_set_flash_strobe(flash_ctrl->pmic_flcdev[i], true);
-					if (rc) {
-						CAM_ERR(CAM_FLASH,
-							"LED_Flash[%d]: set flash strobe failed, rc=%d",
-							i, rc);
-						return rc;
-					}
-				}
-
-			} else {
-
-				CAM_DBG(CAM_FLASH, "LED_Flash[%d]: Current: %d",
-					i, curr);
-				cam_res_mgr_led_trigger_event(
-					flash_ctrl->flash_trigger[i], curr);
-			}
+			cam_res_mgr_led_trigger_event(flash_ctrl->flash_trigger[i], curr);
 		}
-
-		if ((flash_ctrl->led_cldev_en == 1) &&
-			(op == CAMERA_SENSOR_FLASH_OP_FIREDURATION)) {
-			/*Precise Flash Scenario*/
-			if (flash_ctrl->precise_flash.enabled) {
-				CAM_DBG(CAM_FLASH, "LED_Flash[%d] is already enabled", i);
-				return rc;
-			}
-
-			if (flash_ctrl->precise_flash.timer_state != TIMER_STATE_INIT) {
-				cam_hrtimer_setup(&flash_ctrl->precise_flash.on_timer,
-					&flash_ctrl->precise_flash.off_timer,
-					on_timer_function, off_timer_function);
-			}
-			flash_ctrl->precise_flash.off_time_ms =
-				flash_data->flash_active_time_ms;
-			flash_ctrl->precise_flash.on_time_ms =
-				flash_data->flash_on_wait_time_ms;
-
-			CAM_DBG(CAM_FLASH,
-				"fctrl: %p on_timer: %p off_timer: %p",
-				flash_ctrl, &flash_ctrl->precise_flash.on_timer,
-				&flash_ctrl->precise_flash.off_timer);
-			CAM_DBG(CAM_FLASH,
-				"Precise flash_on time: %u, Precise flash_off time: %u",
-				flash_ctrl->precise_flash.on_time_ms,
-				flash_ctrl->precise_flash.off_time_ms);
-			if (flash_ctrl->precise_flash.on_time_ms) {
-				CAM_DBG(CAM_FLASH,
-					"on_time delay %llu ms ktime: %llu on_timer: %p func: %p",
-					flash_ctrl->precise_flash.on_time_ms,
-					ms_to_ktime(flash_ctrl->precise_flash.on_time_ms),
-					&flash_ctrl->precise_flash.on_timer,
-					flash_ctrl->precise_flash.on_timer.function);
-
-				rc = cam_worker_wrapper_get(
-					flash_ctrl->precise_flash.timer_worker_ctx,
-					&task);
-				if (rc) {
-					CAM_ERR(CAM_FLASH, "cam_flash[%u] No empty task",
-						flash_ctrl->soc_info.index);
-					return -EINVAL;
-				}
-
-				task.task_priority = WORKER_TASK_PRIORITY_0;
-				rc = cam_worker_wrapper_enqueue(
-					flash_ctrl->precise_flash.timer_worker_ctx,
-					&task, flash_ctrl, NULL,
-					cam_flash_task_handler);
-				if (rc) {
-					CAM_ERR(CAM_FLASH,
-						"cam_flash[%u] Failed to schedule task rc:%d",
-						flash_ctrl->soc_info.index, rc);
-				}
-			}
-		}
-
 	} else {
 		CAM_ERR(CAM_FLASH, "Wrong Operation: %d", op);
 		return -EINVAL;
@@ -701,8 +673,8 @@ static int cam_flash_ops(struct cam_flash_ctrl *flash_ctrl,
 			struct flash_led_param param;
 
 			param.off_time_ms =
-				flash_data->flash_active_time_ms;
-			param.on_time_ms = flash_data->flash_on_wait_time_ms;
+				div_u64(flash_data->flash_active_time_ns, NSEC_PER_MSEC);
+			param.on_time_ms = div_u64(flash_data->flash_on_wait_time_ns, NSEC_PER_MSEC);
 			CAM_DBG(CAM_FLASH,
 				"Precise flash_on time: %u, Precise flash_off time: %u",
 				param.on_time_ms, param.off_time_ms);
@@ -731,7 +703,6 @@ static int cam_flash_ops(struct cam_flash_ctrl *flash_ctrl,
 
 int cam_flash_off(struct cam_flash_ctrl *flash_ctrl)
 {
-	int i = 0;
 	int rc = 0;
 
 	if (!flash_ctrl) {
@@ -746,16 +717,8 @@ int cam_flash_off(struct cam_flash_ctrl *flash_ctrl)
 			(enum led_brightness)LED_SWITCH_OFF);
 
 	if (flash_ctrl->flash_type == CAM_FLASH_TYPE_PMIC) {
-		if (flash_ctrl->led_cldev_en == 1) {
-			for (i = 0; i < flash_ctrl->flash_num_sources; i++) {
-				if (flash_ctrl->pmic_lcdev[i] != NULL) {
-					CAM_DBG(CAM_FLASH,
-						"Led_Torch[%d]: brightness: 0 (LED_OFF)", i);
-					led_set_brightness_sync(
-						flash_ctrl->pmic_lcdev[i], LED_OFF);
-				}
-			}
-		}
+		if (flash_ctrl->led_cldev_en)
+			rc = cam_flash_cancel_pulse(flash_ctrl);
 	} else if (flash_ctrl->flash_type == CAM_FLASH_TYPE_I2C) {
 		if (flash_ctrl->i2c_data.streamoff_settings.is_settings_valid &&
 			flash_ctrl->i2c_data.streamoff_settings.request_id == 0) {
@@ -813,16 +776,6 @@ static int cam_flash_high(
 			cam_res_mgr_led_trigger_event(
 				flash_ctrl->torch_trigger[i],
 				LED_OFF);
-	if (flash_ctrl->led_cldev_en == 1) {
-		for (i = 0; i < flash_ctrl->flash_num_sources; i++) {
-			if (flash_ctrl->pmic_lcdev[i] != NULL) {
-				CAM_DBG(CAM_FLASH,
-					"Led_Torch[%d]: brightness: 0 (LED_OFF)", i);
-				led_set_brightness_sync(flash_ctrl->pmic_lcdev[i], LED_OFF);
-			}
-		}
-	}
-
 	rc = cam_flash_ops(flash_ctrl, flash_data,
 		CAMERA_SENSOR_FLASH_OP_FIREHIGH);
 	if (rc)
@@ -846,16 +799,6 @@ static int cam_flash_duration(struct cam_flash_ctrl *fctrl,
 			cam_res_mgr_led_trigger_event(
 				fctrl->torch_trigger[i],
 				LED_OFF);
-
-	if (fctrl->led_cldev_en == 1) {
-		for (i = 0; i < fctrl->flash_num_sources; i++) {
-			if (fctrl->pmic_lcdev[i] != NULL) {
-				CAM_DBG(CAM_FLASH,
-					"Led_Torch[%d]: brightness: 0 (LED_OFF)", i);
-				led_set_brightness_sync(fctrl->pmic_lcdev[i], LED_OFF);
-			}
-		}
-	}
 
 	rc = cam_flash_ops(fctrl, flash_data,
 		CAMERA_SENSOR_FLASH_OP_FIREDURATION);
@@ -1106,6 +1049,18 @@ int cam_flash_pmic_apply_setting(struct cam_flash_ctrl *fctrl,
 	struct cam_flash_frame_setting *flash_data = NULL;
 
 	if (req_id == 0) {
+		flash_data = &fctrl->nrt_info;
+		if (fctrl->led_cldev_en &&
+		    (flash_data->cmn_attr.cmd_type == CAMERA_SENSOR_FLASH_CMD_TYPE_INIT_FIRE ||
+		     flash_data->cmn_attr.cmd_type == CAMERA_SENSOR_FLASH_CMD_TYPE_WIDGET)) {
+			if (!flash_data->cmn_attr.is_settings_valid)
+				return -EINVAL;
+			if (flash_data->opcode == CAMERA_SENSOR_FLASH_OP_OFF)
+				rc = cam_flash_off(fctrl);
+			else
+				rc = cam_flash_direct_fire(fctrl, flash_data, flash_data->opcode);
+			goto nrt_del_req;
+		}
 		if (fctrl->nrt_info.cmn_attr.cmd_type ==
 			CAMERA_SENSOR_FLASH_CMD_TYPE_INIT_FIRE) {
 			flash_data = &fctrl->nrt_info;
@@ -1261,16 +1216,22 @@ int cam_flash_pmic_apply_setting(struct cam_flash_ctrl *fctrl,
 					"Flash off failed %d", rc);
 				goto apply_setting_err;
 			}
-		} else if ((flash_data->opcode ==
-			CAMERA_SENSOR_FLASH_OP_FIREDURATION) &&
+		} else if ((flash_data->opcode == CAMERA_SENSOR_FLASH_OP_FIREDURATION ||
+			flash_data->opcode == CAMERA_SENSOR_FLASH_OP_LOW_FIREDURATION) &&
 			(flash_data->cmn_attr.is_settings_valid) &&
 			(flash_data->cmn_attr.request_id == req_id)) {
 			if (fctrl->flash_state == CAM_FLASH_STATE_START) {
-				rc = cam_flash_duration(fctrl, flash_data);
+				if (flash_data->opcode == CAMERA_SENSOR_FLASH_OP_LOW_FIREDURATION)
+					rc = cam_flash_ops(fctrl, flash_data, flash_data->opcode);
+				else
+					rc = cam_flash_duration(fctrl, flash_data);
 				if (rc) {
 					CAM_ERR(CAM_FLASH,
-						"PreciaseFlash op failed:%d",
-						rc);
+						"Timed flash op %d req %llu count %u sources %u current %u/%u mA duration %llu wait %llu ns failed: %d",
+						flash_data->opcode, req_id, flash_data->cmn_attr.count,
+						fctrl->flash_num_sources, flash_data->led_current_ma[0],
+						flash_data->led_current_ma[1], flash_data->flash_active_time_ns,
+						flash_data->flash_on_wait_time_ns, rc);
 					goto apply_setting_err;
 				}
 			}
@@ -1729,6 +1690,32 @@ put_ref:
 	return rc;
 }
 
+/* FirePMIC in 4.0.7 uses this 32-byte fire command for all three routes. */
+static int cam_flash_decode_fire(const void *buf, size_t len, u8 expected_type,
+	u64 req_id, struct cam_flash_frame_setting *data)
+{
+	struct cam_flash_set_on_off cmd;
+	u32 i;
+
+	data->cmn_attr.is_settings_valid = false;
+	if (len < sizeof(cmd))
+		return -EINVAL;
+	memcpy(&cmd, buf, sizeof(cmd));
+	if (cmd.cmd_type != expected_type || cmd.count > ARRAY_SIZE(data->led_current_ma) ||
+	    cmd.opcode <= CAMERA_SENSOR_FLASH_OP_INVALID || cmd.opcode >= CAMERA_SENSOR_FLASH_OP_MAX)
+		return -EINVAL;
+	*data = (struct cam_flash_frame_setting) {
+		.cmn_attr = { .is_settings_valid = true, .count = cmd.count,
+			.cmd_type = expected_type, .request_id = req_id },
+		.opcode = cmd.opcode,
+		.flash_active_time_ns = cmd.time_on_duration_ns,
+		.flash_on_wait_time_ns = cmd.led_on_wait_time_ns,
+	};
+	for (i = 0; i < cmd.count; i++)
+		data->led_current_ma[i] = cmd.led_current_ma[i];
+	return 0;
+}
+
 static int cam_flash_pmic_query_current(struct cam_flash_ctrl *fctrl,
 	int *current_ma,
 	struct cam_flash_private_soc *soc_private)
@@ -1807,8 +1794,6 @@ int cam_flash_pmic_pkt_parser(struct cam_flash_ctrl *fctrl, void *arg)
 	struct cam_flash_init *cam_flash_info = NULL;
 	struct cam_flash_set_rer *flash_rer_info = NULL;
 	struct cam_flash_set_rer *flash_rer_info_u = NULL;
-	struct cam_flash_set_on_off *flash_operation_info = NULL;
-	struct cam_flash_set_on_off *flash_operation_info_u = NULL;
 	struct cam_flash_frame_setting *flash_data = NULL;
 	struct cam_flash_private_soc *soc_private = NULL;
 
@@ -1923,63 +1908,11 @@ int cam_flash_pmic_pkt_parser(struct cam_flash_ctrl *fctrl, void *arg)
 			CAM_INFO(CAM_FLASH, "INIT_FIRE Operation for dev_hdl: 0x%x",
 				fctrl->bridge_intf.device_hdl);
 
-			if (remain_len < sizeof(struct cam_flash_set_on_off)) {
-				CAM_ERR(CAM_FLASH, "Not enough buffer");
-				rc = -EINVAL;
-				break;
-			}
-
-			flash_operation_info_u =
-				(struct cam_flash_set_on_off *) cmd_buf;
-			if (!flash_operation_info_u) {
-				CAM_ERR(CAM_FLASH,
-					"flash_operation_info Null");
-				rc = -EINVAL;
-				break;
-			}
-
-			count = flash_operation_info_u->count;
-			rc = cam_common_mem_kdup((void**)&flash_operation_info,
-					flash_operation_info_u,
-					sizeof(struct cam_flash_set_on_off));
-			if (rc) {
-				CAM_ERR(CAM_FLASH, "Alloc and copy flash operation info failed");
-				break;
-			}
-
-			if (count != flash_operation_info->count) {
-				CAM_ERR(CAM_FLASH, "Count changed: userspace: %d, kernel: %d",
-					count, flash_operation_info->count);
-				rc = -EINVAL;
-				cam_common_mem_free(flash_operation_info);
-				break;
-			}
-
-			if (flash_operation_info->count >
-				CAM_FLASH_MAX_LED_TRIGGERS) {
-				CAM_ERR(CAM_FLASH, "led count out of limit");
-				rc = -EINVAL;
-				cam_common_mem_free(flash_operation_info);
-				break;
-			}
-			fctrl->nrt_info.cmn_attr.count =
-				flash_operation_info->count;
-			fctrl->nrt_info.cmn_attr.request_id = 0;
-			fctrl->nrt_info.opcode =
-				flash_operation_info->opcode;
-			fctrl->nrt_info.cmn_attr.cmd_type =
-				CAMERA_SENSOR_FLASH_CMD_TYPE_INIT_FIRE;
-			for (i = 0;
-				i < flash_operation_info->count; i++)
-				fctrl->nrt_info.led_current_ma[i] =
-				flash_operation_info->led_current_ma[i];
-
-			rc = fctrl->func_tbl.apply_setting(fctrl, 0);
-			if (rc)
-				CAM_ERR(CAM_FLASH,
-					"Apply setting failed: %d",
-					rc);
-			cam_common_mem_free(flash_operation_info);
+			rc = cam_flash_decode_fire(cmd_buf, remain_len,
+				CAMERA_SENSOR_FLASH_CMD_TYPE_INIT_FIRE,
+				0, &fctrl->nrt_info);
+			if (!rc)
+				rc = fctrl->func_tbl.apply_setting(fctrl, 0);
 			break;
 		}
 		default:
@@ -2007,7 +1940,6 @@ int cam_flash_pmic_pkt_parser(struct cam_flash_ctrl *fctrl, void *arg)
 		}
 
 		flash_data->cmn_attr.request_id = csl_packet->header.request_id;
-		flash_data->cmn_attr.is_settings_valid = true;
 		cmd_desc = (struct cam_cmd_buf_desc *)(offset);
 		rc = cam_mem_get_cpu_buf(cmd_desc->mem_handle,
 			&cmd_buf_ptr, &len_of_buffer);
@@ -2052,72 +1984,9 @@ int cam_flash_pmic_pkt_parser(struct cam_flash_ctrl *fctrl, void *arg)
 				rc = -EINVAL;
 				break;
 			}
-			if (remain_len < sizeof(struct cam_flash_set_on_off)) {
-				CAM_ERR(CAM_FLASH, "Not enough buffer");
-				rc = -EINVAL;
-				break;
-			}
-
-			flash_operation_info_u =
-				(struct cam_flash_set_on_off *) cmd_buf;
-			if (!flash_operation_info_u) {
-				CAM_ERR(CAM_FLASH,
-					"flash_operation_info Null");
-				rc = -EINVAL;
-				break;
-			}
-
-			count = flash_operation_info_u->count;
-			rc = cam_common_mem_kdup((void**)&flash_operation_info,
-					flash_operation_info_u,
-					sizeof(struct cam_flash_set_on_off));
-			if (rc) {
-				CAM_ERR(CAM_FLASH, "Alloc and copy flash operation info failed");
-				break;
-			}
-
-			if (count != flash_operation_info->count) {
-				CAM_ERR(CAM_FLASH, "Count changed: userspace: %d, kernel: %d",
-					count, flash_operation_info->count);
-				rc = -EINVAL;
-				cam_common_mem_free(flash_operation_info);
-				break;
-			}
-
-			if (flash_operation_info->count >
-				CAM_FLASH_MAX_LED_TRIGGERS) {
-				CAM_ERR(CAM_FLASH, "led count out of limit");
-				rc = -EINVAL;
-				cam_common_mem_free(flash_operation_info);
-				break;
-			}
-
-			flash_data->opcode = flash_operation_info->opcode;
-			flash_data->cmn_attr.count =
-				flash_operation_info->count;
-			for (i = 0; i < flash_operation_info->count; i++)
-				flash_data->led_current_ma[i]
-				= flash_operation_info->led_current_ma[i];
-
-			CAM_DBG(CAM_FLASH,
-				"FLASH_CMD_TYPE op:%d, req:%lld",
-				flash_data->opcode, csl_packet->header.request_id);
-
-			if (flash_data->opcode ==
-				CAMERA_SENSOR_FLASH_OP_FIREDURATION) {
-				/* Active time for the preflash */
-				flash_data->flash_active_time_ms =
-				(flash_operation_info->time_on_duration_ns)
-					/ 1000000;
-				flash_data->flash_on_wait_time_ms =
-				(flash_operation_info->led_on_wait_time_ns)
-					/ 1000000;
-				CAM_DBG(CAM_FLASH,
-					"PRECISE FLASH: active wait tme:%llu duration: %llu",
-					flash_data->flash_on_wait_time_ms,
-					flash_data->flash_active_time_ms);
-			}
-			cam_common_mem_free(flash_operation_info);
+			rc = cam_flash_decode_fire(cmd_buf, remain_len,
+				CAMERA_SENSOR_FLASH_CMD_TYPE_FIRE,
+				csl_packet->header.request_id, flash_data);
 			break;
 		}
 		default:
@@ -2133,7 +2002,7 @@ int cam_flash_pmic_pkt_parser(struct cam_flash_ctrl *fctrl, void *arg)
 	case CAM_FLASH_PACKET_OPCODE_NON_REALTIME_SET_OPS: {
 		offset = (uint32_t *)((uint8_t *)&csl_packet->payload_flex +
 			csl_packet->cmd_buf_offset);
-		fctrl->nrt_info.cmn_attr.is_settings_valid = true;
+		fctrl->nrt_info.cmn_attr.is_settings_valid = false;
 		cmd_desc = (struct cam_cmd_buf_desc *)(offset);
 		rc = cam_mem_get_cpu_buf(cmd_desc->mem_handle,
 			&cmd_buf_ptr, &len_of_buffer);
@@ -2166,64 +2035,11 @@ int cam_flash_pmic_pkt_parser(struct cam_flash_ctrl *fctrl, void *arg)
 			CAMERA_SENSOR_FLASH_CMD_TYPE_QUERYCURR : cmn_hdr->cmd_type) {
 		case CAMERA_SENSOR_FLASH_CMD_TYPE_WIDGET: {
 			CAM_DBG(CAM_FLASH, "Widget Flash Operation");
-			if (remain_len < sizeof(struct cam_flash_set_on_off)) {
-				CAM_ERR(CAM_FLASH, "Not enough buffer");
-				rc = -EINVAL;
-				break;
-			}
-
-			flash_operation_info_u =
-				(struct cam_flash_set_on_off *) cmd_buf;
-			if (!flash_operation_info_u) {
-				CAM_ERR(CAM_FLASH,
-					"flash_operation_info Null");
-				rc = -EINVAL;
-				break;
-			}
-
-			count = flash_operation_info_u->count;
-			rc = cam_common_mem_kdup((void**)&flash_operation_info,
-					flash_operation_info_u,
-					sizeof(struct cam_flash_set_on_off));
-			if (rc) {
-				CAM_ERR(CAM_FLASH, "Alloc and copy flash operation info failed");
-				break;
-			}
-
-			if (count != flash_operation_info->count) {
-				CAM_ERR(CAM_FLASH, "Count changed: userspace: %d, kernel: %d",
-					count, flash_operation_info->count);
-				rc = -EINVAL;
-				cam_common_mem_free(flash_operation_info);
-				break;
-			}
-
-			if (flash_operation_info->count >
-				CAM_FLASH_MAX_LED_TRIGGERS) {
-				CAM_ERR(CAM_FLASH, "led count out of limit");
-				rc = -EINVAL;
-				cam_common_mem_free(flash_operation_info);
-				break;
-			}
-
-			fctrl->nrt_info.cmn_attr.count =
-				flash_operation_info->count;
-			fctrl->nrt_info.cmn_attr.request_id = 0;
-			fctrl->nrt_info.opcode =
-				flash_operation_info->opcode;
-			fctrl->nrt_info.cmn_attr.cmd_type =
-				CAMERA_SENSOR_FLASH_CMD_TYPE_WIDGET;
-
-			for (i = 0; i < flash_operation_info->count; i++)
-				fctrl->nrt_info.led_current_ma[i] =
-					flash_operation_info->led_current_ma[i];
-
-			rc = fctrl->func_tbl.apply_setting(fctrl, 0);
-			if (rc)
-				CAM_ERR(CAM_FLASH, "Apply setting failed: %d",
-					rc);
-
-			cam_common_mem_free(flash_operation_info);
+			rc = cam_flash_decode_fire(cmd_buf, remain_len,
+				CAMERA_SENSOR_FLASH_CMD_TYPE_WIDGET,
+				0, &fctrl->nrt_info);
+			if (!rc)
+				rc = fctrl->func_tbl.apply_setting(fctrl, 0);
 			break;
 		}
 		case CAMERA_SENSOR_FLASH_CMD_TYPE_QUERYCURR: {
@@ -2281,6 +2097,7 @@ int cam_flash_pmic_pkt_parser(struct cam_flash_ctrl *fctrl, void *arg)
 
 			fctrl->nrt_info.cmn_attr.cmd_type =
 				CAMERA_SENSOR_FLASH_CMD_TYPE_RER;
+			fctrl->nrt_info.cmn_attr.is_settings_valid = true;
 			fctrl->nrt_info.opcode = flash_rer_info->opcode;
 			fctrl->nrt_info.cmn_attr.count = flash_rer_info->count;
 			fctrl->nrt_info.cmn_attr.request_id = 0;
@@ -2384,6 +2201,8 @@ int cam_flash_pmic_pkt_parser(struct cam_flash_ctrl *fctrl, void *arg)
 	}
 
 end:
+	if (rc && flash_data)
+		flash_data->cmn_attr.is_settings_valid = false;
 	cam_common_mem_free(csl_packet);
 put_ref:
 	cam_mem_put_cpu_buf(config.packet_handle);
@@ -2436,7 +2255,10 @@ int cam_flash_establish_link(struct cam_req_mgr_core_dev_link_setup *link)
 
 int cam_flash_release_dev(struct cam_flash_ctrl *fctrl)
 {
-	int rc = 0;
+	int rc = 0, off_rc = 0;
+
+	if (fctrl->led_cldev_en)
+		off_rc = cam_flash_cancel_pulse(fctrl);
 
 	if (fctrl->i2c_data.streamoff_settings.is_settings_valid == true) {
 		fctrl->i2c_data.streamoff_settings.is_settings_valid = false;
@@ -2460,7 +2282,7 @@ int cam_flash_release_dev(struct cam_flash_ctrl *fctrl)
 		fctrl->streamoff_count = 0;
 	}
 
-	return rc;
+	return rc ? rc : off_rc;
 }
 
 void cam_flash_shutdown(struct cam_flash_ctrl *fctrl)
