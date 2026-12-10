@@ -41,6 +41,7 @@ struct context_bank_info {
 	struct addr_range addr_range;
 	struct device *dev;
 	struct iommu_domain *domain;
+	struct cvp_fault_observer *fault_observer;
 };
 
 struct power_domain_info {

@@ -306,6 +306,12 @@ static int msm_probe_cvp_device(struct platform_device *pdev)
 
 	core->platform_data = cvp_get_drv_data(&pdev->dev);
 	dev_set_drvdata(&pdev->dev, core);
+	if (!core->platform_data ||
+	    (core->platform_data->hal_version != DEFAULT_HAL_VER &&
+	     core->platform_data->hal_version != KNP_HAL_VER)) {
+		rc = -EINVAL;
+		goto err_core_init;
+	}
 	rc = msm_cvp_initialize_core(pdev, core);
 	if (rc) {
 		dprintk(CVP_ERR, "Failed to init core\n");
@@ -420,21 +426,23 @@ static int msm_probe_cvp_device(struct platform_device *pdev)
 
 	if (core->platform_data->hal_version == DEFAULT_HAL_VER)
 		set_pakala_hal_functions();
-	else if (core->platform_data->hal_version == KNP_HAL_VER)
+	else
 		set_kaanapali_hal_functions();
-	else {
-		dprintk(CVP_ERR, "Invalid hal_version %d\n", core->platform_data->hal_version);
-		rc = -EINVAL;
-	}
 	return rc;
 
 err_fail_sub_device_probe:
-	vfree(core->kmd_trace.kmd_debug_log.log);
-	core->kmd_trace.kmd_debug_log.log = NULL;
+	cvp_stop_fault_observers(core);
 fail_dbglog_alloc:
 	cvp_hfi_deinitialize(core->hfi_type, core->dev_ops);
+	of_platform_depopulate(&pdev->dev);
+	vfree(core->kmd_trace.kmd_debug_log.log);
+	core->kmd_trace.kmd_debug_log.log = NULL;
+	mutex_lock(&cvp_driver->lock);
+	cvp_driver->cvp_core = NULL;
+	mutex_unlock(&cvp_driver->lock);
 	debugfs_remove_recursive(cvp_driver->debugfs_root);
 err_hfi_initialize:
+	sysfs_remove_group(&core->dev->kobj, &msm_cvp_core_attr_group);
 err_cores_exceeded:
 	cdev_del(&core->cdev);
 error_cdev_add:
@@ -444,7 +452,6 @@ err_device_create:
 err_class_create:
 	unregister_chrdev_region(core->dev_num, 1);
 err_alloc_chrdev:
-	sysfs_remove_group(&pdev->dev.kobj, &msm_cvp_core_attr_group);
 err_core_init:
 	dev_set_drvdata(&pdev->dev, NULL);
 	kfree(core);
@@ -516,10 +523,10 @@ static int msm_cvp_remove(struct platform_device *pdev)
 		goto exit;
 	}
 
-	if (of_device_is_compatible(pdev->dev.of_node, "qcom,msm-cvp"))
-		core = dev_get_drvdata(&pdev->dev);
-	else
-		core = dev_get_drvdata(pdev->dev.parent);
+	/* Child unbind releases only child devres, never the parent's core. */
+	if (!of_device_is_compatible(pdev->dev.of_node, "qcom,msm-cvp"))
+		goto exit;
+	core = dev_get_drvdata(&pdev->dev);
 
 	if (!core) {
 		dprintk(CVP_ERR, "%s invalid core", __func__);
@@ -527,11 +534,23 @@ static int msm_cvp_remove(struct platform_device *pdev)
 		goto exit;
 	}
 
+	sysfs_remove_group(&core->dev->kobj, &msm_cvp_core_attr_group);
+	cdev_del(&core->cdev);
+	/* Drain diagnostics first; retain child DMA/bus resources through HFI
+	 * teardown, then release the child devices and their devres.
+	 */
+	cvp_stop_fault_observers(core);
+	cvp_hfi_deinitialize(core->hfi_type, core->dev_ops);
+	of_platform_depopulate(&pdev->dev);
 	if (core->kmd_trace.kmd_debug_log.log)
 		vfree(core->kmd_trace.kmd_debug_log.log);
-	cvp_hfi_deinitialize(core->hfi_type, core->dev_ops);
 	msm_cvp_free_platform_resources(&core->resources);
-	sysfs_remove_group(&pdev->dev.kobj, &msm_cvp_core_attr_group);
+	device_destroy(core->class, core->dev_num);
+	class_destroy(core->class);
+	unregister_chrdev_region(core->dev_num, 1);
+	mutex_lock(&cvp_driver->lock);
+	cvp_driver->cvp_core = NULL;
+	mutex_unlock(&cvp_driver->lock);
 	dev_set_drvdata(&pdev->dev, NULL);
 	idr_destroy(&core->sess_idr);
 	mutex_destroy(&core->idr_lock);
@@ -634,12 +653,12 @@ static int __init msm_cvp_init(void)
 static void __exit msm_cvp_exit(void)
 {
 	cvp_dsp_device_exit();
+	platform_driver_unregister(&msm_cvp_driver);
 	kmem_cache_destroy(cvp_driver->msg_cache.cache);
 	kmem_cache_destroy(cvp_driver->frame_cache.cache);
 	kmem_cache_destroy(cvp_driver->buf_cache.cache);
 	kmem_cache_destroy(cvp_driver->smem_cache.cache);
 
-	platform_driver_unregister(&msm_cvp_driver);
 	debugfs_remove_recursive(cvp_driver->debugfs_root);
 	mutex_destroy(&cvp_driver->lock);
 	mutex_destroy(&wncc_buf_pool.lock);

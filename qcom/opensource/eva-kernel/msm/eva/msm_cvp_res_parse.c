@@ -11,6 +11,13 @@
 #include <linux/pm_domain.h>
 #include <linux/of_reserved_mem.h>
 #include <linux/of_address.h>
+#include <linux/version.h>
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 18, 0)
+#include <linux/notifier.h>
+#include <linux/qcom-smmu-context.h>
+#include <linux/spinlock.h>
+#include <linux/workqueue.h>
+#endif
 #include "msm_cvp_debug.h"
 #include "msm_cvp_resources.h"
 #include "msm_cvp_res_parse.h"
@@ -1179,6 +1186,8 @@ static int msm_cvp_setup_context_bank(struct msm_cvp_platform_resources *res,
 	if (!dev->dma_parms)
 		dev->dma_parms =
 			devm_kzalloc(dev, sizeof(*dev->dma_parms), GFP_KERNEL);
+	if (!dev->dma_parms)
+		return -ENOMEM;
 	dma_set_max_seg_size(dev, DMA_BIT_MASK(32));
 	dma_set_seg_boundary(dev, DMA_BIT_MASK(64));
 
@@ -1247,6 +1256,116 @@ int msm_cvp_smmu_fault_handler(struct iommu_domain *domain,
 	return -ENOSYS;
 }
 
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 18, 0)
+struct cvp_fault_observer {
+	struct notifier_block notifier;
+	struct work_struct work;
+	spinlock_t lock;
+	struct context_bank_info *cb;
+	struct msm_cvp_core *core;
+	u64 iova;
+	unsigned long flags;
+	bool pending;
+	bool registered;
+};
+
+static void cvp_fault_work(struct work_struct *work)
+{
+	struct cvp_fault_observer *observer = container_of(work,
+						struct cvp_fault_observer, work);
+	unsigned long irqflags, flags;
+	u64 iova;
+
+	for (;;) {
+		spin_lock_irqsave(&observer->lock, irqflags);
+		if (!observer->pending) {
+			spin_unlock_irqrestore(&observer->lock, irqflags);
+			return;
+		}
+		iova = observer->iova;
+		flags = observer->flags;
+		observer->pending = false;
+		spin_unlock_irqrestore(&observer->lock, irqflags);
+		msm_cvp_smmu_fault_handler(observer->cb->domain, observer->cb->dev,
+					   iova, flags, observer->core);
+	}
+}
+
+static int cvp_fault_notify(struct notifier_block *nb,
+			    unsigned long flags, void *data)
+{
+	struct cvp_fault_observer *observer = container_of(nb,
+						struct cvp_fault_observer, notifier);
+	unsigned long irqflags;
+
+	/* The SMMU notifier is atomic; the diagnostic handler takes mutexes.
+	 * Coalesce pending diagnostics to the latest snapshot. The SMMU's
+	 * normal fault reporting and disposition remain in control.
+	 */
+	spin_lock_irqsave(&observer->lock, irqflags);
+	observer->iova = *(u64 *)data;
+	observer->flags = flags;
+	observer->pending = true;
+	spin_unlock_irqrestore(&observer->lock, irqflags);
+	schedule_work(&observer->work);
+	return NOTIFY_OK;
+}
+
+static void cvp_fault_observer_release(void *data)
+{
+	struct cvp_fault_observer *observer = data;
+
+	if (!observer->registered)
+		return;
+	qcom_smmu_unregister_fault_notifier(observer->cb->domain,
+					   &observer->notifier);
+	observer->registered = false;
+	cancel_work_sync(&observer->work);
+}
+
+static int cvp_fault_observer_register(struct context_bank_info *cb,
+				       struct msm_cvp_core *core)
+{
+	struct cvp_fault_observer *observer;
+	int rc;
+
+	observer = devm_kzalloc(cb->dev, sizeof(*observer), GFP_KERNEL);
+	if (!observer)
+		return -ENOMEM;
+	observer->cb = cb;
+	observer->core = core;
+	spin_lock_init(&observer->lock);
+	INIT_WORK(&observer->work, cvp_fault_work);
+	observer->notifier.notifier_call = cvp_fault_notify;
+	rc = qcom_smmu_register_fault_notifier(cb->domain, &observer->notifier);
+	if (rc)
+		return rc;
+	observer->registered = true;
+	rc = devm_add_action_or_reset(cb->dev, cvp_fault_observer_release, observer);
+	if (!rc)
+		cb->fault_observer = observer;
+	return rc;
+}
+#endif
+
+void cvp_stop_fault_observers(struct msm_cvp_core *core)
+{
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 18, 0)
+	struct context_bank_info *cb;
+
+	list_for_each_entry(cb, &core->resources.context_banks, list)
+		if (cb->fault_observer)
+			cvp_fault_observer_release(cb->fault_observer);
+#endif
+}
+
+static void cvp_context_bank_release(void *data)
+{
+	struct context_bank_info *cb = data;
+
+	list_del_init(&cb->list);
+}
+
 static int msm_cvp_populate_context_bank(struct device *dev,
 		struct msm_cvp_core *core)
 {
@@ -1268,13 +1387,16 @@ static int msm_cvp_populate_context_bank(struct device *dev,
 
 	rc = of_property_read_string(np, "label", &cb->name);
 	if (rc) {
-		dprintk(CVP_CORE,
+		dprintk(CVP_ERR,
 			"Failed to read cb label from device tree\n");
-		rc = 0;
+		return rc;
 	}
 
 	INIT_LIST_HEAD(&cb->list);
 	list_add_tail(&cb->list, &core->resources.context_banks);
+	rc = devm_add_action_or_reset(dev, cvp_context_bank_release, cb);
+	if (rc)
+		return rc;
 
 	dprintk(CVP_CORE, "%s: context bank has name %s\n", __func__, cb->name);
 	if (!strcmp(cb->name, "cvp_camera")) {
@@ -1330,13 +1452,19 @@ static int msm_cvp_populate_context_bank(struct device *dev,
 		goto err_setup_cb;
 	}
 
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 18, 0)
+	rc = cvp_fault_observer_register(cb, core);
+	if (rc)
+		goto err_setup_cb;
+#else
 	iommu_set_fault_handler(cb->domain,
 		msm_cvp_smmu_fault_handler, (void *)core);
+#endif
 
 	return 0;
 
 err_setup_cb:
-	list_del(&cb->list);
+	list_del_init(&cb->list);
 	return rc;
 }
 

@@ -65,6 +65,7 @@ static int __load_fw_to_memory(struct platform_device *pdev,
 	}
 
 	rc = of_address_to_resource(node, 0, &res);
+	of_node_put(node);
 	if (rc) {
 		dprintk(CVP_ERR,
 			"%s: error %d getting \"memory-region\" resource\n",
@@ -134,19 +135,18 @@ exit:
 
 int load_cvp_fw_impl(struct iris_hfi_device *device)
 {
-	int rc = 0;
+	int cookie;
 
 	if (!device->resources.fw.cookie) {
-		device->resources.fw.cookie =
-			__load_fw_to_memory(device->res->pdev,
-			device->res->fw_name);
-		if (device->resources.fw.cookie <= 0) {
-			dprintk(CVP_ERR, "Failed to download firmware\n");
-			device->resources.fw.cookie = 0;
-			rc = -ENOMEM;
+		cookie = __load_fw_to_memory(device->res->pdev,
+					    device->res->fw_name);
+		if (cookie <= 0) {
+			dprintk(CVP_ERR, "Failed to download firmware: %d\n", cookie);
+			return cookie ?: -EINVAL;
 		}
+		device->resources.fw.cookie = cookie;
 	}
-	return rc;
+	return 0;
 }
 
 int unload_cvp_fw_impl(struct iris_hfi_device *device)
