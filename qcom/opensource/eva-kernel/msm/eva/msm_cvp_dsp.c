@@ -2957,7 +2957,8 @@ int cvp_dsp_device_init(void)
 	mutex_init(&me->driver_name_lock);
 	for (i = 0; i < MAX_FASTRPC_DRIVER_NUM; i++) {
 		me->cvp_fastrpc_name[i].status = DRIVER_NAME_AVAILABLE;
-		snprintf(me->cvp_fastrpc_name[i].name, sizeof(name), name);
+		snprintf(me->cvp_fastrpc_name[i].name,
+			 sizeof(me->cvp_fastrpc_name[i].name), "%s", name);
 		name[11]++;
 	}
 

@@ -30,6 +30,6 @@ with tempfile.TemporaryDirectory() as tmp:
   fixture=(here/f'eva_lifecycle_{name}.c').read_text()
   assert fixture.count('/* PRODUCTION FUNCTIONS */')==1
   c.write_text(fixture.replace('/* PRODUCTION FUNCTIONS */',code))
-  subprocess.run([os.environ.get('CC','cc'),'-std=gnu11','-Wall','-Wextra','-Werror','-Wno-unused-parameter','-Wno-unused-variable','-Wno-unused-but-set-variable','-fsanitize=undefined','-fno-sanitize-recover=all',str(c),'-o',str(exe)],check=True)
+  subprocess.run([os.environ.get('CC','cc'),'-std=gnu11','-Wall','-Wextra','-Werror','-Wformat-security','-Wno-unused-parameter','-Wno-unused-variable','-Wno-unused-but-set-variable','-fsanitize=undefined','-fno-sanitize-recover=all',str(c),'-o',str(exe)],check=True)
   subprocess.run([str(exe)],check=True)
   print('PASS EVA lifecycle '+name,flush=True)

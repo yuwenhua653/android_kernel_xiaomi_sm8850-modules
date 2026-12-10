@@ -33,6 +33,6 @@ with tempfile.TemporaryDirectory() as tmp:
         assert fixture.count('/* PRODUCTION FUNCTIONS */') == 1
         c=Path(tmp)/(name+'.c'); exe=Path(tmp)/name
         c.write_text(fixture.replace('/* PRODUCTION FUNCTIONS */', code))
-        subprocess.run([os.environ.get('CC','cc'),'-std=gnu11','-Wall','-Wextra','-Werror','-Wno-unused-parameter','-Wno-unused-variable','-Wno-unused-but-set-variable','-fsanitize=undefined','-fno-sanitize-recover=all',str(c),'-o',str(exe)],check=True)
+        subprocess.run([os.environ.get('CC','cc'),'-std=gnu11','-Wall','-Wextra','-Werror','-Wformat-security','-Wno-unused-parameter','-Wno-unused-variable','-Wno-unused-but-set-variable','-fsanitize=undefined','-fno-sanitize-recover=all',str(c),'-o',str(exe)],check=True)
         subprocess.run([str(exe)],check=True)
         print('PASS EVA '+name+' production functions', flush=True)

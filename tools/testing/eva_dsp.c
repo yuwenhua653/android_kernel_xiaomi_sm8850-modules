@@ -74,6 +74,15 @@ static int kthread_stop(struct task_struct *t) {
 }
 static int register_rpmsg_driver(int *d) {
  assert(d==&cvp_dsp_rpmsg_client && task.refs==1 && !wakes && gfa_cv.state==DSP_UNINIT);
+ static const char *const expected[] = {
+  "qcom,fastcv0", "qcom,fastcv1", "qcom,fastcv2", "qcom,fastcv3",
+  "qcom,fastcv4", "qcom,fastcv5", "qcom,fastcv6", "qcom,fastcv7"
+ };
+ for (int i=0;i<MAX_FASTRPC_DRIVER_NUM;i++) {
+  assert(gfa_cv.cvp_fastrpc_name[i].status==DRIVER_NAME_AVAILABLE);
+  assert(!strcmp(gfa_cv.cvp_fastrpc_name[i].name,expected[i]));
+ }
+
  if(fail_register)return -ENODEV;
  registered=1;gfa_cv.state=DSP_PROBED;complete(&gfa_cv.completions[8]);return 0;
 }
