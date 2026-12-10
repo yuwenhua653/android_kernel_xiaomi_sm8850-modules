@@ -91,7 +91,7 @@ static int __iface_cmdq_write(struct iris_hfi_device *device,
 					void *pkt);
 static int __load_fw(struct iris_hfi_device *device);
 static int __power_on_init(struct iris_hfi_device *device);
-static void __unload_fw(struct iris_hfi_device *device);
+static int __unload_fw(struct iris_hfi_device *device);
 static int __enable_subcaches(struct iris_hfi_device *device);
 static int __set_subcaches(struct iris_hfi_device *device);
 static int __release_subcaches(struct iris_hfi_device *device);
@@ -308,6 +308,7 @@ static int __dsp_shutdown(struct iris_hfi_device *device)
 		dprintk(CVP_ERR,
 			"%s: dsp shutdown failed with error %d\n",
 			__func__, rc);
+		return rc;
 	}
 
 	dprintk(CVP_DSP, "%s: dsp shutdown successful\n", __func__);
@@ -2279,6 +2280,9 @@ static int __hwfence_regs_map(struct iris_hfi_device *device)
 	int rc = 0;
 	struct context_bank_info *cb;
 
+	if (device->hwfence_mapped)
+		return -EBUSY;
+
 	cb = msm_cvp_smem_get_context_bank(device->res, 0);
 	if (!cb) {
 		dprintk(CVP_ERR, "%s: fail to get cb\n", __func__);
@@ -2296,8 +2300,9 @@ static int __hwfence_regs_map(struct iris_hfi_device *device)
 				rc, device->res->reg_mappings.ipclite_iova,
 				device->res->reg_mappings.ipclite_phyaddr,
 				device->res->reg_mappings.ipclite_size);
-			return rc;
+			goto unmap;
 		}
+		device->hwfence_mapped |= BIT(0);
 	}
 	if (device->res->reg_mappings.hwmutex_phyaddr != 0) {
 		rc = cvp_iommu_map(cb->domain,
@@ -2310,8 +2315,9 @@ static int __hwfence_regs_map(struct iris_hfi_device *device)
 				rc, device->res->reg_mappings.hwmutex_iova,
 				device->res->reg_mappings.hwmutex_phyaddr,
 				device->res->reg_mappings.hwmutex_size);
-			return rc;
+			goto unmap;
 		}
+		device->hwfence_mapped |= BIT(1);
 	}
 	if (device->res->reg_mappings.aon_phyaddr != 0) {
 		rc = cvp_iommu_map(cb->domain,
@@ -2324,8 +2330,9 @@ static int __hwfence_regs_map(struct iris_hfi_device *device)
 				rc, device->res->reg_mappings.aon_iova,
 				device->res->reg_mappings.aon_phyaddr,
 				device->res->reg_mappings.aon_size);
-			return rc;
+			goto unmap;
 		}
+		device->hwfence_mapped |= BIT(2);
 	}
 	if (device->res->reg_mappings.timer_phyaddr != 0) {
 		rc = cvp_iommu_map(cb->domain,
@@ -2338,9 +2345,13 @@ static int __hwfence_regs_map(struct iris_hfi_device *device)
 				rc, device->res->reg_mappings.timer_iova,
 				device->res->reg_mappings.timer_phyaddr,
 				device->res->reg_mappings.timer_size);
-			return rc;
+			goto unmap;
 		}
+		device->hwfence_mapped |= BIT(3);
 	}
+	return 0;
+unmap:
+	__hwfence_regs_unmap(device);
 	return rc;
 }
 
@@ -2349,38 +2360,57 @@ static int __hwfence_regs_unmap(struct iris_hfi_device *device)
 	int rc = 0;
 	struct context_bank_info *cb;
 
+	if (!device->hwfence_mapped)
+		return 0;
+
 	cb = msm_cvp_smem_get_context_bank(device->res, 0);
 	if (!cb) {
 		dprintk(CVP_ERR, "%s: fail to get cb\n", __func__);
 		return -EINVAL;
 	}
 
-	if (device->res->reg_mappings.ipclite_iova != 0) {
-		iommu_unmap(cb->domain,
+	if (device->hwfence_mapped & BIT(0)) {
+		if (iommu_unmap(cb->domain,
 			device->res->reg_mappings.ipclite_iova,
-			device->res->reg_mappings.ipclite_size);
+			device->res->reg_mappings.ipclite_size) !=
+			device->res->reg_mappings.ipclite_size)
+			rc = -EIO;
+		else
+			device->hwfence_mapped &= ~BIT(0);
 	}
-	if (device->res->reg_mappings.hwmutex_iova != 0) {
-		iommu_unmap(cb->domain,
+	if (device->hwfence_mapped & BIT(1)) {
+		if (iommu_unmap(cb->domain,
 			device->res->reg_mappings.hwmutex_iova,
-			device->res->reg_mappings.hwmutex_size);
+			device->res->reg_mappings.hwmutex_size) !=
+			device->res->reg_mappings.hwmutex_size)
+			rc = -EIO;
+		else
+			device->hwfence_mapped &= ~BIT(1);
 	}
-	if (device->res->reg_mappings.aon_iova != 0) {
-		iommu_unmap(cb->domain,
+	if (device->hwfence_mapped & BIT(2)) {
+		if (iommu_unmap(cb->domain,
 			device->res->reg_mappings.aon_iova,
-			device->res->reg_mappings.aon_size);
+			device->res->reg_mappings.aon_size) !=
+			device->res->reg_mappings.aon_size)
+			rc = -EIO;
+		else
+			device->hwfence_mapped &= ~BIT(2);
 	}
-	if (device->res->reg_mappings.timer_iova != 0) {
-		iommu_unmap(cb->domain,
+	if (device->hwfence_mapped & BIT(3)) {
+		if (iommu_unmap(cb->domain,
 			device->res->reg_mappings.timer_iova,
-			device->res->reg_mappings.timer_size);
+			device->res->reg_mappings.timer_size) !=
+			device->res->reg_mappings.timer_size)
+			rc = -EIO;
+		else
+			device->hwfence_mapped &= ~BIT(3);
 	}
 	return rc;
 }
 
 static int iris_hfi_core_init(void *device)
 {
-	int rc = 0;
+	int rc = 0, cleanup_rc;
 #ifndef USE_PRESIL42
 	u32 ipcc_iova;
 #endif
@@ -2399,6 +2429,12 @@ static int iris_hfi_core_init(void *device)
 
 	pm_stay_awake(dev->res->pdev->dev.parent);
 	mutex_lock(&dev->lock);
+	/* A failed shutdown must be retried before replacing live resources. */
+	if (dev->resources_initialized || dev->resources.fw.cookie ||
+	    dev->hwfence_mapped || dev->res->ipcc_reg_base_iova) {
+		rc = -EBUSY;
+		goto err_no_mem;
+	}
 
 	dev->bus_vote.data =
 		kzalloc(sizeof(struct cvp_bus_vote_data), GFP_KERNEL);
@@ -2411,7 +2447,9 @@ static int iris_hfi_core_init(void *device)
 	dev->bus_vote.data_count = 1;
 	dev->bus_vote.data->power_mode = CVP_POWER_TURBO;
 
-	__hwfence_regs_map(dev);
+	rc = __hwfence_regs_map(dev);
+	if (rc)
+		goto err_load_fw;
 
 	rc = __power_on_init(dev);
 	if (rc) {
@@ -2444,8 +2482,7 @@ static int iris_hfi_core_init(void *device)
 	rc = __interface_queues_init(dev);
 	if (rc) {
 		dprintk(CVP_ERR, "failed to init queues\n");
-		rc = -ENOMEM;
-		goto err_init_queues;
+		goto err_core_init;
 	}
 	cvp_register_va_md_region();
 
@@ -2458,10 +2495,10 @@ static int iris_hfi_core_init(void *device)
 
 #ifndef USE_PRESIL42
 	rc = msm_cvp_map_ipcc_regs(&ipcc_iova);
-	if (!rc) {
-		dprintk(CVP_CORE, "IPCC iova 0x%x\n", ipcc_iova);
-		__write_register(dev, CVP_MMAP_ADDR, ipcc_iova);
-	}
+	if (rc)
+		goto err_core_init;
+	dprintk(CVP_CORE, "IPCC iova 0x%x\n", ipcc_iova);
+	__write_register(dev, CVP_MMAP_ADDR, ipcc_iova);
 #endif
 	rc = __load_fw(dev);
 	if (rc) {
@@ -2546,19 +2583,20 @@ pm_qos_bail:
 	CVPKERNEL_ATRACE_END("iris_hfi_core_init");
 	return 0;
 
-err_init_queues:
-	__interface_queues_release(dev);
-	power_off_iris2(dev);
-	__deinit_resources(dev);
 err_core_init:
 	__set_state(dev, IRIS_STATE_DEINIT);
-	__unload_fw(dev);
-	if (dev->mmrm_cvp)
-	{
-		msm_cvp_mmrm_deregister(dev);
+	cleanup_rc = __unload_fw(dev);
+	if (cleanup_rc) {
+		rc = cleanup_rc;
+		goto err_no_mem;
 	}
 err_load_fw:
+	if (dev->res->ipcc_reg_base_iova)
+		msm_cvp_unmap_ipcc_regs(dev->res->ipcc_reg_base_iova);
 	__hwfence_regs_unmap(dev);
+	kfree(dev->bus_vote.data);
+	dev->bus_vote.data = NULL;
+	dev->bus_vote.data_count = 0;
 err_no_mem:
 	dprintk(CVP_ERR, "Core init failed\n");
 	mutex_unlock(&dev->lock);
@@ -2569,11 +2607,11 @@ err_no_mem:
 
 static int iris_hfi_core_release(void *dev)
 {
-	int rc = 0, i;
+	int rc = 0;
+	unsigned int i;
 	struct iris_hfi_device *device = dev;
 	struct cvp_hal_session *session, *next;
 	struct dev_pm_qos_request *qos_hdl;
-	u32 ipcc_iova;
 
 	if (!device) {
 		dprintk(CVP_ERR, "invalid device\n");
@@ -2595,28 +2633,32 @@ static int iris_hfi_core_release(void *dev)
 		device->res->pm_qos.pm_qos_hdls = NULL;
 	}
 
-	__resume(device);
-	__set_state(device, IRIS_STATE_DEINIT);
-	rc = __tzbsp_set_cvp_state(TZ_SUBSYS_STATE_SUSPEND);
-	if (rc)
-		dprintk(CVP_WARN, "Failed to suspend cvp FW%d\n", rc);
-
-	__dsp_shutdown(device);
-
-	__disable_subcaches(device);
-	ipcc_iova = __read_register(device, CVP_MMAP_ADDR);
-	msm_cvp_unmap_ipcc_regs(ipcc_iova);
-	__unload_fw(device);
-	__hwfence_regs_unmap(device);
-
-	if (msm_cvp_mmrm_enabled) {
-		rc = msm_cvp_mmrm_deregister(device);
-		if (rc) {
-			dprintk(CVP_ERR,
-				"%s: Failed msm_cvp_mmrm_deregister:%d\n",
-				__func__, rc);
-		}
+	if (device->resources_initialized && device->resources.fw.cookie) {
+		rc = __resume(device);
+		if (rc)
+			goto exit;
 	}
+	__set_state(device, IRIS_STATE_DEINIT);
+	if (device->resources.fw.cookie) {
+		rc = __tzbsp_set_cvp_state(TZ_SUBSYS_STATE_SUSPEND);
+		if (rc)
+			dprintk(CVP_WARN, "Failed to suspend cvp FW%d\n", rc);
+	}
+
+	rc = __dsp_shutdown(device);
+	if (rc)
+		goto exit;
+	rc = __unload_fw(device);
+	if (rc)
+		goto exit;
+	if (device->res->ipcc_reg_base_iova) {
+		rc = msm_cvp_unmap_ipcc_regs(device->res->ipcc_reg_base_iova);
+		if (rc)
+			goto exit;
+	}
+	rc = __hwfence_regs_unmap(device);
+	if (rc)
+		goto exit;
 
 	/* unlink all sessions from device */
 	list_for_each_entry_safe(session, next, &device->sess_head, list) {
@@ -2625,6 +2667,7 @@ static int iris_hfi_core_release(void *dev)
 	}
 
 	dprintk(CVP_CORE, "Core released successfully\n");
+exit:
 	mutex_unlock(&device->lock);
 
 	return rc;
@@ -4430,13 +4473,12 @@ static int __init_resources(struct iris_hfi_device *device,
 	rc = __init_regulators(device);
 	if (rc) {
 		dprintk(CVP_ERR, "Failed to get all regulators\n");
-		return -ENODEV;
+		return rc;
 	}
 
 	rc = msm_cvp_init_clocks(device);
 	if (rc) {
 		dprintk(CVP_ERR, "Failed to init clocks\n");
-		rc = -ENODEV;
 		goto err_init_clocks;
 	}
 
@@ -4444,7 +4486,6 @@ static int __init_resources(struct iris_hfi_device *device,
 		rc = __init_reset_clk(res, i);
 		if (rc) {
 			dprintk(CVP_ERR, "Failed to init reset clocks\n");
-			rc = -ENODEV;
 			goto err_init_reset_clk;
 		}
 	}
@@ -4457,15 +4498,22 @@ static int __init_resources(struct iris_hfi_device *device,
 
 	rc = __init_subcaches(device);
 	if (rc)
-		dprintk(CVP_WARN, "Failed to init subcaches: %d\n", rc);
+		goto err_init_subcaches;
 
 	device->sys_init_capabilities =
 		kzalloc(sizeof(struct msm_cvp_capability)
 		* CVP_MAX_SESSIONS, GFP_KERNEL);
+	if (!device->sys_init_capabilities) {
+		rc = -ENOMEM;
+		__deinit_subcaches(device);
+		goto err_init_subcaches;
+	}
+	device->resources_initialized = true;
 	CVPKERNEL_ATRACE_END("__init_resources");
+	return 0;
 
-	return rc;
-
+err_init_subcaches:
+	__deinit_bus(device);
 err_init_reset_clk:
 err_init_bus:
 	msm_cvp_deinit_clocks(device);
@@ -4476,12 +4524,15 @@ err_init_clocks:
 
 static void __deinit_resources(struct iris_hfi_device *device)
 {
+	if (!device->resources_initialized)
+		return;
 	__deinit_subcaches(device);
 	__deinit_bus(device);
 	msm_cvp_deinit_clocks(device);
 	__deinit_regulators(device);
 	kfree(device->sys_init_capabilities);
 	device->sys_init_capabilities = NULL;
+	device->resources_initialized = false;
 }
 
 static int __disable_regulator_impl(struct regulator_info *rinfo,
@@ -5254,41 +5305,39 @@ fail_iris_init:
 
 static int __load_fw(struct iris_hfi_device *device)
 {
-	int rc = 0;
-
 	if ((!device->res->use_non_secure_pil && !device->res->firmware_base)
-		|| device->res->use_non_secure_pil) {
-		rc = load_cvp_fw_impl(device);
-		if (rc)
-			goto fail_load_fw;
-	}
-	return rc;
-
-fail_load_fw:
-	power_off_iris2(device);
-	return rc;
+	    || device->res->use_non_secure_pil)
+		return load_cvp_fw_impl(device);
+	return 0;
 }
 
-static void __unload_fw(struct iris_hfi_device *device)
+static int __unload_fw(struct iris_hfi_device *device)
 {
-	struct msm_cvp_core *core = NULL;
+	int rc;
 
-	core = cvp_driver->cvp_core;
-	if (!core)
-		return;
-	if (!device->resources.fw.cookie)
-		return;
-
+	if (!device->resources_initialized && !device->resources.fw.cookie)
+		return 0;
+	/* Caller holds device->lock and has stopped further HFI commands.
+	 * Do not flush a PM worker waiting on that same mutex.
+	 */
 	cancel_delayed_work(&iris_hfi_pm_work);
-	if (device->state != IRIS_STATE_DEINIT)
-		flush_workqueue(device->iris_pm_workq);
-
-	unload_cvp_fw_impl(device);
+	rc = unload_cvp_fw_impl(device);
+	if (rc)
+		return rc;
+	if (device->resources_initialized) {
+		__disable_subcaches(device);
+		power_off_iris2(device);
+		/* MMRM may still reference the clock handles until deregistration. */
+		if (device->mmrm_cvp) {
+			rc = msm_cvp_mmrm_deregister(device);
+			if (rc)
+				return rc;
+		}
+	}
 	__interface_queues_release(device);
-	power_off_iris2(device);
 	__deinit_resources(device);
-
 	dprintk(CVP_WARN, "Firmware unloaded\n");
+	return 0;
 }
 
 static int iris_hfi_get_fw_info(void *dev, struct cvp_hal_fw_info *fw_info)

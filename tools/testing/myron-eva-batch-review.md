@@ -98,10 +98,50 @@ or physical hardware.
 Kernel and module changes are a paired source update. Neither repository's
 normal myron-6.18 build branch is advanced by this checkpoint.
 
+## Initialization and shutdown follow-up
+
+- Preserve PAS shutdown failure and the authenticated firmware cookie; a
+  repeated shutdown after success is a no-op. Reject a non-positive PAS ID
+  before loading/authenticating an image.
+- Propagate resume and DSP shutdown failures through core release. Do not
+  print DSP shutdown success on error. A failed teardown blocks a fresh
+  HFI initialization from replacing live resources.
+- Clean up initialized resource sets even if firmware loading never
+  reached a cookie. Track completion of resource initialization to avoid
+  duplicate release; unwind subcache/capability failures through bus,
+  clock and regulator cleanup and preserve provider error codes.
+- Deregister MMRM before releasing its clock handles. Retain both its
+  handle and initialized resources if deregistration fails, permitting a
+  controlled release retry without restarting already-stopped firmware.
+- Abort core initialization when hardware-fence or IPCC mappings fail.
+  Roll back only successful hardware-fence mappings; retain state on short
+  unmap. Validate the full dma_addr_t IPCC return value, zero address and
+  the entire 32-bit extent before publishing it. Pair unmap with the saved
+  mapping instead of reading MMIO during teardown.
+- Do not flush the PM worker while holding the mutex that it needs. Core
+  shutdown invalidates the HFI state before cancelling delayed PM work.
+
+`python3 tools/testing/test_eva_lifecycle.py`: five UBSan groups pass.
+Production-function fixtures cover ten core-init failure stages, PAS/DSP/
+resume/MMRM failures and release retry ordering, resource construction,
+each hardware-fence map failure, short unmap, full-width IPCC DMA errors,
+overflow and duplicate map/unmap. Firmware fixtures also test zero/negative
+PAS IDs and shutdown cookie preservation/retry. Existing follow-up and
+native-memory suites still pass. The complete ARM64 object qualification
+passes with the same local-config limitations described above.
+
 ## Remaining gates
 
-Firmware shutdown still ignores PAS errors through the HFI call chain;
-that is not fixed here. Active-session teardown needs further review.
+The normal HFI shutdown and failed-initialization paths now retain the PAS
+cookie and all dependent resources on a refused PAS shutdown; HFI returns
+the error and refuses to overwrite the live setup on a new initialization.
+DSP stop and resume failures also stop cleanup. MMRM deregistration precedes
+clock handle release and retains its handle on failure. IPCC and hardware
+fence mappings are tracked separately from registers. These changes do not
+establish safe active-session driver unbind/module removal: the primary-VM
+queue retention, DSP queue ownership/reclaim and final remove path still
+need a separate lifetime review. Power-off callbacks also still discard
+hardware errors; they are not covered by the PAS success guarantee.
 
 CDSP is configured and demand-started. Canoe has no qcom,cdsp-loader node;
 the legacy loader source is therefore not an established missing client.
@@ -113,6 +153,31 @@ that PAS supplied pdev->name to devm_rproc_alloc there, while 6.18 uses
 sysmon_name. This changes the exported remoteproc name. Whether the actual
 vendor PM client depends on that difference remains unverified; do not
 claim it as the cause or rename working subsystems without client evidence.
+
+### Vendor PM client comparison
+
+Reviewed the public vendor-common repository at
+`61b4b9d316a24b00284695cd84a86c36f5dfeb14`:
+https://github.com/yuwenhua653/android_vendor_xiaomi_sm8850-common/tree/61b4b9d316a24b00284695cd84a86c36f5dfeb14
+
+Verified Git blob IDs locally before inspecting the binaries:
+
+- `proprietary/vendor/bin/pm-service`:
+  `ea9f01d275f3053bf66929987a6598af6fe94689`
+- `proprietary/vendor/lib64/libmdmdetect.so`:
+  `097a9ee85d65b15794ff7951c87ff1791ccbe9b3`
+- `proprietary/vendor/lib64/libperipheral_client.so`:
+  `106eae59b8a80e90c0ccfc27cf4690e30d0428ad`
+
+The inspected libmdmdetect reads remoteproc name files, normalizes names
+containing remoteproc-mss to modem, and classifies slpi, modem and spss.
+Its get_subsystem_info returns the unsupported result for both cdsp and
+an address-prefixed remoteproc-cdsp name. The inspected pm-service has a
+remoteproc character-device start path, but this alone does not establish
+that it registers or starts CDSP. Therefore these files do not support a
+CDSP name-compatibility fix or forcing auto_boot. The installed handset
+binary hashes have not been matched to this comparison repository, and a
+separate CDSP client may own startup. No binary or disassembly is committed.
 
 After those gates, build the complete module with its actual providers,
 include it in the signed dependency/load graph, and validate the paired

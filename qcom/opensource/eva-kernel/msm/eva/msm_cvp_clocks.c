@@ -216,7 +216,8 @@ int msm_cvp_mmrm_deregister(struct iris_hfi_device *device)
 			__func__, rc);
 	}
 
-	device->mmrm_cvp = NULL;
+	if (!rc)
+		device->mmrm_cvp = NULL;
 
 	return rc;
 }

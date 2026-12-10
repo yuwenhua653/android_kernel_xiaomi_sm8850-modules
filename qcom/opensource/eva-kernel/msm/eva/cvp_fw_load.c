@@ -56,6 +56,9 @@ static int __load_fw_to_memory(struct platform_device *pdev,
 		goto exit;
 	}
 
+	if (pas_id <= 0)
+		return -EINVAL;
+
 	node = of_parse_phandle(pdev->dev.of_node, "memory-region", 0);
 	if (!node) {
 		dprintk(CVP_ERR,
@@ -151,7 +154,15 @@ int load_cvp_fw_impl(struct iris_hfi_device *device)
 
 int unload_cvp_fw_impl(struct iris_hfi_device *device)
 {
-	qcom_scm_pas_shutdown(device->resources.fw.cookie);
+	int rc;
+
+	if (!device->resources.fw.cookie)
+		return 0;
+	rc = qcom_scm_pas_shutdown(device->resources.fw.cookie);
+	if (rc) {
+		dprintk(CVP_ERR, "PAS shutdown failed: %d; firmware remains owned\n", rc);
+		return rc;
+	}
 	device->resources.fw.cookie = 0;
 	return 0;
 }
