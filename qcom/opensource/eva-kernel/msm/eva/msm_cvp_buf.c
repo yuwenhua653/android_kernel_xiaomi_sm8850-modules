@@ -127,7 +127,7 @@ int print_smem_no_instance(u32 tag, const char *str,
 	return 0;
 }
 
-int print_smem_dsp(u32 tag, const char *str, struct cvp_dsp_trace_session *dsp_trace_sess,
+static int print_smem_dsp(u32 tag, const char *str, struct cvp_dsp_trace_session *dsp_trace_sess,
 		struct msm_cvp_smem *smem)
 {
 	int i;
@@ -195,7 +195,7 @@ void print_cvp_buffer(u32 tag, const char *str, struct msm_cvp_inst *inst,
 	print_smem(tag, str, inst, cbuf->smem);
 }
 
-void print_cvp_buffer_dsp(u32 tag, const char *str, struct cvp_dsp_trace_session *dsp_trace_sess,
+static void print_cvp_buffer_dsp(u32 tag, const char *str, struct cvp_dsp_trace_session *dsp_trace_sess,
 		struct cvp_internal_buf *cbuf)
 {
 	if (!dsp_trace_sess || !cbuf) {
@@ -273,7 +273,7 @@ void print_client_buffer(u32 tag, const char *str,
 		cbuf->reserved[0]);
 }
 
-void print_persist_buffer_info(u32 tag, const char *str, u32 buffer_size,
+static void print_persist_buffer_info(u32 tag, const char *str, u32 buffer_size,
 		struct msm_cvp_inst *inst, struct eva_kmd_hfi_packet *pkt)
 {
 	struct cvp_hfi_persist_buffer_packet *persist_pkt =
@@ -2248,7 +2248,7 @@ int msm_cvp_session_deinit_buffers(struct msm_cvp_inst *inst)
 	return rc;
 }
 
-void msm_cvp_print_dsp_buf_info(struct cvp_internal_buf *buf,
+static void msm_cvp_print_dsp_buf_info(struct cvp_internal_buf *buf,
 					struct cvp_dsp_fastrpc_driver_entry *frpc_node,
 					struct msm_cvp_core *core,
 					u32 tag,
@@ -2788,7 +2788,12 @@ int msm_cvp_dma_buf_vmap(struct dma_buf *dmabuf, struct cvp_dma_buf_vmap *vmap)
 
 	#if (KERNEL_VERSION(6, 2, 0) <= LINUX_VERSION_CODE)
 		ret = dma_buf_vmap_unlocked(dmabuf, &vmap->map);
-		vmap->vaddr = vmap->map.vaddr;
+		if (!ret && vmap->map.is_iomem) {
+			dma_buf_vunmap_unlocked(dmabuf, &vmap->map);
+			iosys_map_clear(&vmap->map);
+			ret = -EOPNOTSUPP;
+		}
+		vmap->vaddr = ret ? NULL : vmap->map.vaddr;
 	#elif (KERNEL_VERSION(5, 11, 0) <= LINUX_VERSION_CODE)
 		ret = dma_buf_vmap(dmabuf, &vmap->map);
 		vmap->vaddr = vmap->map.vaddr;
@@ -2804,6 +2809,8 @@ int msm_cvp_dma_buf_vmap(struct dma_buf *dmabuf, struct cvp_dma_buf_vmap *vmap)
 void msm_cvp_dma_buf_vunmap(struct dma_buf *dmabuf, struct cvp_dma_buf_vmap *vmap)
 {
 	#if (KERNEL_VERSION(6, 2, 0) <= LINUX_VERSION_CODE)
+		if (iosys_map_is_null(&vmap->map) && vmap->vaddr)
+			iosys_map_set_vaddr(&vmap->map, vmap->vaddr);
 		dma_buf_vunmap_unlocked(dmabuf, &vmap->map);
 	#elif (KERNEL_VERSION(5, 11, 0) <= LINUX_VERSION_CODE)
 		dma_buf_vunmap(dmabuf, &vmap->map);

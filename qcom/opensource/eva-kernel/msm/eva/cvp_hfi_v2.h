@@ -7,6 +7,7 @@
 #ifndef __H_CVP_HFI_V2_H__
 #define __H_CVP_HFI_V2_H__
 
+#include <linux/bits.h>
 #include "cvp_comm_def.h"
 
 #define HFI_CMD_CLIENT_DATA_RESERVE_2_OFFSET_IN_UWORD32       (0xC)

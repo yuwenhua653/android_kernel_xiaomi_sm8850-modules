@@ -73,6 +73,9 @@ struct cvp_hfi_packetization_ops {
 			struct eva_kmd_hfi_packet *in_pkt);
 };
 
+int cvp_create_pkt_cmd_session_set_buffers(void *cmd,
+		struct cvp_hal_session *session, u32 iova, u32 size);
+
 struct cvp_hfi_packetization_ops *cvp_hfi_get_pkt_ops_handle(
 		enum hfi_packetization_type);
 #endif

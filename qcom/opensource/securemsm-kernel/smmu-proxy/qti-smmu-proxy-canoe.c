@@ -255,14 +255,16 @@ static bool camera_preview_buffer(const struct camera_buffer *b)
 		b->acl[b->count - 1].perms == GUNYAH_RM_ACL_R;
 }
 
-static bool camera_eva_cb(struct device *dev)
+static u32 camera_eva_cb_vmid(struct device *dev)
 {
 	u32 vmid;
 
-	return dev_is_platform(dev) &&
+	if (dev_is_platform(dev) &&
 		of_device_is_compatible(dev->of_node, "qcom,msm-cvp,context-bank") &&
 		!of_property_read_u32(dev->of_node, "qcom,iommu-vmid", &vmid) &&
-		vmid == CANOE_VMID_CP_NON_PIXEL;
+		(vmid == CANOE_VMID_CP_NON_PIXEL || vmid == CANOE_VMID_CP_PIXEL))
+		return vmid;
+	return 0;
 }
 
 static struct sg_table *camera_map(struct dma_buf_attachment *a, enum dma_data_direction dir)
@@ -272,7 +274,8 @@ static struct sg_table *camera_map(struct dma_buf_attachment *a, enum dma_data_d
 	struct smmu_proxy_map_req *req = (void *)wire;
 	struct smmu_proxy_map_resp resp;
 	struct sg_table *sgt;
-	bool eva = camera_eva_cb(a->dev);
+	u32 eva_vmid = camera_eva_cb_vmid(a->dev);
+	bool eva = eva_vmid != 0;
 	bool sent;
 	int ret;
 
@@ -285,7 +288,8 @@ static struct sg_table *camera_map(struct dma_buf_attachment *a, enum dma_data_d
 		 * Refuse to map if an entire IOMMU granule is not owned by EVA.
 		 */
 		if (!b->peripheral || b->count != 1 ||
-		    le16_to_cpu(b->acl[0].vmid) != CANOE_VMID_CP_NON_PIXEL ||
+		    le16_to_cpu(b->acl[0].vmid) != eva_vmid ||
+		    b->acl[0].perms != (GUNYAH_RM_ACL_R | GUNYAH_RM_ACL_W) ||
 		    !domain || !iommu_is_dma_domain(domain) || !domain->pgsize_bitmap ||
 		    !IS_ALIGNED(page_to_phys(b->pages) | b->len,
 				1UL << __ffs(domain->pgsize_bitmap)) ||
@@ -357,7 +361,7 @@ static void camera_unmap(struct dma_buf_attachment *a, struct sg_table *sgt,
 			 enum dma_data_direction dir)
 {
 	/* The trusted VM caches its mappings. The EVA bank is mapped locally. */
-	if (camera_eva_cb(a->dev))
+	if (camera_eva_cb_vmid(a->dev))
 		dma_unmap_sgtable(a->dev, sgt, dir, DMA_ATTR_SKIP_CPU_SYNC);
 	sg_free_table(sgt);
 	kfree(sgt);
@@ -451,6 +455,61 @@ bool qcom_camera_is_protected(struct dma_buf *buf)
 }
 EXPORT_SYMBOL_GPL(qcom_camera_is_protected);
 
+static int camera_eva_region(struct dma_buf *buf, enum qcom_camera_region *region)
+{
+	struct camera_buffer *b;
+
+	if (!camera_owns(buf))
+		return -EOPNOTSUPP;
+	b = buf->priv;
+	if (!b->peripheral) {
+		*region = QCOM_CAM_TRUSTED;
+		return 0;
+	}
+	if (b->count != 1 || b->acl[0].perms != (GUNYAH_RM_ACL_R | GUNYAH_RM_ACL_W))
+		return -EACCES;
+	switch (le16_to_cpu(b->acl[0].vmid)) {
+	case CANOE_VMID_CP_NON_PIXEL:
+		*region = QCOM_CAM_EVA;
+		return 0;
+	case CANOE_VMID_CP_PIXEL:
+		*region = QCOM_CAM_EVA_PIXEL;
+		return 0;
+	default:
+		return -EACCES;
+	}
+}
+
+static int camera_eva_query(struct dma_buf **backing, struct dma_buf **secure, void *data)
+{
+	enum qcom_camera_region *region = data;
+
+	if (*secure)
+		return camera_eva_region(*secure, region);
+	*region = QCOM_CAM_HOST;
+	return 0;
+}
+
+int qcom_camera_eva_pin(struct dma_buf *buf, enum qcom_camera_region *region)
+{
+	if (!buf || !region)
+		return -EINVAL;
+	if (camera_owns(buf))
+		return camera_eva_region(buf, region);
+	/* The wrapper lock covers classification and the LEND/RECLAIM exclusion.
+	 * Unknown exporters return EXDEV; they must not be guessed to be HLOS.
+	 */
+	return qcom_camera_heap_transaction(buf, QCOM_HEAP_PIN, camera_eva_query, region);
+}
+EXPORT_SYMBOL_GPL(qcom_camera_eva_pin);
+
+void qcom_camera_eva_unpin(struct dma_buf *buf)
+{
+	if (!camera_owns(buf))
+		WARN_ON(qcom_camera_heap_transaction(buf, QCOM_HEAP_UNPIN, NULL, NULL));
+}
+EXPORT_SYMBOL_GPL(qcom_camera_eva_unpin);
+
 bool qcom_camera_can_proxy(struct dma_buf *buf)
 {
 	if (camera_owns(buf))
@@ -515,7 +574,8 @@ static int camera_set_acl(struct camera_buffer *b, const struct camera_loan *loa
 		b->peripheral = true;
 		break;
 	case QCOM_CAM_EVA:
-		ids[0] = CANOE_VMID_CP_NON_PIXEL;
+	case QCOM_CAM_EVA_PIXEL:
+		ids[0] = loan->region == QCOM_CAM_EVA ? CANOE_VMID_CP_NON_PIXEL : CANOE_VMID_CP_PIXEL;
 		b->count = 1;
 		b->peripheral = true;
 		break;

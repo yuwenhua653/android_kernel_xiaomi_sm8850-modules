@@ -8,13 +8,17 @@
 #include <linux/dma-heap.h>
 #include <linux/dma-direction.h>
 #include <linux/iommu.h>
+#include <linux/version.h>
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 18, 0)
+#include <linux/firmware/qcom/camera-dmabuf.h>
+#else
 #include <linux/msm_dma_iommu_mapping.h>
 #include <soc/qcom/secure_buffer.h>
 #include <linux/mem-buf.h>
+#include <linux/qcom-dma-mapping.h>
+#endif
 #include <linux/slab.h>
 #include <linux/types.h>
-#include <linux/qcom-dma-mapping.h>
-#include <linux/version.h>
 #include "msm_cvp_core.h"
 #include "msm_cvp_debug.h"
 #include "msm_cvp_resources.h"
@@ -22,9 +26,6 @@
 #include "msm_cvp_dsp.h"
 #include "msm_cvp_buf.h"
 
-#if (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 2, 0))
-#define DMA_ATTR_IOMMU_USE_UPSTREAM_HINT 1;
-#endif
 
 static struct sg_table* __cvp_dma_buf_map_attachment(struct dma_buf_attachment* attach, enum dma_data_direction direction)
 {
@@ -44,6 +45,34 @@ static void __cvp_dma_buf_unmap_attachment(struct dma_buf_attachment* attach, st
 #endif
 }
 
+/* Firmware addresses are 32-bit and describe the entire contiguous buffer. */
+static int cvp_validate_dma_span(struct sg_table *table, size_t size,
+				 u32 align, dma_addr_t *iova)
+{
+	struct scatterlist *sg;
+	u64 first, next;
+	unsigned int i;
+
+	if (!table || !table->sgl || !table->nents || !size || size > U32_MAX ||
+	    !align || !is_power_of_2(align))
+		return -EINVAL;
+	first = next = sg_dma_address(table->sgl);
+	if (!first || !IS_ALIGNED(first, align))
+		return -ERANGE;
+	for_each_sgtable_dma_sg(table, sg, i) {
+		u64 len = sg_dma_len(sg);
+
+		if (!len || sg_dma_address(sg) != next || next > U32_MAX ||
+		    len > (1ULL << 32) - next)
+			return -ERANGE;
+		next += len;
+	}
+	if (next - first < size)
+		return -ERANGE;
+	*iova = first;
+	return 0;
+}
+
 static int msm_dma_get_device_address(struct dma_buf *dbuf, u32 align,
 	dma_addr_t *iova, u32 flags, struct msm_cvp_platform_resources *res,
 	struct cvp_dma_mapping_info *mapping_info)
@@ -53,7 +82,7 @@ static int msm_dma_get_device_address(struct dma_buf *dbuf, u32 align,
 	struct sg_table *table = NULL;
 	struct context_bank_info *cb = NULL;
 
-	if (!dbuf || !iova || !mapping_info) {
+	if (!dbuf || !iova || !mapping_info || !res) {
 		dprintk(CVP_ERR, "Invalid params: %pK, %pK, %pK\n",
 			dbuf, iova, mapping_info);
 		return -EINVAL;
@@ -90,9 +119,10 @@ static int msm_dma_get_device_address(struct dma_buf *dbuf, u32 align,
 		attach->dma_map_attrs |= DMA_ATTR_SKIP_CPU_SYNC;
 		if (flags & SMEM_CAMERA)
 			attach->dma_map_attrs |= DMA_ATTR_QTI_SMMU_PROXY_MAP;
+#ifdef DMA_ATTR_IOMMU_USE_UPSTREAM_HINT
 		if (res->sys_cache_present)
-			attach->dma_map_attrs |=
-				DMA_ATTR_IOMMU_USE_UPSTREAM_HINT;
+			attach->dma_map_attrs |= DMA_ATTR_IOMMU_USE_UPSTREAM_HINT;
+#endif
 
 		table = __cvp_dma_buf_map_attachment(attach, DMA_BIDIRECTIONAL);
 		if (IS_ERR_OR_NULL(table)) {
@@ -104,13 +134,9 @@ static int msm_dma_get_device_address(struct dma_buf *dbuf, u32 align,
 			goto mem_map_table_failed;
 		}
 
-		if (table->sgl) {
-			*iova = table->sgl->dma_address;
-		} else {
-			dprintk(CVP_ERR, "sgl is NULL\n");
-			rc = -ENOMEM;
+		rc = cvp_validate_dma_span(table, dbuf->size, align, iova);
+		if (rc)
 			goto mem_map_sg_failed;
-		}
 
 		mapping_info->dev = cb->dev;
 		mapping_info->domain = cb->domain;
@@ -119,7 +145,7 @@ static int msm_dma_get_device_address(struct dma_buf *dbuf, u32 align,
 		mapping_info->buf = dbuf;
 		mapping_info->cb_info = (void *)cb;
 	} else {
-		dprintk(CVP_MEM, "iommu not present, use phys mem addr\n");
+		return -ENODEV;
 	}
 
 	return 0;
@@ -193,91 +219,100 @@ void msm_cvp_smem_put_dma_buf(void *dma_buf)
 	dma_heap_buffer_free((struct dma_buf *)dma_buf);
 }
 
+static int cvp_pin_buffer_flags(struct dma_buf *buf, u32 *flags)
+{
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 18, 0)
+	enum qcom_camera_region region;
+	u32 secure = 0;
+	int rc = qcom_camera_eva_pin(buf, &region);
+
+	if (rc)
+		return rc;
+	switch (region) {
+	case QCOM_CAM_HOST:
+		break;
+	case QCOM_CAM_EVA:
+		secure = SMEM_SECURE | SMEM_NON_PIXEL;
+		break;
+	case QCOM_CAM_EVA_PIXEL:
+		secure = SMEM_SECURE | SMEM_PIXEL;
+		break;
+	case QCOM_CAM_TRUSTED:
+		secure = SMEM_SECURE | SMEM_CAMERA;
+		break;
+	default:
+		qcom_camera_eva_unpin(buf);
+		return -EACCES;
+	}
+	*flags = (*flags & ~(SMEM_SECURE | SMEM_PIXEL | SMEM_NON_PIXEL | SMEM_CAMERA)) | secure;
+	return 0;
+#else
+	int *vmids, *perms, count, i, rc;
+
+	rc = mem_buf_dma_buf_copy_vmperm(buf, &vmids, &perms, &count);
+	if (rc)
+		return rc;
+	for (i = 0; i < count; i++) {
+		if (vmids[i] == VMID_CP_PIXEL)
+			*flags |= SMEM_SECURE | SMEM_PIXEL;
+		else if (vmids[i] == VMID_CP_NON_PIXEL)
+			*flags |= SMEM_SECURE | SMEM_NON_PIXEL;
+		else if (vmids[i] == VMID_CP_CAMERA || vmids[i] == VMID_TVM)
+			*flags |= SMEM_SECURE | SMEM_CAMERA;
+	}
+	kfree(vmids);
+	kfree(perms);
+	return 0;
+#endif
+}
+
+static void cvp_unpin_buffer(struct dma_buf *buf)
+{
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 18, 0)
+	qcom_camera_eva_unpin(buf);
+#endif
+}
+
 static int msm_cvp_map_smem_helper(struct msm_cvp_smem *smem, struct msm_cvp_inst *inst)
 {
-	int nelems = 0;
-	int i, rc = 0;
-	int *vmid_list;
-	int *perms_list;
-
-	dma_addr_t iova = 0;
-	u32 temp = 0, checksum = 0;
-	u32 align = SZ_4K;
-	struct dma_buf *dma_buf;
-	bool is_config_pkt = false;
+	struct dma_buf *dma_buf = smem->dma_buf;
 	struct cvp_dma_buf_vmap vmap = {0};
+	dma_addr_t iova;
+	u32 checksum = 0;
+	int index, rc;
+	size_t i;
 
-	dma_buf = smem->dma_buf;
-/*Symbol not yet defined for canoe*/
-
-	rc = mem_buf_dma_buf_copy_vmperm(dma_buf,
-			&vmid_list, &perms_list, &nelems);
-
-	if (rc) {
-		dprintk(CVP_ERR, "%s fail to get vmid and perms %d\n",
-			__func__, rc);
+	rc = cvp_pin_buffer_flags(dma_buf, &smem->flags);
+	if (rc)
 		return rc;
-	}
-
-	for (temp = 0; temp < nelems; temp++) {
-		if (vmid_list[temp] == VMID_CP_PIXEL)
-			smem->flags |= (SMEM_SECURE | SMEM_PIXEL);
-		else if (vmid_list[temp] == VMID_CP_NON_PIXEL)
-			smem->flags |= (SMEM_SECURE | SMEM_NON_PIXEL);
-		else if (vmid_list[temp] == VMID_CP_CAMERA ||
-				/* To-do: what if the EVA driver runs in TVM */
-				vmid_list[temp] == VMID_TVM)
-			smem->flags |= (SMEM_SECURE | SMEM_CAMERA);
-		dprintk(CVP_MEM, "inst %pK VM idx %d VM_ID %d fd %d pkt_type %#x\n",
-			inst, temp, vmid_list[temp], smem->fd, smem->pkt_type);
-	}
-
-	rc = msm_dma_get_device_address(dma_buf, align, &iova, smem->flags,
-			&(cvp_driver->cvp_core->resources), &smem->mapping_info);
-	if (rc) {
-		dprintk(CVP_ERR, "Failed to get device address: %d\n", rc);
-		goto exit;
-	}
-	temp = (u32)iova;
-	if ((dma_addr_t)temp != iova) {
-		dprintk(CVP_ERR, "iova(%pa) truncated to %#x", &iova, temp);
-		rc = -EINVAL;
-		goto exit;
-	}
-
+	rc = msm_dma_get_device_address(dma_buf, SZ_4K, &iova, smem->flags,
+			&inst->core->resources, &smem->mapping_info);
+	/* A successful attachment now prevents a concurrent reclaim. */
+	cvp_unpin_buffer(dma_buf);
+	if (rc)
+		return rc;
 	smem->size = dma_buf->size;
-	smem->device_addr = (u32)iova;
-	i = get_pkt_index_from_type(smem->pkt_type);
-	if (i > 0 && smem->pkt_type != HFI_CMD_SESSION_CVP_SET_PERSIST_BUFFERS
-		&& smem->pkt_type != HFI_CMD_SESSION_CVP_SET_MODEL_BUFFERS
-		&& smem->pkt_type != HFI_CMD_SESSION_EVA_DLFL_CONFIG)
-
-		/* User persist buffer has no feature config info */
-		is_config_pkt = cvp_hfi_defs[i].is_config_pkt;
-
-	if (i > 0 && cvp_hfi_defs[i].checksum_enabled) {
-		dma_buf_begin_cpu_access(dma_buf, DMA_BIDIRECTIONAL);
-		msm_cvp_dma_buf_vmap(dma_buf, &vmap);
-		smem->kvaddr = vmap.vaddr;
-		if (!smem->kvaddr) {
-			dprintk(CVP_WARN, "%s Fail map into kernel\n",
-					__func__);
+	smem->device_addr = iova;
+	smem->kvaddr = NULL;
+	index = get_pkt_index_from_type(smem->pkt_type);
+	/* Checksums are optional diagnostics, never a reason to access protected
+	 * memory from the CPU. Only a successful begin/vmap needs a later end.
+	 */
+	if (!(smem->flags & SMEM_SECURE) && index > 0 && cvp_hfi_defs[index].checksum_enabled) {
+		rc = dma_buf_begin_cpu_access(dma_buf, DMA_BIDIRECTIONAL);
+		if (rc)
+			return 0;
+		rc = msm_cvp_dma_buf_vmap(dma_buf, &vmap);
+		if (rc || !vmap.vaddr) {
 			dma_buf_end_cpu_access(dma_buf, DMA_BIDIRECTIONAL);
-		} else {
-			for (i = 0; i < 256; i++)
-				checksum += *(u32 *)(smem->kvaddr + i*sizeof(u32));
-			dprintk(CVP_MEM, "Map checksum %#x fd=%d\n",
-				checksum, smem->fd);
+			return 0;
 		}
+		smem->kvaddr = vmap.vaddr;
+		for (i = 0; i < min_t(size_t, 256, dma_buf->size / sizeof(u32)); i++)
+			checksum += ((u32 *)smem->kvaddr)[i];
+		dprintk(CVP_MEM, "Map checksum %#x fd=%d\n", checksum, smem->fd);
 	}
-
-	goto success;
-exit:
-	smem->device_addr = 0x0;
-success:
-	kfree(vmid_list);
-	kfree(perms_list);
-	return rc;
+	return 0;
 }
 
 int msm_cvp_map_smem(struct msm_cvp_inst *inst,
@@ -308,37 +343,17 @@ int msm_cvp_map_smem(struct msm_cvp_inst *inst,
 
 static int msm_cvp_unmap_smem_helper(struct msm_cvp_smem *smem)
 {
-	int i, rc = 0;
-	u32 checksum = 0;
-	struct dma_buf *dma_buf;
-	struct cvp_dma_buf_vmap vmap = {0};
+	struct cvp_dma_buf_vmap vmap = { .vaddr = smem->kvaddr };
+	int rc;
 
-	dma_buf = smem->dma_buf;
-	i = get_pkt_index_from_type(smem->pkt_type);
-	if (i > 0 && cvp_hfi_defs[i].checksum_enabled) {
-		if (!smem->kvaddr) {
-			dprintk(CVP_WARN, "%s DS buf Fail map into kernel\n",
-					__func__);
-			dma_buf_end_cpu_access(dma_buf, DMA_BIDIRECTIONAL);
-		} else {
-			for (i = 0; i < 256; i++)
-				checksum += *(u32 *)(smem->kvaddr + i*sizeof(u32));
-			dprintk(CVP_MEM, "Unmap checksum %#x fd=%d\n",
-				checksum, smem->fd);
-			vmap.vaddr = smem->kvaddr;
-			msm_cvp_dma_buf_vunmap(dma_buf, &vmap);
-			smem->kvaddr = 0;
-			dma_buf_end_cpu_access(dma_buf, DMA_BIDIRECTIONAL);
-		}
+	if (smem->kvaddr) {
+		msm_cvp_dma_buf_vunmap(smem->dma_buf, &vmap);
+		smem->kvaddr = NULL;
+		dma_buf_end_cpu_access(smem->dma_buf, DMA_BIDIRECTIONAL);
 	}
 	rc = msm_dma_put_device_address(smem->flags, &smem->mapping_info);
-	if (rc) {
-		dprintk(CVP_ERR, "Failed to put device address: %d\n", rc);
-		WARN_ON(true);
-		return rc;
-	}
-
-	smem->device_addr = 0x0;
+	if (!rc)
+		smem->device_addr = 0;
 	return rc;
 }
 
@@ -389,122 +404,97 @@ int msm_cvp_unmap_smem_frpc(struct cvp_dsp_fastrpc_driver_entry *frpc_node,
 	return rc;
 }
 
+static struct dma_buf *cvp_alloc_buffer(size_t size, u32 flags, int user_access)
+{
+	struct dma_heap *heap;
+	struct dma_buf *buf;
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 18, 0)
+	int vmid, perms = PERM_READ | PERM_WRITE, rc;
+	struct mem_buf_lend_kernel_arg arg = {
+		.nr_acl_entries = 1, .vmids = &vmid, .perms = &perms,
+	};
+#endif
+	u32 type = flags & (SMEM_PIXEL | SMEM_NON_PIXEL | SMEM_CAMERA);
+
+	if (type && type != SMEM_PIXEL && type != SMEM_NON_PIXEL)
+		return ERR_PTR(-EINVAL);
+	if (!!(flags & SMEM_SECURE) != !!type)
+		return ERR_PTR(-EINVAL);
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 18, 0)
+	if (type)
+		return qcom_camera_alloc_legacy(size,
+			type == SMEM_PIXEL ? QCOM_CAM_EVA_PIXEL : QCOM_CAM_EVA);
+#endif
+	heap = dma_heap_find("qcom,system");
+	if (!heap)
+		return ERR_PTR(-ENODEV);
+	buf = dma_heap_buffer_alloc(heap, size, user_access, 0);
+	dma_heap_put(heap);
+	if (IS_ERR_OR_NULL(buf))
+		return buf ?: ERR_PTR(-ENOMEM);
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 18, 0)
+	if (type) {
+		vmid = type == SMEM_PIXEL ? VMID_CP_PIXEL : VMID_CP_NON_PIXEL;
+		rc = mem_buf_lend(buf, &arg);
+		if (rc) {
+			dma_buf_put(buf);
+			return ERR_PTR(rc);
+		}
+	}
+#endif
+	return buf;
+}
+
 static int alloc_dma_mem(size_t size, u32 align, int map_kernel,
 	struct msm_cvp_platform_resources *res, struct msm_cvp_smem *mem,
 	int user_access)
 {
-	dma_addr_t iova = 0;
-	int rc = 0;
-	struct dma_buf *dbuf = NULL;
-	struct dma_heap *heap = NULL;
-	struct mem_buf_lend_kernel_arg arg;
-	int vmids[1];
-	int perms[1];
 	struct cvp_dma_buf_vmap vmap = {0};
+	struct dma_buf *buf;
+	dma_addr_t iova;
+	int rc;
 
-	if (!res) {
-		dprintk(CVP_ERR, "%s: NULL res\n", __func__);
+	if (!res || !mem || !size || size > U32_MAX - (SZ_4K - 1))
 		return -EINVAL;
-	}
-
-	align = ALIGN(align, SZ_4K);
+	if (!is_iommu_present(res))
+		return -ENODEV;
+	if (map_kernel && (mem->flags & SMEM_SECURE))
+		return -EACCES;
+	if (align > U32_MAX - (SZ_4K - 1))
+		return -EINVAL;
+	align = max_t(u32, SZ_4K, ALIGN(align, SZ_4K));
+	if (!is_power_of_2(align))
+		return -EINVAL;
 	size = ALIGN(size, SZ_4K);
-
-	if (is_iommu_present(res)) {
-		heap = dma_heap_find("qcom,system");
-		dprintk(CVP_MEM, "%s size %zx align %d flag %d\n",
-		__func__, size, align, mem->flags);
-	} else {
-		dprintk(CVP_ERR,
-		"No IOMMU CB: allocate shared memory heap size %zx align %d\n",
-		size, align);
-	}
-
-	if (!heap) {
-		dprintk(CVP_ERR, "%s: Failed to find heap for qcom,system",
-		__func__);
-		rc = -ENOMEM;
-		goto fail_shared_mem_alloc;
-	}
-
-	dbuf = dma_heap_buffer_alloc(heap, size, user_access, 0);
-	if (IS_ERR_OR_NULL(dbuf)) {
-		dprintk(CVP_ERR,
-			"Failed to allocate shared memory = %x bytes, %x %x\n",
-			size, mem->flags, PTR_ERR(dbuf));
-		rc = -ENOMEM;
-		goto fail_shared_mem_alloc;
-	}
-
-	perms[0] = PERM_READ | PERM_WRITE;
-	arg.nr_acl_entries = 1;
-	arg.vmids = vmids;
-	arg.perms = perms;
-
-	if (mem->flags & SMEM_NON_PIXEL) {
-		vmids[0] = VMID_CP_NON_PIXEL;
-/*Symbol not yet defined for canoe*/
-
-		rc = mem_buf_lend(dbuf, &arg);
-
-	} else if (mem->flags & SMEM_PIXEL) {
-		vmids[0] = VMID_CP_PIXEL;
-
-		rc = mem_buf_lend(dbuf, &arg);
-
-	}
-
-	if (rc) {
-		dprintk(CVP_ERR, "Failed to lend dmabuf %d, vmid %d\n",
-			rc, vmids[0]);
-		goto fail_device_address;
-	}
-
-	if (!gfa_cv.dmabuf_f_op)
-		gfa_cv.dmabuf_f_op = (const struct file_operations *)dbuf->file->f_op;
-
-	mem->size = size;
-	mem->dma_buf = dbuf;
-	mem->kvaddr = NULL;
-
-	rc = msm_dma_get_device_address(dbuf, align, &iova, mem->flags,
-			res, &mem->mapping_info);
-	if (rc) {
-		dprintk(CVP_ERR, "Failed to get device address: %d\n",
-			rc);
-		goto fail_device_address;
-	}
-	mem->device_addr = (u32)iova;
-	if ((dma_addr_t)mem->device_addr != iova) {
-		dprintk(CVP_ERR, "iova(%pa) truncated to %#x",
-			&iova, mem->device_addr);
-		goto fail_device_address;
-	}
-
+	buf = cvp_alloc_buffer(size, mem->flags, user_access);
+	if (IS_ERR(buf))
+		return PTR_ERR(buf);
+	rc = msm_dma_get_device_address(buf, align, &iova, mem->flags, res, &mem->mapping_info);
+	if (rc)
+		goto put_buffer;
 	if (map_kernel) {
-		dma_buf_begin_cpu_access(dbuf, DMA_BIDIRECTIONAL);
-		msm_cvp_dma_buf_vmap(dbuf, &vmap);
-		mem->kvaddr = vmap.vaddr;
-		if (!mem->kvaddr) {
-			dprintk(CVP_ERR,
-				"Failed to map shared mem in kernel\n");
-			rc = -EIO;
-			goto fail_map;
+		rc = dma_buf_begin_cpu_access(buf, DMA_BIDIRECTIONAL);
+		if (rc)
+			goto unmap_buffer;
+		rc = msm_cvp_dma_buf_vmap(buf, &vmap);
+		if (rc || !vmap.vaddr) {
+			rc = rc ?: -ENOMEM;
+			dma_buf_end_cpu_access(buf, DMA_BIDIRECTIONAL);
+			goto unmap_buffer;
 		}
 	}
+	if (!gfa_cv.dmabuf_f_op)
+		gfa_cv.dmabuf_f_op = buf->file->f_op;
+	mem->size = size;
+	mem->dma_buf = buf;
+	mem->device_addr = iova;
+	mem->kvaddr = vmap.vaddr;
+	return 0;
 
-	dprintk(CVP_MEM,
-		"%s: dma_buf=%pK,iova=%x,size=%d,kvaddr=%pK,flags=%#lx\n",
-		__func__, mem->dma_buf, mem->device_addr, mem->size,
-		mem->kvaddr, mem->flags);
-	return rc;
-
-fail_map:
-	if (map_kernel)
-		dma_buf_end_cpu_access(dbuf, DMA_BIDIRECTIONAL);
-fail_device_address:
-	dma_heap_buffer_free(dbuf);
-fail_shared_mem_alloc:
+unmap_buffer:
+	msm_dma_put_device_address(mem->flags, &mem->mapping_info);
+put_buffer:
+	dma_buf_put(buf);
 	return rc;
 }
 
@@ -568,39 +558,38 @@ int msm_cvp_smem_free(struct msm_cvp_smem *smem)
 int msm_cvp_smem_cache_operations(struct dma_buf *dbuf,
 	enum smem_cache_ops cache_op, unsigned long offset, unsigned long size)
 {
-	int rc = 0;
+	enum dma_data_direction direction;
+	int rc;
 
-	if (!dbuf) {
-		dprintk(CVP_ERR, "%s: Invalid params\n", __func__);
+	if (!dbuf || offset > dbuf->size || size > dbuf->size - offset)
 		return -EINVAL;
-	}
-
 	switch (cache_op) {
 	case SMEM_CACHE_CLEAN:
 	case SMEM_CACHE_CLEAN_INVALIDATE:
-		rc = dma_buf_begin_cpu_access_partial(dbuf, DMA_BIDIRECTIONAL,
-				offset, size);
-		if (rc)
-			break;
-		rc = dma_buf_end_cpu_access_partial(dbuf, DMA_BIDIRECTIONAL,
-				offset, size);
+		direction = DMA_BIDIRECTIONAL;
 		break;
 	case SMEM_CACHE_INVALIDATE:
-		rc = dma_buf_begin_cpu_access_partial(dbuf, DMA_TO_DEVICE,
-				offset, size);
-		if (rc)
-			break;
-		rc = dma_buf_end_cpu_access_partial(dbuf, DMA_FROM_DEVICE,
-				offset, size);
+		direction = DMA_FROM_DEVICE;
 		break;
 	default:
-		dprintk(CVP_ERR, "%s: cache (%d) operation not supported\n",
-			__func__, cache_op);
-		rc = -EINVAL;
-		break;
+		return -EINVAL;
 	}
-
-	return rc;
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 18, 0)
+	/* Native exporters implement whole-buffer CPU access, not the legacy
+	 * partial callbacks. Calling the latter would skip cache maintenance.
+	 */
+	rc = dma_buf_begin_cpu_access(dbuf, direction);
+	if (rc)
+		return rc;
+	return dma_buf_end_cpu_access(dbuf, direction);
+#else
+	if (offset > U32_MAX || size > U32_MAX)
+		return -EINVAL;
+	rc = dma_buf_begin_cpu_access_partial(dbuf, direction, offset, size);
+	if (rc)
+		return rc;
+	return dma_buf_end_cpu_access_partial(dbuf, direction, offset, size);
+#endif
 }
 
 struct context_bank_info *msm_cvp_smem_get_context_bank(

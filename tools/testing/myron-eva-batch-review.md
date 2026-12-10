@@ -48,24 +48,57 @@ short packet reads. Mocks do not establish real kernel concurrency safety.
 `python3 tools/testing/test_cnss_drv_capability.py`: passes disabled,
 built-in and module MHI cases. `git diff --check`: passes.
 
-`bash tools/testing/check_eva_changed_objects.sh`: all six changed C
-translation units compile to AArch64 ELF with pinned Android Clang
-r584948c (15323222) and kernel 6caad00972f3998dd2c01c8e979ac6e9c2c96289.
-The local output is based on v48.config with Rust, MODVERSIONS and BTF
-turned off for C object qualification; CFI remains enabled. Release config
-and workflow files were not changed. This does not test modpost, CRCs,
-signatures, loadability or physical hardware.
+`python3 tools/testing/test_eva_native_memory.py --kernel ../kernel`: five
+new UBSan fixture groups pass. They extract the production functions and
+exercise classification against all 64 VMIDs, read-only/multi-VM ACL
+refusal, unknown exporters, pin overflow and reclaim/lend exclusion,
+attachment handoff, DMA map/unmap failure balance, contiguous multi-entry
+SG spans and the 32-bit boundary, heap references, allocation/CPU-map
+failure injection, secure CPU-map refusal, cache directions, bounds and
+I/O-memory vmap refusal. Sequential interleavings do not prove real
+concurrent execution or firmware behavior.
+
+The existing camera permissions/parcel/ACL fixtures also pass. Pixel EVA
+allocations get only VMID 10 RW, nonpixel EVA gets only VMID 11 RW. Preview
+VMID 29 read-only and trusted-camera ACLs are preserved.
+
+`bash tools/testing/check_eva_changed_objects.sh`: the complete `msm-eva.o`,
+native camera-buffer provider and kernel heap compile as AArch64 ELF with
+pinned Android Clang r584948c (15323222). The script verifies the native
+EVA exports and refuses remaining legacy memory-provider references.
+The prepared kernel is based on 6caad00972f3998dd2c01c8e979ac6e9c2c96289
+plus this batch's camera-dmabuf interface and heap pin changes. Its local
+config is based on v48.config with Rust, MODVERSIONS and BTF off for C
+object qualification; CFI remains enabled. Release config/workflow files
+were not changed. This does not test modpost, CRCs, signatures, loadability
+or physical hardware.
+
+## Native memory integration completed
+
+- Classify imports through the actual Canoe provider. Pin the heap wrapper
+  across classification and DMA attachment so LEND/RECLAIM cannot replace
+  the backing during that interval. Unknown exporters fail closed.
+- Map secure pixel and nonpixel buffers only through matching DT VMIDs,
+  with RW ACL and granule checks. Allocate through the native provider;
+  no dummy headers, guessed ACLs or ordinary-buffer fallback.
+- Validate the entire DMA extent, alignment and 32-bit firmware address
+  range before publishing a mapping. Unmap/detach on failure. Missing IOMMU
+  is an error instead of a successful zero address.
+- Balance heap references, CPU begin/end and failed allocation/map paths.
+  Reject secure CPU mapping and keep optional checksums away from secure
+  buffers. Bound checksums to the buffer size. Reconstruct the vmap
+  descriptor for existing pointer-only consumers and refuse I/O mappings.
+- Use native whole-buffer cache callbacks: the legacy partial API does not
+  dispatch to the current exporters and would skip cache maintenance.
+  Match begin/end directions and validate ranges without overflow.
+- Keep missing-prototype diagnostics enabled. Add the shared packet
+  declaration and BIT header; make genuinely file-local helpers static
+  and remove two uncalled debug functions.
+
+Kernel and module changes are a paired source update. Neither repository's
+normal myron-6.18 build branch is advanced by this checkpoint.
 
 ## Remaining gates
-
-The complete `msm-eva.o` build currently stops in `cvp_smem.c` at the old
-`linux/msm_dma_iommu_mapping.h` include. Inspection also finds old
-secure_buffer/mem-buf/qcom-dma-mapping interfaces and a literal upstream
-hint value of 1. Do not add dummy headers, clear ownership checks, or treat
-unknown buffers as ordinary to bypass this blocker. Port secure import,
-ACL classification, allocation, map/unmap and reclaim against the existing
-Canoe native camera-buffer provider. Include failure unwind for IOVA
-truncation and CPU mapping, and balance dma_heap_find/put.
 
 Firmware shutdown still ignores PAS errors through the HFI call chain;
 that is not fixed here. Active-session teardown needs further review.

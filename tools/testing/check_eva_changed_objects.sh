@@ -1,18 +1,31 @@
 #!/usr/bin/env bash
-# Object qualification only: does not claim a linked, signed or loadable module.
+# C object qualification only: no modpost, CRC, signature or loadability claim.
 set -euo pipefail
 : "${KERNEL_BUILD:?prepared ARM64 Linux 6.18 output required}"
-: "${OUT_DIR:?separate EVA object output directory required}"
+: "${OUT_DIR:?separate object output directory required}"
 here=$(cd "$(dirname "$0")" && pwd)
-src=$(realpath "$here/../../qcom/opensource/eva-kernel")
+modules=$(realpath "$here/../..")
 mkdir -p "$OUT_DIR"
 out=$(realpath "$OUT_DIR")
-objects=(msm/eva/cvp.o msm/eva/cvp_fw_load.o msm/eva/cvp_hfi.o
-         msm/eva/msm_cvp_dsp.o msm/eva/msm_cvp_res_parse.o
-         msm/eva/vm/cvp_vm_main.o)
 make -C "$KERNEL_BUILD" ARCH=arm64 LLVM=1 -j"${JOBS:-2}" \
-    M="$src" MO="$out" "${objects[@]}"
-for object in "${objects[@]}"; do
-    llvm-readelf -h "$out/$object" | grep -q 'Machine:.*AArch64'
+    M="$modules/qcom/opensource/eva-kernel" MO="$out/eva-kernel" msm-eva.o
+make -C "$KERNEL_BUILD" ARCH=arm64 LLVM=1 -j"${JOBS:-2}" \
+    M="$modules/qcom/opensource/securemsm-kernel" MO="$out/securemsm-kernel" \
+    smmu-proxy/qti-smmu-proxy-canoe.o
+make -C "$KERNEL_BUILD" ARCH=arm64 LLVM=1 -j"${JOBS:-2}" \
+    drivers/dma-buf/heaps/canoe_camera_heap.o
+for object in "$out/eva-kernel/msm-eva.o" \
+    "$out/securemsm-kernel/smmu-proxy/qti-smmu-proxy-canoe.o" \
+    "$KERNEL_BUILD/drivers/dma-buf/heaps/canoe_camera_heap.o"; do
+    llvm-readelf -h "$object" | grep -q 'Machine:.*AArch64'
 done
-echo 'PASS six changed EVA ARM64 objects; complete module/modpost/signing and handset remain unqualified'
+llvm-nm -u "$out/eva-kernel/msm-eva.o" > "$out/eva-undefined.txt"
+if grep -Eq 'mem_buf_|msm_dma_|dma_buf_.*cpu_access_partial' "$out/eva-undefined.txt"; then
+    echo 'FAIL EVA still references a legacy memory provider' >&2
+    exit 1
+fi
+for symbol in qcom_camera_eva_pin qcom_camera_eva_unpin qcom_camera_alloc_legacy; do
+    grep -q " U $symbol$" "$out/eva-undefined.txt"
+    llvm-nm --defined-only "$out/securemsm-kernel/smmu-proxy/qti-smmu-proxy-canoe.o" | grep -q " T $symbol$"
+done
+echo 'PASS complete EVA ARM64 aggregate and native memory objects; modpost/signing and handset remain unqualified'

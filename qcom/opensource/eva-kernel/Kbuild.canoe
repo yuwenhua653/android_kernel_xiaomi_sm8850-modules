@@ -51,6 +51,7 @@ msm-eva-y := msm/eva/cvp.o \
 # the primary-VM build and reject a TVM platform explicitly at probe.
 ifeq ($(VERSION).$(PATCHLEVEL),6.18)
 ccflags-y += -DEVA_PRIMARY_VM_ONLY=1
+KBUILD_EXTRA_SYMBOLS += $(abspath $(obj)/../securemsm-kernel/Module.symvers)
 msm-eva-y := $(filter-out msm/eva/vm/cvp_vm_msgq.o,$(msm-eva-y))
 endif
 CFLAGS_msm/eva/cvp.o += -include $(src)/config/canoe/msm-eva.h -Wno-format -Wno-array-bounds

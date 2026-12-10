@@ -3,6 +3,7 @@
 #define _CANOE_MEMBUF_H
 #include <linux/firmware/qcom/camera-dmabuf.h>
 #define CANOE_VMID_CP_NON_PIXEL 0x0b
+#define CANOE_VMID_CP_PIXEL 0x0a
 #define CANOE_VMID_CP_CAMERA 0x0d
 #define CANOE_VMID_CP_CAMERA_PREVIEW 0x1d
 #define CANOE_VMID_CP_CDSP 0x2a
