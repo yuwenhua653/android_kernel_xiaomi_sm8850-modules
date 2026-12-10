@@ -269,12 +269,14 @@ struct iris_hfi_device {
 	struct msm_cvp_gov_data bus_vote;
 	bool power_enabled;
 	bool resources_initialized;
+	bool lifetime_ref;
 	u32 hwfence_mapped;
 	bool reg_dumped;
 	struct mutex lock;
 	msm_cvp_callback callback;
 	struct cvp_mem_addr iface_q_table;
 	struct cvp_mem_addr dsp_iface_q_table;
+	phys_addr_t dsp_queue_phys;
 	struct cvp_mem_addr qdss;
 	struct cvp_mem_addr sfr;
 	struct cvp_mem_addr mem_addr;

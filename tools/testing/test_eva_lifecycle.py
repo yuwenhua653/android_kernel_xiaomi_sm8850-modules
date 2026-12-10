@@ -12,8 +12,12 @@ def functions(file,names):
   result+=m[0]+'\n'
  return result
 cases={
+ 'noc_lpi':functions('target/cvp_kaanapali_hal.c',['__enter_core_noc_lpi']),
+ 'registration':functions('cvp.c',['msm_cvp_init']),
+ 'noc':functions('target/cvp_kaanapali_hal.c',['__power_off_core_kaanapali']),
+ 'dspqueue':functions('cvp_hfi.c',['__interface_dsp_queues_release','__interface_dsp_queues_init','__interface_queues_release']),
  'dspownership':functions('msm_cvp_dsp.c',['cvp_hyp_assign_to_dsp','cvp_hyp_assign_from_dsp','cvp_dsp_shutdown','cvp_dsp_send_hfi_queue']),
- 'memcdsp':functions('msm_cvp_res_parse.c',['msm_cvp_populate_mem_cdsp']),
+ 'memcdsp':functions('msm_cvp_res_parse.c',['cvp_release_mem_cdsp','msm_cvp_populate_mem_cdsp']),
  'mmrm':functions('msm_cvp_clocks.c',['msm_cvp_mmrm_deregister']),
  'core':functions('cvp_hfi.c',['__load_fw','__unload_fw','iris_hfi_core_init','iris_hfi_core_release']),
  'hwfence':functions('cvp_hfi.c',['__hwfence_regs_unmap','__hwfence_regs_map']),

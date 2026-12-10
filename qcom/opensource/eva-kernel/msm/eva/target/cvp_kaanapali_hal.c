@@ -144,7 +144,7 @@ static void __enter_core_noc_lpi(struct iris_hfi_device *device,
 	do {
 		value =
 		    __read_register(device, CVP_AON_WRAPPER_CVP_NOC_LPI_STATUS);
-		if (value & 0x0)
+		if (value == 0)
 			break;
 		usleep_range(1000, 2000);
 		count++;
@@ -456,7 +456,7 @@ advance:
 	count = 0;
 	do {
 		value = __read_register(device, CVP_NOC_RESET_ACK);
-		if (value & 0x5fbf)
+		if ((value & 0x5fbf) == 0x5fbf)
 			break;
 		usleep_range(1000, 2000);
 		count++;
@@ -474,7 +474,7 @@ advance:
 	count = 0;
 	do {
 		value = __read_register(device, CVP_NOC_RESET_ACK);
-		if (value & 0x0)
+		if (!(value & 0x5fbf))
 			break;
 		usleep_range(1000, 2000);
 		count++;

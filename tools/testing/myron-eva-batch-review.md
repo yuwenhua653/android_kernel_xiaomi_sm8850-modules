@@ -1,8 +1,8 @@
 # EVA follow-up batch: source checkpoint, not a release
 
 The single-fix v54 workflow (48482177851) was cancelled before kernel
-compilation. No replacement image workflow has been dispatched. This
-branch contains the CNSS DRV capability fix and the EVA changes below.
+compilation. The consolidated replacement recipe is prepared separately and pins the
+paired source commits before dispatch. This branch contains the CNSS DRV capability fix and the EVA changes below.
 
 ## Implemented
 
@@ -69,8 +69,8 @@ EVA exports and refuses remaining legacy memory-provider references.
 The prepared kernel is based on 6caad00972f3998dd2c01c8e979ac6e9c2c96289
 plus this batch's camera-dmabuf interface and heap pin changes. Its local
 config is based on v48.config with Rust, MODVERSIONS and BTF off for C
-object qualification; CFI remains enabled. Release config/workflow files
-were not changed. This does not test modpost, CRCs, signatures, loadability
+object qualification; CFI remains enabled. This local object check does not change the release configuration.
+The separate consolidated recipe builds EVA in the signed release graph. This does not test modpost, CRCs, signatures, loadability
 or physical hardware.
 
 ## Native memory integration completed
@@ -137,11 +137,10 @@ cookie and all dependent resources on a refused PAS shutdown; HFI returns
 the error and refuses to overwrite the live setup on a new initialization.
 DSP stop and resume failures also stop cleanup. MMRM deregistration precedes
 clock handle release and retains its handle on failure. IPCC and hardware
-fence mappings are tracked separately from registers. These changes do not
-establish safe active-session driver unbind/module removal: the primary-VM
-queue retention, DSP queue ownership/reclaim and final remove path still
-need a separate lifetime review. Power-off callbacks also still discard
-hardware errors; they are not covered by the PAS success guarantee.
+fence mappings are tracked separately from registers. The queue and normal module-removal follow-up below adds lifetime guards
+and primary-VM cleanup. Forced removal and device-tree hot removal are not
+qualified. Power-off callbacks still discard hardware errors; they are not
+covered by the PAS success guarantee.
 
 The paired kernel follow-up now restores CDSP automatic startup via the
 existing 36-second delayed worker: original 6.12 configured auto_boot=true,
@@ -164,7 +163,7 @@ need the handset; do not label camera or standby fixed from source tests.
   PROBED without a shared queue needs no shutdown RPC.
 - Reject reassignment of a different address/size while a previous queue
   remains assigned. Ignore a late queue-publication request after HFI core
-  deinitialization, even though the primary-VM queue allocation is retained.
+  deinitialization, before any queue address can be published.
 - Do not mark DSP READY for an unhandled non-success queue response.
 - Drop the parsed reserved-memory node reference, not the consumer's node,
   on both successful and failed CDSP memory setup.
@@ -174,9 +173,47 @@ five-group suites), including real production shutdown/assignment/publication
 functions with timeout, refusal, reclaim failure/retry and late-publication
 injection. The full EVA aggregate and provider/heap ARM64 objects pass.
 The object-check script now drains LLVM output before grep to prevent
-pipefail/SIGPIPE false failures. Active unbind and the legacy coherent DSP
-queue allocation/remapping remain separate review gates; this batch does
-not establish their safety.
+pipefail/SIGPIPE false failures. The subsequent queue/lifetime changes below replace the legacy DMA
+remapping and suppress manual platform unbind.
+
+## Queue addresses, lifetime and polling batch
+
+- Obtain the coherent allocation's backing SG table from its allocator.
+  Require a single contiguous page-backed physical extent for the CDSP
+  protocol; reject unsupported layouts. Store physical address, allocator
+  DMA handle and EVA context-bank IOVA separately. Never translate a DMA
+  handle with phys_to_virt or publish it as a physical address.
+- Map the SG table into EVA with DMA_ATTR_SKIP_CPU_SYNC: the existing CPU
+  mapping is coherent, so streaming maintenance on a different alias is
+  inappropriate. Validate the complete IOVA extent against the 32-bit
+  firmware interface and preserve the original allocator handle for free.
+  This is qualified for the page-backed reserved CMA allocation, not an
+  arbitrary coherent allocator or a noncontiguous CDSP queue.
+- Release primary-VM queues only after acknowledged DSP stop/reclaim and
+  successful EVA firmware shutdown. Unmap before freeing; retain QDSS
+  partial-unmap progress for retry. Avoid destroying an uninitialized debug
+  mutex. Early shutdown before DSP initialization is a no-op.
+- Pin the module while HFI resources are live, including failed shutdown.
+  Drop the pin after confirmed cleanup. Suppress manual platform bind/unbind
+  to protect the context-bank providers. Ordinary close may leave firmware
+  initialized but power-collapsed, so normal unload can remain busy until
+  core release or reboot. Forced unload/hot removal is not qualified.
+- Create and check all four allocation caches before driver registration
+  can publish /dev/cvp; unwind allocation/registration failures in reverse.
+  Register reserved-memory cleanup and release core capabilities on remove.
+- Replace two always-false value & 0 loops with actual clear checks and
+  require the entire 0x5fbf NoC acknowledgement mask before proceeding.
+  Timeout loops remain bounded; legacy power-off timeout error propagation
+  is not redesigned by this batch.
+
+Eleven lifecycle groups plus five follow-up and five native-memory groups
+pass with UBSan (21 EVA groups). New fixtures exercise nonidentity DMA
+addresses, 15 queue allocation/map refusal cases, release/retry ordering,
+module pin retention, registration failure at each pool, complete/partial
+NoC acknowledgements and persistent timeout. The complete ARM64 EVA,
+provider and heap object check passes after these changes. The kernel guest
+harness now requires loaded EVA to register its platform driver with no
+manual unbind attribute; actual signed guest loading remains a CI gate.
 
 ### Vendor PM client comparison
 
@@ -203,9 +240,10 @@ CDSP name-compatibility fix or forcing auto_boot. The installed handset
 binary hashes have not been matched to this comparison repository, and a
 separate CDSP client may own startup. No binary or disassembly is committed.
 
-After those gates, build the complete module with its actual providers,
-include it in the signed dependency/load graph, and validate the paired
-six-image package including DTBO. Camera preview/open-close and WLAN
+The consolidated build recipe now builds the complete module with its
+actual providers and includes it in the 103-module signed dependency/load
+graph. CI must pass full modpost, CRC, signature and Canoe/CanoeP guest
+loading before the paired six-image package including DTBO is assembled. Camera preview/open-close and WLAN
 suspend/resume/long standby still require the handset.
 
 No original user logs, firmware or private device identifiers are included.

@@ -773,6 +773,9 @@ int cvp_dsp_shutdown(void)
 	struct cvp_dsp_cmd_msg cmd = {0};
 	struct cvp_dsp_rsp_msg rsp = {0};
 
+	if (!me->initialized)
+		return 0;
+
 	cmd.type = CPU2DSP_SHUTDOWN;
 
 	mutex_lock(&me->tx_lock);
@@ -929,7 +932,7 @@ static int __reinit_dsp(void)
 		goto exit;
 	}
 
-	addr = (uint64_t)device->dsp_iface_q_table.mem_data.dma_handle;
+	addr = (uint64_t)device->dsp_queue_phys;
 	size = device->dsp_iface_q_table.mem_data.size;
 
 	if (!addr || !size) {
@@ -1485,7 +1488,7 @@ void cvp_dsp_send_hfi_queue(void)
 		goto exit;
 	}
 
-	addr = (uint64_t)device->dsp_iface_q_table.mem_data.dma_handle;
+	addr = (uint64_t)device->dsp_queue_phys;
 	size = device->dsp_iface_q_table.mem_data.size;
 
 	if (!addr || !size) {

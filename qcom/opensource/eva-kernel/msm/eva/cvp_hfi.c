@@ -1570,133 +1570,127 @@ static void __set_queue_hdr_defaults(struct cvp_hfi_queue_header *q_hdr)
 	q_hdr->qhdr_write_idx = 0x0;
 }
 
-/*
- *Unused, keep for reference
- */
-/*
+/* Caller has stopped both DSP access and the EVA firmware. */
 static void __interface_dsp_queues_release(struct iris_hfi_device *device)
 {
-	int i;
-	struct msm_cvp_smem *mem_data = &device->dsp_iface_q_table.mem_data;
-	struct context_bank_info *cb = mem_data->mapping_info.cb_info;
+	struct msm_cvp_smem *mem = &device->dsp_iface_q_table.mem_data;
+	struct context_bank_info *cb = mem->mapping_info.cb_info;
+	struct sg_table *table = mem->mapping_info.table;
+	unsigned int i;
 
-	if (!device->dsp_iface_q_table.align_virtual_addr) {
-		dprintk(CVP_ERR, "%s: already released\n", __func__);
+	if (!mem->kvaddr)
 		return;
-	}
-
-	dma_unmap_single_attrs(cb->dev, mem_data->device_addr,
-		mem_data->size, DMA_BIDIRECTIONAL, 0);
-	dma_free_coherent(device->res->mem_cdsp.dev, mem_data->size,
-		mem_data->kvaddr, mem_data->dma_handle);
-
+	dma_unmap_sgtable(cb->dev, table, DMA_BIDIRECTIONAL,
+			 DMA_ATTR_SKIP_CPU_SYNC);
+	sg_free_table(table);
+	kfree(table);
+	dma_free_coherent(device->res->mem_cdsp.dev, mem->size,
+			  mem->kvaddr, mem->dma_handle);
 	for (i = 0; i < CVP_IFACEQ_NUMQ; i++) {
 		device->dsp_iface_queues[i].q_hdr = NULL;
-		device->dsp_iface_queues[i].q_array.align_virtual_addr = NULL;
-		device->dsp_iface_queues[i].q_array.align_device_addr = 0;
+		memset(&device->dsp_iface_queues[i].q_array, 0,
+		       sizeof(device->dsp_iface_queues[i].q_array));
 	}
-	device->dsp_iface_q_table.align_virtual_addr = NULL;
-	device->dsp_iface_q_table.align_device_addr = 0;
+	memset(&device->dsp_iface_q_table, 0, sizeof(device->dsp_iface_q_table));
+	device->dsp_queue_phys = 0;
 }
-*/
 
 static int __interface_dsp_queues_init(struct iris_hfi_device *dev)
 {
-	int rc = 0;
-	u32 i;
-	struct cvp_iface_q_info *iface_q;
-	int offset = 0;
-	phys_addr_t fw_bias = 0;
-	size_t q_size;
-	struct msm_cvp_smem *mem_data;
-	void *kvaddr;
-	dma_addr_t dma_handle;
-	dma_addr_t iova;
+	struct msm_cvp_smem *mem = &dev->dsp_iface_q_table.mem_data;
 	struct context_bank_info *cb;
-	int count = 0;
-	const int max_retries = 10;
+	struct sg_table *table;
+	struct cvp_iface_q_info *iface_q;
+	size_t q_size = ALIGN(QUEUE_SIZE, SZ_1M);
+	void *kvaddr;
+	dma_addr_t dma_handle, iova;
+	phys_addr_t phys;
+	unsigned int i, offset;
+	int rc;
 
-	q_size = ALIGN(QUEUE_SIZE, SZ_1M);
-	mem_data = &dev->dsp_iface_q_table.mem_data;
-
-	if (mem_data->kvaddr) {
-		memset((void *)mem_data->kvaddr, 0, q_size);
+	if (mem->kvaddr) {
+		memset(mem->kvaddr, 0, q_size);
 		cvp_dsp_init_hfi_queue_hdr(dev);
 		return 0;
 	}
-
-	while (count < max_retries) {
-		/* Allocate dsp queues from CDSP device memory */
-		kvaddr = dma_alloc_coherent(dev->res->mem_cdsp.dev, q_size,
-				&dma_handle, GFP_KERNEL);
-		if (IS_ERR_OR_NULL(kvaddr)) {
-			dprintk(CVP_ERR, "%s: failed dma allocation, retry %d\n",
-					__func__, count);
-			usleep_range(100000, 105000);
-			count++;
-		} else {
-			dprintk(CVP_INFO, "%s: DMA Allocation success\n", __func__);
-			break;
-		}
+	cb = msm_cvp_smem_get_context_bank(dev->res, SMEM_CDSP);
+	if (!dev->res->mem_cdsp.dev || !cb || !cb->dev || !cb->domain)
+		return -ENODEV;
+	table = kzalloc(sizeof(*table), GFP_KERNEL);
+	if (!table)
+		return -ENOMEM;
+	kvaddr = dma_alloc_coherent(dev->res->mem_cdsp.dev, q_size,
+				    &dma_handle, GFP_KERNEL);
+	if (!kvaddr) {
+		rc = -ENOMEM;
+		goto free_table;
 	}
-	if (IS_ERR_OR_NULL(kvaddr)) {
-		dprintk(CVP_ERR, "%s: failed dma allocation\n", __func__);
-		goto fail_dma_alloc;
+	/* Recover backing pages through the allocator, never phys_to_virt(DMA).
+	 * The CDSP protocol needs a contiguous PA; EVA receives a separate IOVA.
+	 */
+	rc = dma_get_sgtable(dev->res->mem_cdsp.dev, table, kvaddr,
+			    dma_handle, q_size);
+	if (rc)
+		goto free_dma;
+	if (table->orig_nents != 1 || table->sgl->length < q_size) {
+		rc = -EINVAL;
+		goto free_sg;
 	}
-	cb = msm_cvp_smem_get_context_bank(dev->res,  SMEM_CDSP);
-	if (!cb) {
-		dprintk(CVP_ERR,
-			"%s: failed to get DSP context bank\n", __func__);
-		goto fail_dma_map;
+	phys = sg_phys(table->sgl);
+	if (!phys || !IS_ALIGNED(phys, PAGE_SIZE) ||
+	    (u64)phys > U64_MAX - q_size) {
+		rc = -ERANGE;
+		goto free_sg;
 	}
-	iova = dma_map_single_attrs(cb->dev, phys_to_virt(dma_handle),
-				q_size, DMA_BIDIRECTIONAL, 0);
-	if (dma_mapping_error(cb->dev, iova)) {
-		dprintk(CVP_ERR, "%s: failed dma mapping\n", __func__);
-		goto fail_dma_map;
+	/* The coherent CPU alias needs no streaming cache maintenance. */
+	rc = dma_map_sgtable(cb->dev, table, DMA_BIDIRECTIONAL,
+			    DMA_ATTR_SKIP_CPU_SYNC);
+	if (rc)
+		goto free_sg;
+	iova = sg_dma_address(table->sgl);
+	if (table->nents != 1 || sg_dma_len(table->sgl) < q_size || !iova ||
+	    !IS_ALIGNED(iova, PAGE_SIZE) || (u64)iova > U32_MAX ||
+	    q_size > (1ULL << 32) - iova) {
+		rc = -ERANGE;
+		goto unmap;
 	}
-	dprintk(CVP_DSP,
-		"%s: kvaddr %pK dma_handle %#llx iova %#llx size %zd\n",
-		__func__, kvaddr, dma_handle, iova, q_size);
-
-	memset(mem_data, 0, sizeof(struct msm_cvp_smem));
-	mem_data->kvaddr = kvaddr;
-	mem_data->device_addr = iova;
-	mem_data->dma_handle = dma_handle;
-	mem_data->size = q_size;
-	mem_data->mapping_info.cb_info = cb;
-
-	if (!is_iommu_present(dev->res))
-		fw_bias = dev->cvp_hal_data->firmware_base;
-
+	mem->kvaddr = kvaddr;
+	mem->dma_handle = dma_handle;
+	mem->device_addr = iova;
+	mem->size = q_size;
+	mem->mapping_info.cb_info = cb;
+	mem->mapping_info.table = table;
+	dev->dsp_queue_phys = phys;
 	dev->dsp_iface_q_table.align_virtual_addr = kvaddr;
-	dev->dsp_iface_q_table.align_device_addr = iova - fw_bias;
+	dev->dsp_iface_q_table.align_device_addr = iova;
 	dev->dsp_iface_q_table.mem_size = CVP_IFACEQ_TABLE_SIZE;
-	offset = dev->dsp_iface_q_table.mem_size;
-
+	offset = CVP_IFACEQ_TABLE_SIZE;
 	for (i = 0; i < CVP_IFACEQ_NUMQ; i++) {
 		iface_q = &dev->dsp_iface_queues[i];
-		iface_q->q_array.align_device_addr = iova + offset - fw_bias;
+		iface_q->q_array.align_device_addr = iova + offset;
 		iface_q->q_array.align_virtual_addr = kvaddr + offset;
 		iface_q->q_array.mem_size = CVP_IFACEQ_QUEUE_SIZE;
-		offset += iface_q->q_array.mem_size;
+		offset += CVP_IFACEQ_QUEUE_SIZE;
 		spin_lock_init(&iface_q->hfi_lock);
 	}
-
 	cvp_dsp_init_hfi_queue_hdr(dev);
+	return 0;
 
-	return rc;
-
-fail_dma_map:
+unmap:
+	dma_unmap_sgtable(cb->dev, table, DMA_BIDIRECTIONAL,
+			 DMA_ATTR_SKIP_CPU_SYNC);
+free_sg:
+	sg_free_table(table);
+free_dma:
 	dma_free_coherent(dev->res->mem_cdsp.dev, q_size, kvaddr, dma_handle);
-fail_dma_alloc:
-	return -ENOMEM;
+free_table:
+	kfree(table);
+	return rc;
 }
 
-static void __interface_queues_release(struct iris_hfi_device *device)
+static int __interface_queues_release(struct iris_hfi_device *device)
 {
-#ifdef CONFIG_EVA_TVM
-	int i;
+	int i, rc = 0;
 	struct cvp_hfi_mem_map_table *qdss;
 	struct cvp_hfi_mem_map *mem_map;
 	int num_entries = device->res->qdss_addr_set.count;
@@ -1725,11 +1719,24 @@ static void __interface_queues_release(struct iris_hfi_device *device)
 		mem_map = (struct cvp_hfi_mem_map *)(qdss + 1);
 		cb = msm_cvp_smem_get_context_bank(device->res, 0);
 
-		for (i = 0; cb && i < num_entries; i++) {
-			iommu_unmap(cb->domain,
-						mem_map[i].virtual_addr,
-						mem_map[i].size);
+		if (!cb || !cb->domain)
+			return -ENODEV;
+		for (i = 0; i < num_entries; i++) {
+			size_t unmapped;
+
+			if (!mem_map[i].size)
+				continue;
+			unmapped = iommu_unmap(cb->domain, mem_map[i].virtual_addr,
+					       mem_map[i].size);
+			if (unmapped > mem_map[i].size)
+				return -EIO;
+			mem_map[i].virtual_addr += unmapped;
+			mem_map[i].size -= unmapped;
+			if (mem_map[i].size)
+				rc = -EIO;
 		}
+		if (rc)
+			return rc;
 
 		__smem_free(device, &device->qdss.mem_data);
 	}
@@ -1754,17 +1761,18 @@ static void __interface_queues_release(struct iris_hfi_device *device)
 	device->sfr.align_virtual_addr = NULL;
 	device->sfr.align_device_addr = 0;
 #ifdef CVP_SW_DBG_BUF_ENABLED
-	device->sw_dbg_buf.align_virtual_addr = NULL;
-	device->sw_dbg_buf.align_device_addr = 0;
 	core = cvp_driver->cvp_core;
 	if (!core)
 		dprintk(CVP_ERR, "%s: Core is null\n", __func__);
-	else
+	else if (device->sw_dbg_buf.align_virtual_addr)
 		mutex_destroy(&core->kmd_dbg.dbg_lock);
+	device->sw_dbg_buf.align_virtual_addr = NULL;
+	device->sw_dbg_buf.align_device_addr = 0;
 #endif
 	device->mem_addr.align_virtual_addr = NULL;
 	device->mem_addr.align_device_addr = 0;
-#endif
+	__interface_dsp_queues_release(device);
+	return 0;
 }
 
 static int __get_qdss_iommu_virtual_addr(struct iris_hfi_device *dev,
@@ -2431,10 +2439,16 @@ static int iris_hfi_core_init(void *device)
 	mutex_lock(&dev->lock);
 	/* A failed shutdown must be retried before replacing live resources. */
 	if (dev->resources_initialized || dev->resources.fw.cookie ||
-	    dev->hwfence_mapped || dev->res->ipcc_reg_base_iova) {
+	    dev->hwfence_mapped || dev->res->ipcc_reg_base_iova || dev->lifetime_ref) {
 		rc = -EBUSY;
 		goto err_no_mem;
 	}
+
+	if (!try_module_get(THIS_MODULE)) {
+		rc = -ENODEV;
+		goto err_no_mem;
+	}
+	dev->lifetime_ref = true;
 
 	dev->bus_vote.data =
 		kzalloc(sizeof(struct cvp_bus_vote_data), GFP_KERNEL);
@@ -2598,6 +2612,12 @@ err_load_fw:
 	dev->bus_vote.data = NULL;
 	dev->bus_vote.data_count = 0;
 err_no_mem:
+	if (dev->lifetime_ref && !dev->resources_initialized &&
+	    !dev->resources.fw.cookie && !dev->hwfence_mapped &&
+	    !dev->res->ipcc_reg_base_iova) {
+		dev->lifetime_ref = false;
+		module_put(THIS_MODULE);
+	}
 	dprintk(CVP_ERR, "Core init failed\n");
 	mutex_unlock(&dev->lock);
 	pm_relax(dev->res->pdev->dev.parent);
@@ -2666,6 +2686,10 @@ static int iris_hfi_core_release(void *dev)
 		session->device = NULL;
 	}
 
+	if (device->lifetime_ref) {
+		device->lifetime_ref = false;
+		module_put(THIS_MODULE);
+	}
 	dprintk(CVP_CORE, "Core released successfully\n");
 exit:
 	mutex_unlock(&device->lock);
@@ -5321,6 +5345,9 @@ static int __unload_fw(struct iris_hfi_device *device)
 	 * Do not flush a PM worker waiting on that same mutex.
 	 */
 	cancel_delayed_work(&iris_hfi_pm_work);
+	rc = __dsp_shutdown(device);
+	if (rc)
+		return rc;
 	rc = unload_cvp_fw_impl(device);
 	if (rc)
 		return rc;
@@ -5334,7 +5361,9 @@ static int __unload_fw(struct iris_hfi_device *device)
 				return rc;
 		}
 	}
-	__interface_queues_release(device);
+	rc = __interface_queues_release(device);
+	if (rc)
+		return rc;
 	__deinit_resources(device);
 	dprintk(CVP_WARN, "Firmware unloaded\n");
 	return 0;

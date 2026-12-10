@@ -562,6 +562,7 @@ static int msm_cvp_remove(struct platform_device *pdev)
 	mutex_destroy(&core->idr_lock);
 	mutex_destroy(&core->lock);
 	mutex_destroy(&core->clk_lock);
+	kfree(core->capabilities);
 	kfree(core);
 exit:
 #if KERNEL_VERSION(6, 10, 0) > LINUX_VERSION_CODE
@@ -620,6 +621,8 @@ static struct platform_driver msm_cvp_driver = {
 	.remove = msm_cvp_remove,
 	.driver = {
 		.name = "msm_cvp",
+		/* A bound context bank can still serve firmware-owned DMA. */
+		.suppress_bind_attrs = true,
 		.of_match_table = msm_cvp_plat_match,
 		.pm = &msm_cvp_pm_ops,
 	},
@@ -627,32 +630,43 @@ static struct platform_driver msm_cvp_driver = {
 
 static int __init msm_cvp_init(void)
 {
-	int rc = 0;
+	int rc = -ENOMEM;
 
 	cvp_driver = kzalloc(sizeof(*cvp_driver), GFP_KERNEL);
-	if (!cvp_driver) {
-		dprintk(CVP_ERR,
-			"Failed to allocate memroy for msm_cvp_drv\n");
+	if (!cvp_driver)
 		return -ENOMEM;
-	}
-
 	mutex_init(&cvp_driver->lock);
-
-	rc = platform_driver_register(&msm_cvp_driver);
-	if (rc) {
-		dprintk(CVP_ERR,
-			"Failed to register platform driver\n");
-		kfree(cvp_driver);
-		cvp_driver = NULL;
-		return rc;
-	}
-
-	cvp_driver->msg_cache.cache = KMEM_CACHE(cvp_session_msg, 0);
-	cvp_driver->frame_cache.cache = KMEM_CACHE(msm_cvp_frame, 0);
-	cvp_driver->buf_cache.cache = KMEM_CACHE(cvp_internal_buf, 0);
-	cvp_driver->smem_cache.cache = KMEM_CACHE(msm_cvp_smem, 0);
 	mutex_init(&wncc_buf_pool.lock);
-
+	/* Probing can publish /dev/cvp immediately. Its allocation pools must
+	 * exist before platform_driver_register can call into the driver.
+	 */
+	cvp_driver->msg_cache.cache = KMEM_CACHE(cvp_session_msg, 0);
+	if (!cvp_driver->msg_cache.cache)
+		goto fail_msg;
+	cvp_driver->frame_cache.cache = KMEM_CACHE(msm_cvp_frame, 0);
+	if (!cvp_driver->frame_cache.cache)
+		goto fail_frame;
+	cvp_driver->buf_cache.cache = KMEM_CACHE(cvp_internal_buf, 0);
+	if (!cvp_driver->buf_cache.cache)
+		goto fail_buf;
+	cvp_driver->smem_cache.cache = KMEM_CACHE(msm_cvp_smem, 0);
+	if (!cvp_driver->smem_cache.cache)
+		goto fail_smem;
+	rc = platform_driver_register(&msm_cvp_driver);
+	if (!rc)
+		return 0;
+	kmem_cache_destroy(cvp_driver->smem_cache.cache);
+fail_smem:
+	kmem_cache_destroy(cvp_driver->buf_cache.cache);
+fail_buf:
+	kmem_cache_destroy(cvp_driver->frame_cache.cache);
+fail_frame:
+	kmem_cache_destroy(cvp_driver->msg_cache.cache);
+fail_msg:
+	mutex_destroy(&wncc_buf_pool.lock);
+	mutex_destroy(&cvp_driver->lock);
+	kfree(cvp_driver);
+	cvp_driver = NULL;
 	return rc;
 }
 

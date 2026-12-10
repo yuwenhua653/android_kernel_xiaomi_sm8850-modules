@@ -23,11 +23,11 @@ struct mutex {int held;};
 static void mutex_lock(struct mutex *m) {assert(!m->held);m->held=1;}
 static void mutex_unlock(struct mutex *m) {assert(m->held);m->held=0;}
 struct qcom_scm_vmperm {int vmid,perm;};
-struct cvp_dsp_apps {struct mutex tx_lock;int state;bool hyp_assigned;uint64_t addr;uint32_t size;};
+struct cvp_dsp_apps {struct mutex tx_lock;int state;bool hyp_assigned,initialized;uint64_t addr;uint32_t size;};
 struct cvp_dsp_cmd_msg {int type;uint32_t reserved[6];};
 struct cvp_dsp_rsp_msg {int type,ret,dsp_state;};
 struct iris_hfi_device {
- struct mutex lock;int state;
+ struct mutex lock;int state;phys_addr_t dsp_queue_phys;
  struct {void *align_virtual_addr;struct {uint64_t dma_handle;uint32_t size;} mem_data;} dsp_iface_q_table;
 };
 struct ops {struct iris_hfi_device *hfi_device_data;};
@@ -58,7 +58,7 @@ static void cvp_dsp_init_hfi_queue_hdr(struct iris_hfi_device *d) {assert(d->loc
 /* PRODUCTION FUNCTIONS */
 static void reset(int state,bool owned)
 {
- memset(&gfa_cv,0,sizeof(gfa_cv));gfa_cv.state=state;gfa_cv.hyp_assigned=owned;
+ memset(&gfa_cv,0,sizeof(gfa_cv));gfa_cv.initialized=true;gfa_cv.state=state;gfa_cv.hyp_assigned=owned;
  if(owned){gfa_cv.addr=0x400000;gfa_cv.size=0x100000;}
  assign_calls=reclaim_calls=assign_error=reclaim_error=send_calls=send_error=response=headers=0;
 }
@@ -85,7 +85,7 @@ int main(void)
  assert(cvp_hyp_assign_to_dsp(0x800000,0x100000)==-EBUSY && assign_calls==2);
  assert(cvp_hyp_assign_to_dsp(0x400000,0x200000)==-EBUSY && assign_calls==2);
  mutex_unlock(&gfa_cv.tx_lock);
- struct iris_hfi_device dev={.state=IRIS_STATE_DEINIT,.dsp_iface_q_table={.align_virtual_addr=&dev,.mem_data={0x400000,0x100000}}};
+ struct iris_hfi_device dev={.state=IRIS_STATE_DEINIT,.dsp_queue_phys=0x400000,.dsp_iface_q_table={.align_virtual_addr=&dev,.mem_data={0x400000,0x100000}}};
  struct ops ops={&dev};struct msm_cvp_core core={&ops};driver.cvp_core=&core;
  reset(DSP_PROBED,false);cvp_dsp_send_hfi_queue();assert(!assign_calls && !send_calls && !headers && gfa_cv.state==DSP_PROBED);
  dev.state=IRIS_STATE_INIT;response=CPU2DSP_EFAIL;cvp_dsp_send_hfi_queue();assert(assign_calls==1 && send_calls==1 && gfa_cv.state!=DSP_READY);

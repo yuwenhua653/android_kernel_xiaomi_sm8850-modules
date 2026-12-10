@@ -9,7 +9,7 @@
 struct device_node { bool main; };
 struct device { struct device_node *of_node;struct device *parent;void *data;int kobj; };
 struct platform_device { struct device dev; };
-struct msm_cvp_core { struct { struct { void *log; } kmd_debug_log; } kmd_trace;int hfi_type,dev_ops,resources,cdev,dev_num,sess_idr,idr_lock,lock,clk_lock;struct device *dev;void *class; };
+struct msm_cvp_core { void *capabilities; struct { struct { void *log; } kmd_debug_log; } kmd_trace;int hfi_type,dev_ops,resources,cdev,dev_num,sess_idr,idr_lock,lock,clk_lock;struct device *dev;void *class; };
 static struct {int lock;struct msm_cvp_core *cvp_core;} driver;
 static __typeof__(driver) *cvp_driver=&driver;
 static int msm_cvp_core_attr_group;
@@ -35,7 +35,7 @@ static void mutex_lock(int *p) {(void)p;}
 static void mutex_unlock(int *p) {(void)p;}
 static void mutex_destroy(int *p) {(void)p;}
 static void idr_destroy(int *p) {(void)p;}
-static void kfree(void *p) {assert(p && !driver.cvp_core && !parent->dev.data);core_freed++;}
+static void kfree(void *p) {if(!p)return;assert( !driver.cvp_core && !parent->dev.data);core_freed++;}
 /* PRODUCTION FUNCTIONS */
 int main(void)
 {

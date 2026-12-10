@@ -520,6 +520,11 @@ static int msm_cvp_load_allowed_clocks_table(
 	return 0;
 }
 
+static void cvp_release_mem_cdsp(void *data)
+{
+	of_reserved_mem_device_release(data);
+}
+
 static int msm_cvp_populate_mem_cdsp(struct device *dev,
 		struct msm_cvp_platform_resources *res)
 {
@@ -537,6 +542,9 @@ static int msm_cvp_populate_mem_cdsp(struct device *dev,
 				ret);
 			return ret;
 		}
+		ret = devm_add_action_or_reset(dev, cvp_release_mem_cdsp, dev);
+		if (ret)
+			return ret;
 	}
 	res->mem_cdsp.dev = dev;
 

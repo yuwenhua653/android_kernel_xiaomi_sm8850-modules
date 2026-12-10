@@ -40,14 +40,17 @@ struct iris_hfi_device {
  struct { struct { int cookie; } fw; } resources;
  struct { struct cvp_bus_vote_data *data; int data_count; } bus_vote;
  struct { struct cvp_hal_session *first; } sess_head;
- bool resources_initialized,power_enabled,reg_dumped;
+ bool resources_initialized,power_enabled,reg_dumped,lifetime_ref;
  unsigned hwfence_mapped,version,global_pm_qos_latency_us;
  int lock,state;
  void *mmrm_cvp;
 };
 struct cvp_hfi_cmd_sys_init_packet { int dummy; };
 struct cvp_hfi_cmd_sys_get_property_packet { int dummy; };
-static int fault,pas_error,dsp_error,mmrm_error,resume_error;
+static int fault,pas_error,dsp_error,mmrm_error,resume_error,refs,ref_error,queue_error;
+#define THIS_MODULE 0
+static bool try_module_get(int module) {if(ref_error)return false;refs++;return true;}
+static void module_put(int module) {assert(refs==1);refs--;}
 static int awake,pas_calls,poweroffs,deinits,queue_releases,unmaps,sends,deregisters,cancelled;
 static int iris_hfi_pm_work,msm_cvp_fw_debug;
 static bool msm_cvp_mmrm_enabled=true;
@@ -89,7 +92,7 @@ static bool dev_pm_qos_request_active(struct dev_pm_qos_request *q) { return tru
 static void dev_pm_qos_remove_request(struct dev_pm_qos_request *q) {}
 static void cvp_dsp_send_hfi_queue(void) { ++sends; }
 static void cancel_delayed_work(int *work) { ++cancelled; }
-static void __interface_queues_release(struct iris_hfi_device *d) { assert(!d->resources.fw.cookie);++queue_releases; }
+static int __interface_queues_release(struct iris_hfi_device *d) { assert(!d->resources.fw.cookie);++queue_releases;return queue_error; }
 static void __disable_subcaches(struct iris_hfi_device *d) { assert(!d->resources.fw.cookie); }
 static void power_off_iris2(struct iris_hfi_device *d) { assert(!d->resources.fw.cookie);d->power_enabled=false;++poweroffs; }
 static void __deinit_resources(struct iris_hfi_device *d) { assert(!d->power_enabled && !d->mmrm_cvp);free(d->bus_vote.data);d->bus_vote.data=NULL;d->resources_initialized=false;++deinits; }
@@ -99,9 +102,9 @@ static int __dsp_shutdown(struct iris_hfi_device *d) { return dsp_error; }
 static void list_del(int *list) {}
 /* PRODUCTION FUNCTIONS */
 static void reset(struct iris_hfi_device *d,struct resources *res) {
- assert(!d->bus_vote.data);
+ assert(!d->bus_vote.data && !refs && !d->lifetime_ref);
  *d=(struct iris_hfi_device){.res=res};res->ipcc_reg_base_iova=0;current_dev=d;
- pas_error=dsp_error=mmrm_error=resume_error=0;
+ pas_error=dsp_error=mmrm_error=resume_error=queue_error=ref_error=0;
  pas_calls=poweroffs=deinits=queue_releases=unmaps=sends=deregisters=cancelled=0;
 }
 int main(void) {
@@ -110,12 +113,12 @@ int main(void) {
  for(fault=1;fault<=10;fault++) {
   reset(&d,&res);
   assert(iris_hfi_core_init(&d)<0);
-  assert(!awake && !d.lock && !d.resources_initialized && !d.power_enabled && !d.resources.fw.cookie && !d.hwfence_mapped && !res.ipcc_reg_base_iova && !d.bus_vote.data && !d.mmrm_cvp && !sends);
+  assert(!refs && !d.lifetime_ref && !awake && !d.lock && !d.resources_initialized && !d.power_enabled && !d.resources.fw.cookie && !d.hwfence_mapped && !res.ipcc_reg_base_iova && !d.bus_vote.data && !d.mmrm_cvp && !sends);
  }
  reset(&d,&res);fault=8;pas_error=-EIO;
  assert(iris_hfi_core_init(&d)==-EIO && d.resources.fw.cookie==18);
  assert(d.resources_initialized && d.power_enabled && d.hwfence_mapped && res.ipcc_reg_base_iova && d.mmrm_cvp);
- assert(!poweroffs && !deinits && !queue_releases && !unmaps);
+ assert(refs==1 && d.lifetime_ref && !poweroffs && !deinits && !queue_releases && !unmaps);
  assert(iris_hfi_core_init(&d)==-EBUSY && pas_calls==1);
  pas_error=0;fault=0;
  assert(!iris_hfi_core_release(&d) && !d.resources.fw.cookie && !d.resources_initialized && !d.power_enabled && !d.mmrm_cvp && !d.hwfence_mapped && !res.ipcc_reg_base_iova);
@@ -131,4 +134,8 @@ int main(void) {
  resume_error=-EIO;
  assert(iris_hfi_core_release(&d)==-EIO && !pas_calls && d.resources_initialized && d.state==IRIS_STATE_INIT);
  resume_error=0;assert(!iris_hfi_core_release(&d));
+ reset(&d,&res);ref_error=1;assert(iris_hfi_core_init(&d)==-ENODEV && !refs);
+ reset(&d,&res);assert(!iris_hfi_core_init(&d));queue_error=-EIO;
+ assert(iris_hfi_core_release(&d)==-EIO && refs==1 && d.lifetime_ref && d.resources_initialized);
+ queue_error=0;assert(!iris_hfi_core_release(&d) && !refs);
 }
