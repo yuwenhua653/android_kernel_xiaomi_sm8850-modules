@@ -5,6 +5,8 @@
  */
 
 #include <linux/kthread.h>
+#include <linux/gunyah/gh_msgq.h>
+#include <linux/gunyah/gh_rm_drv.h>
 #include "cvp_vm_msgq.h"
 #include "msm_cvp_debug.h"
 

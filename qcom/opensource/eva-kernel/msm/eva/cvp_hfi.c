@@ -3385,7 +3385,7 @@ static void iris_hfi_pm_handler(struct work_struct *work)
 	else
 		return;
 
-	if (!device) {
+	if (!device || READ_ONCE(device->removing)) {
 		dprintk(CVP_ERR, "%s: NULL device\n", __func__);
 		return;
 	}
@@ -3410,6 +3410,8 @@ static void iris_hfi_pm_handler(struct work_struct *work)
 	else
 		rc = __power_collapse(device, false);
 	mutex_unlock(&device->lock);
+	if (READ_ONCE(device->removing))
+		return;
 	switch (rc) {
 	case 0:
 		device->skip_pc_count = 0;
@@ -3986,7 +3988,8 @@ err_no_work:
 	}
 
 	/* We need re-enable the irq which was disabled in ISR handler */
-	if (!(intr_status & CVP_WRAPPER_INTR_STATUS_A2HWD_BMSK))
+	if (!READ_ONCE(device->removing) &&
+	    !(intr_status & CVP_WRAPPER_INTR_STATUS_A2HWD_BMSK))
 		enable_irq(device->cvp_hal_data->irq);
 	cur_irq_state = CVP_IRQ_CLEAR;
 	CVPKERNEL_ATRACE_END("iris_hfi_core_work_handler");
@@ -4027,6 +4030,8 @@ static void iris_hfi_wd_work_handler(struct work_struct *work)
 		device = core->dev_ops->hfi_device_data;
 	else
 		return;
+	if (!device || READ_ONCE(device->removing))
+		return;
 	if (msm_cvp_hw_wd_recovery) {
 		dprintk(CVP_ERR, "Cleaning up as HW WD recovery is enable %d\n",
 				msm_cvp_hw_wd_recovery);
@@ -4035,7 +4040,8 @@ static void iris_hfi_wd_work_handler(struct work_struct *work)
 		dprintk(CVP_WARN, "Halt Tensilica\n");
 		__write_register(device, CVP_WRAPPER_TZ_CPU_CLOCK_CONFIG, 0x1);
 		handle_sys_error(cmd, (void *) &response);
-		enable_irq(device->cvp_hal_data->irq_wd);
+		if (!READ_ONCE(device->removing))
+			enable_irq(device->cvp_hal_data->irq_wd);
 	}
 	else {
 		dprintk(CVP_ERR, "Crashing the device as HW WD recovery is disable %d\n",
@@ -5398,7 +5404,7 @@ static int __initialize_packetization(struct iris_hfi_device *device)
 	return rc;
 }
 
-void __init_cvp_ops(struct iris_hfi_device *device)
+static void __init_cvp_ops(struct iris_hfi_device *device)
 {
 	device->hal_ops = &hal_ops;
 }
@@ -5434,10 +5440,6 @@ static struct iris_hfi_device *__add_device(struct msm_cvp_platform_resources *r
 		goto err_cleanup;
 	}
 
-	rc = vm_manager.vm_ops->vm_init_reg_and_irq(hdevice, res);
-	if (rc)
-		goto err_cleanup;
-
 	hdevice->res = res;
 	hdevice->callback = callback;
 	hdevice->global_pm_qos_latency_us = PM_QOS_RESUME_LATENCY_DEFAULT_VALUE;
@@ -5460,6 +5462,12 @@ static struct iris_hfi_device *__add_device(struct msm_cvp_platform_resources *r
 
 	mutex_init(&hdevice->lock);
 	INIT_LIST_HEAD(&hdevice->sess_head);
+	/* Interrupt callbacks may run as soon as registration succeeds. */
+	rc = vm_manager.vm_ops->vm_init_reg_and_irq(hdevice, res);
+	if (rc) {
+		mutex_destroy(&hdevice->lock);
+		goto err_cleanup;
+	}
 
 	return hdevice;
 
@@ -5488,30 +5496,29 @@ static struct iris_hfi_device *__get_device(struct msm_cvp_platform_resources *r
 
 void cvp_iris_hfi_delete_device(void *device)
 {
-	struct msm_cvp_core *core;
-	struct iris_hfi_device *dev = NULL;
-
-	if (!device)
-		return;
-
-	core = cvp_driver->cvp_core;
-	if (core)
-		dev = core->dev_ops->hfi_device_data;
+	struct iris_hfi_device *dev = device;
 
 	if (!dev)
 		return;
 
-	mutex_destroy(&dev->lock);
-	destroy_workqueue(dev->cvp_workq);
-	destroy_workqueue(dev->iris_pm_workq);
-
+	WRITE_ONCE(dev->removing, true);
 #ifndef USE_PRESIL42
-	free_irq(dev->cvp_hal_data->irq, dev);
+	if (dev->cvp_hal_data) {
+		disable_irq(dev->cvp_hal_data->irq);
+		disable_irq(dev->cvp_hal_data->irq_wd);
+		cancel_work_sync(&iris_hfi_wd_work);
+		free_irq(dev->cvp_hal_data->irq_wd, dev);
+		free_irq(dev->cvp_hal_data->irq, dev);
+	}
 #else
 	presil42_cvp_iris_hfi_delete_device(dev);
 #endif
-	iounmap(dev->cvp_hal_data->register_base);
-	iounmap(dev->cvp_hal_data->gcc_reg_base);
+	destroy_workqueue(dev->cvp_workq);
+	cancel_delayed_work_sync(&iris_hfi_pm_work);
+	destroy_workqueue(dev->iris_pm_workq);
+	mutex_destroy(&dev->lock);
+
+	/* Register mappings belong to the parent platform device's devres. */
 	kfree(dev->cvp_hal_data);
 	kfree(dev->response_pkt);
 	kfree(dev->raw_packet);

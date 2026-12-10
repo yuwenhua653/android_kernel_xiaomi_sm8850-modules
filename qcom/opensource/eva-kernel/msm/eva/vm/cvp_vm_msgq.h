@@ -7,8 +7,9 @@
 #define _CVP_VM_MSGQ_H_
 
 #include <linux/types.h>
-#include <linux/gunyah/gh_msgq.h>
-#include <linux/gunyah/gh_rm_drv.h>
+#include <linux/notifier.h>
+#include <linux/mutex.h>
+#include <linux/completion.h>
 #include "cvp_comm_def.h"
 
 #define MAX_CVP_IPC_LEN 16

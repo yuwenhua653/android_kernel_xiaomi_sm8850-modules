@@ -22,7 +22,6 @@
 #include "msm_cvp_resources.h"
 #include "msm_cvp_res_parse.h"
 #include "cvp_core_hfi.h"
-#include "soc/qcom/secure_buffer.h"
 
 enum clock_properties {
 	CLOCK_PROP_HAS_SCALING = 1 << 0,
@@ -1203,7 +1202,7 @@ remove_cb:
 	return rc;
 }
 
-int msm_cvp_smmu_fault_handler(struct iommu_domain *domain,
+static int msm_cvp_smmu_fault_handler(struct iommu_domain *domain,
 		struct device *dev, unsigned long iova, int flags, void *token)
 {
 	struct msm_cvp_core *core = token;

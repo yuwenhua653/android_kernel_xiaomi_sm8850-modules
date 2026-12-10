@@ -9,12 +9,22 @@
 #include <linux/of_fdt.h>
 #include <linux/version.h>
 #include <linux/fdtable.h>
+#include <linux/kthread.h>
+#include <linux/sched/task.h>
 #if (KERNEL_VERSION(6, 3, 0) <= LINUX_VERSION_CODE)
 #include <linux/firmware/qcom/qcom_scm.h>
 #else
 #include <linux/qcom_scm.h>
 #endif
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 18, 0)
+#include <dt-bindings/firmware/qcom,scm.h>
+#define VMID_HLOS QCOM_SCM_VMID_HLOS
+#define PERM_READ QCOM_SCM_PERM_READ
+#define PERM_WRITE QCOM_SCM_PERM_WRITE
+#define PERM_EXEC QCOM_SCM_PERM_EXEC
+#else
 #include <soc/qcom/secure_buffer.h>
+#endif
 #include "msm_cvp_core.h"
 #include "msm_cvp.h"
 #include "cvp_hfi.h"
@@ -84,6 +94,9 @@ static int cvp_dsp_send_cmd_sync(struct cvp_dsp_cmd_msg *cmd,
 	int rc = 0;
 	struct cvp_dsp_apps *me = &gfa_cv;
 
+	if (READ_ONCE(me->stopping))
+		return -ESHUTDOWN;
+
 	dprintk(CVP_DSP, "%s: cmd = %d\n", __func__, cmd->type);
 
 	me->pending_dsp2cpu_rsp.type = cmd->type;
@@ -102,6 +115,8 @@ static int cvp_dsp_send_cmd_sync(struct cvp_dsp_cmd_msg *cmd,
 	}
 
 exit:
+	if (READ_ONCE(me->stopping))
+		rc = -ESHUTDOWN;
 	rsp->ret = me->pending_dsp2cpu_rsp.ret;
 	rsp->dsp_state = me->pending_dsp2cpu_rsp.dsp_state;
 	me->pending_dsp2cpu_rsp.type = CVP_INVALID_RPMSG_TYPE;
@@ -465,6 +480,12 @@ static int cvp_dsp_rpmsg_callback(struct rpmsg_device *rpdev,
 	struct cvp_dsp_rsp_msg *rsp = (struct cvp_dsp_rsp_msg *)data;
 	struct cvp_dsp_apps *me = &gfa_cv;
 
+	if (READ_ONCE(me->stopping))
+		return -ESHUTDOWN;
+	/* Validate the header before even the diagnostic dereferences it. */
+	if (!data || len < (int)sizeof(struct cvp_dsp_cmd_header))
+		return -EINVAL;
+
 	dprintk(CVP_DSP, "%s: type = 0x%x ret = 0x%x len = 0x%x\n",
 		__func__, rsp->type, rsp->ret, len);
 
@@ -482,11 +503,6 @@ static int cvp_dsp_rpmsg_callback(struct rpmsg_device *rpdev,
 	} else if (rsp->type < CVP_DSP_MAX_CMD
 			&& (len == sizeof(struct cvp_dsp2cpu_cmd)
 			|| len == sizeof(struct cvp_dsp2cpu_cmd_v2))) {
-		if (len < sizeof(struct cvp_dsp_cmd_header)) {
-			dprintk(CVP_ERR, "%s: CPU2DSP header not large enough\n",
-				__func__);
-			goto exit;
-		}
 
 		if (me->pending_dsp2cpu_cmd_header.type != CVP_INVALID_RPMSG_TYPE) {
 			dprintk(CVP_ERR,
@@ -497,24 +513,27 @@ static int cvp_dsp_rpmsg_callback(struct rpmsg_device *rpdev,
 			goto exit;
 		}
 
-		memcpy(&me->pending_dsp2cpu_cmd_header, rsp,
-			sizeof(struct cvp_dsp_cmd_header));
-		if (me->pending_dsp2cpu_cmd_header.ver == 0
+		if (((struct cvp_dsp_cmd_header *)data)->ver == 0
 			&& len == sizeof(struct cvp_dsp2cpu_cmd)) {
 			// This is original version
 
 			memcpy(&me->pending_dsp2cpu_cmd, rsp,
 			  sizeof(struct cvp_dsp2cpu_cmd));
-		} else if (me->pending_dsp2cpu_cmd_header.ver == 1 &&
+		} else if (((struct cvp_dsp_cmd_header *)data)->ver == 1 &&
 			len == sizeof(struct cvp_dsp2cpu_cmd_v2)) {
 			// This is V2
 			memcpy(&me->pending_dsp2cpu_cmd_v2, rsp,
 				sizeof(struct cvp_dsp2cpu_cmd_v2));
 		} else {
 			dprintk(CVP_ERR, "%s: Invalid version: %d, or cmd len: %d\n",
-				__func__, me->pending_dsp2cpu_cmd_header.ver, len);
-			return 0;
+					__func__, ((struct cvp_dsp_cmd_header *)data)->ver, len);
+			return -EINVAL;
 		}
+		/* Publish only a fully validated command; a rejected version must
+		 * not leave the pending slot occupied forever.
+		 */
+		memcpy(&me->pending_dsp2cpu_cmd_header, rsp,
+			sizeof(struct cvp_dsp_cmd_header));
 	    complete(&me->completions[CPU2DSP_MAX_CMD]);
 	} else {
 		dprintk(CVP_ERR, "%s: Invalid type: %d, cmd len: %d\n", __func__, rsp->type, len);
@@ -1578,7 +1597,7 @@ static void print_power(const struct eva_power_req *pwr_req)
 	}
 }
 
-void __dsp_cvp_sess_create(struct cvp_dsp_cmd_msg *cmd)
+static void __dsp_cvp_sess_create(struct cvp_dsp_cmd_msg *cmd)
 {
 	struct cvp_dsp_apps *me = &gfa_cv;
 	struct msm_cvp_inst *inst = NULL, *inst_temp = NULL;
@@ -1762,7 +1781,7 @@ fail_lookup:
 	cmd->ret = -1;
 }
 
-void __dsp_cvp_sess_delete(struct cvp_dsp_cmd_msg *cmd)
+static void __dsp_cvp_sess_delete(struct cvp_dsp_cmd_msg *cmd)
 {
 	struct cvp_dsp_apps *me = &gfa_cv;
 	struct msm_cvp_inst *inst, *inst_temp = NULL;
@@ -1834,7 +1853,7 @@ dsp_fail_delete:
 	return;
 }
 
-void __dsp_cvp_set_session_configs(struct cvp_dsp_cmd_msg *cmd)
+static void __dsp_cvp_set_session_configs(struct cvp_dsp_cmd_msg *cmd)
 {
 	struct cvp_dsp_apps *me = &gfa_cv;
 	struct msm_cvp_inst *inst;
@@ -1885,7 +1904,7 @@ dsp_fail_set_session_configs:
 	return;
 }
 
-void __dsp_cvp_power_req(struct cvp_dsp_cmd_msg *cmd)
+static void __dsp_cvp_power_req(struct cvp_dsp_cmd_msg *cmd)
 {
 	struct cvp_dsp_apps *me = &gfa_cv;
 	struct msm_cvp_inst *inst;
@@ -1951,7 +1970,7 @@ dsp_fail_power_req:
 	return;
 }
 
-void __dsp_cvp_buf_register(struct cvp_dsp_cmd_msg *cmd)
+static void __dsp_cvp_buf_register(struct cvp_dsp_cmd_msg *cmd)
 {
 	struct cvp_dsp_apps *me = &gfa_cv;
 	struct msm_cvp_inst *inst;
@@ -2027,7 +2046,7 @@ dsp_fail_buf_reg:
 	kfree(kmd);
 }
 
-void __dsp_cvp_buf_deregister(struct cvp_dsp_cmd_msg *cmd)
+static void __dsp_cvp_buf_deregister(struct cvp_dsp_cmd_msg *cmd)
 {
 	struct cvp_dsp_apps *me = &gfa_cv;
 	struct msm_cvp_inst *inst;
@@ -2097,7 +2116,7 @@ fail_dsp_buf_dereg:
 	kfree(kmd);
 }
 
-void __dsp_cvp_mem_alloc(struct cvp_dsp_cmd_msg *cmd)
+static void __dsp_cvp_mem_alloc(struct cvp_dsp_cmd_msg *cmd)
 {
 	struct cvp_dsp_apps *me = &gfa_cv;
 	int rc;
@@ -2175,7 +2194,7 @@ fail_fastrpc_node:
 
 }
 
-void __dsp_cvp_mem_free(struct cvp_dsp_cmd_msg *cmd)
+static void __dsp_cvp_mem_free(struct cvp_dsp_cmd_msg *cmd)
 {
 	struct cvp_dsp_apps *me = &gfa_cv;
 	int rc;
@@ -2257,7 +2276,7 @@ fail_fastrpc_dev_unmap_dma:
 		cvp_put_fastrpc_node(frpc_node);
 }
 
-void __dsp_cvp_sess_start(struct cvp_dsp_cmd_msg *cmd)
+static void __dsp_cvp_sess_start(struct cvp_dsp_cmd_msg *cmd)
 {
 	struct cvp_dsp_apps *me = &gfa_cv;
 	struct msm_cvp_inst *inst;
@@ -2302,7 +2321,7 @@ void __dsp_cvp_sess_start(struct cvp_dsp_cmd_msg *cmd)
 	dprintk(CVP_DSP, "%s session started\n", __func__);
 }
 
-void __dsp_cvp_sess_stop(struct cvp_dsp_cmd_msg *cmd)
+static void __dsp_cvp_sess_stop(struct cvp_dsp_cmd_msg *cmd)
 {
 	struct cvp_dsp_apps *me = &gfa_cv;
 	struct msm_cvp_inst *inst;
@@ -2347,7 +2366,7 @@ void __dsp_cvp_sess_stop(struct cvp_dsp_cmd_msg *cmd)
 	dprintk(CVP_DSP, "%s session stoppd\n", __func__);
 }
 
-void __dsp_cvp_set_session_name(struct cvp_dsp_cmd_msg *cmd)
+static void __dsp_cvp_set_session_name(struct cvp_dsp_cmd_msg *cmd)
 {
 	struct cvp_dsp_apps *me = &gfa_cv;
 	struct msm_cvp_inst *inst;
@@ -2377,7 +2396,7 @@ void __dsp_cvp_set_session_name(struct cvp_dsp_cmd_msg *cmd)
 
 }
 
-void __dsp_cvp_pd_init(struct cvp_dsp_cmd_msg *cmd)
+static void __dsp_cvp_pd_init(struct cvp_dsp_cmd_msg *cmd)
 {
 	struct cvp_dsp_apps *me = &gfa_cv;
 	struct cvp_dsp2cpu_cmd *dsp2cpu_cmd = &me->pending_dsp2cpu_cmd;
@@ -2719,10 +2738,13 @@ static int cvp_dsp_thread(void *data)
 	}
 
 wait_dsp:
+	if (kthread_should_stop() || READ_ONCE(me->stopping))
+		goto exit;
 	rc = wait_for_completion_interruptible(
 			&me->completions[CPU2DSP_MAX_CMD]);
 
-	if (me->state == DSP_INVALID)
+	if (kthread_should_stop() || READ_ONCE(me->stopping) ||
+	    me->state == DSP_INVALID)
 		goto exit;
 
 	if (me->state == DSP_UNINIT)
@@ -2875,7 +2897,6 @@ exit:
 int cvp_dsp_device_init(void)
 {
 	struct cvp_dsp_apps *me = &gfa_cv;
-	char tname[16];
 	int rc;
 	int i;
 	char name[CVP_FASTRPC_DRIVER_NAME_SIZE] = "qcom,fastcv0\0";
@@ -2883,6 +2904,11 @@ int cvp_dsp_device_init(void)
 	add_va_node_to_list(CVP_DBG_DUMP, &gfa_cv, sizeof(struct cvp_dsp_apps),
         "cvp_dsp_apps-gfa_cv", false);
 
+	if (me->initialized)
+		return -EBUSY;
+	WRITE_ONCE(me->stopping, false);
+	me->chan = NULL;
+	me->dsp_thread = NULL;
 	mutex_init(&me->tx_lock);
 	mutex_init(&me->rx_lock);
 	me->state = DSP_INVALID;
@@ -2905,49 +2931,74 @@ int cvp_dsp_device_init(void)
 		name[11]++;
 	}
 
+	/* Hold a task reference even if the worker exits before remove. */
+	me->dsp_thread = kthread_create(cvp_dsp_thread, me, "cvp-dsp-thread");
+	if (IS_ERR(me->dsp_thread)) {
+		rc = PTR_ERR(me->dsp_thread);
+		me->dsp_thread = NULL;
+		goto destroy_locks;
+	}
+	get_task_struct(me->dsp_thread);
+	me->state = DSP_UNINIT;
+
+	/* An already-present channel may complete the first wake during probe. */
 	rc = register_rpmsg_driver(&cvp_dsp_rpmsg_client);
 	if (rc) {
-		dprintk(CVP_ERR,
-			"%s : register_rpmsg_driver failed rc = %d\n",
+		dprintk(CVP_ERR, "%s: register_rpmsg_driver failed rc=%d\n",
 			__func__, rc);
-		goto register_bail;
+		kthread_stop(me->dsp_thread);
+		put_task_struct(me->dsp_thread);
+		me->dsp_thread = NULL;
+		goto destroy_locks;
 	}
-	snprintf(tname, sizeof(tname), "cvp-dsp-thread");
-
-	mutex_lock(&me->tx_lock);
-	if (me->state == DSP_INVALID)
-		me->state = DSP_UNINIT;
-	mutex_unlock(&me->tx_lock);
-
-	me->dsp_thread = kthread_run(cvp_dsp_thread, me, tname);
-	if (!me->dsp_thread) {
-		dprintk(CVP_ERR, "%s create %s fail", __func__, tname);
-		rc = -ECHILD;
-		me->state = DSP_INVALID;
-		goto register_bail;
-	}
+	me->initialized = true;
+	wake_up_process(me->dsp_thread);
 	return 0;
 
-register_bail:
+destroy_locks:
+	me->state = DSP_INVALID;
+	DEINIT_MSM_CVP_LIST(&me->fastrpc_driver_list);
+	mutex_destroy(&me->driver_name_lock);
+	mutex_destroy(&me->rx_lock);
+	mutex_destroy(&me->tx_lock);
 	return rc;
+}
+
+void cvp_dsp_device_quiesce(void)
+{
+	struct cvp_dsp_apps *me = &gfa_cv;
+	int i;
+
+	if (!me->initialized || READ_ONCE(me->stopping))
+		return;
+
+	/* Wake both the command worker and any synchronous response wait.
+	 * Keep RPMSG, HFI and locks alive until the worker has returned.
+	 */
+	WRITE_ONCE(me->stopping, true);
+	for (i = 0; i <= CPU2DSP_MAX_CMD; i++)
+		complete_all(&me->completions[i]);
+	kthread_stop(me->dsp_thread);
+	put_task_struct(me->dsp_thread);
+	me->dsp_thread = NULL;
+
+	mutex_lock(&me->rx_lock);
+	me->pending_dsp2cpu_cmd_header.type = CVP_INVALID_RPMSG_TYPE;
+	mutex_unlock(&me->rx_lock);
+	unregister_rpmsg_driver(&cvp_dsp_rpmsg_client);
+	me->state = DSP_INVALID;
 }
 
 void cvp_dsp_device_exit(void)
 {
 	struct cvp_dsp_apps *me = &gfa_cv;
-	int i;
 
-	mutex_lock(&me->tx_lock);
-	me->state = DSP_INVALID;
-	mutex_unlock(&me->tx_lock);
-
+	if (!me->initialized)
+		return;
+	cvp_dsp_device_quiesce();
+	me->initialized = false;
 	DEINIT_MSM_CVP_LIST(&me->fastrpc_driver_list);
-
-	for (i = 0; i <= CPU2DSP_MAX_CMD; i++)
-		complete_all(&me->completions[i]);
-
 	mutex_destroy(&me->tx_lock);
 	mutex_destroy(&me->rx_lock);
 	mutex_destroy(&me->driver_name_lock);
-	unregister_rpmsg_driver(&cvp_dsp_rpmsg_client);
 }

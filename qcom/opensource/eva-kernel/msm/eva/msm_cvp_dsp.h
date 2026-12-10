@@ -71,6 +71,7 @@ struct fastrpc_driver {
 #define MAX_BUFFER_NUM_REG          (8)
 
 int cvp_dsp_device_init(void);
+void cvp_dsp_device_quiesce(void);
 void cvp_dsp_device_exit(void);
 void cvp_dsp_send_hfi_queue(void);
 void cvp_dsp_init_hfi_queue_hdr(struct iris_hfi_device *device);
@@ -320,6 +321,9 @@ struct cvp_dsp_apps {
 	struct cvp_dsp2cpu_cmd_v2 pending_dsp2cpu_cmd_v2;
 	struct cvp_dsp_rsp_msg pending_dsp2cpu_rsp;
 	struct task_struct *dsp_thread;
+	/* Init/remove are serialized by the parent platform driver's lifecycle. */
+	bool initialized;
+	bool stopping;
 	/* dsp buffer mapping, set of dma function pointer */
 	const struct file_operations *dmabuf_f_op;
 	uint32_t buf_num;

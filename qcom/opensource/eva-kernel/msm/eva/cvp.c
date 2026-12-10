@@ -312,6 +312,10 @@ static int msm_probe_cvp_device(struct platform_device *pdev)
 		rc = -EINVAL;
 		goto err_core_init;
 	}
+	if (core->platform_data->hal_version == DEFAULT_HAL_VER)
+		set_pakala_hal_functions();
+	else
+		set_kaanapali_hal_functions();
 	rc = msm_cvp_initialize_core(pdev, core);
 	if (rc) {
 		dprintk(CVP_ERR, "Failed to init core\n");
@@ -360,7 +364,9 @@ static int msm_probe_cvp_device(struct platform_device *pdev)
 	}
 
 	/* VM manager shall be started before HFI init */
-	vm_manager.vm_ops->vm_start(core);
+	rc = vm_manager.vm_ops->vm_start(core);
+	if (rc)
+		goto err_hfi_initialize;
 
 	core->dev_ops = cvp_hfi_initialize(core->hfi_type,
 				&core->resources, &cvp_handle_cmd_response);
@@ -418,17 +424,15 @@ static int msm_probe_cvp_device(struct platform_device *pdev)
 
 	if (core->resources.dsp_enabled) {
 		rc = cvp_dsp_device_init();
-		if (rc)
-			dprintk(CVP_WARN, "Failed to initialize DSP driver\n");
+		if (rc) {
+			dprintk(CVP_ERR, "Failed to initialize DSP driver: %d\n", rc);
+			goto err_fail_sub_device_probe;
+		}
 	} else {
 		dprintk(CVP_DSP, "DSP interface not enabled\n");
 	}
 
-	if (core->platform_data->hal_version == DEFAULT_HAL_VER)
-		set_pakala_hal_functions();
-	else
-		set_kaanapali_hal_functions();
-	return rc;
+	return 0;
 
 err_fail_sub_device_probe:
 	cvp_stop_fault_observers(core);
@@ -540,7 +544,9 @@ static int msm_cvp_remove(struct platform_device *pdev)
 	 * teardown, then release the child devices and their devres.
 	 */
 	cvp_stop_fault_observers(core);
+	cvp_dsp_device_quiesce();
 	cvp_hfi_deinitialize(core->hfi_type, core->dev_ops);
+	cvp_dsp_device_exit();
 	of_platform_depopulate(&pdev->dev);
 	if (core->kmd_trace.kmd_debug_log.log)
 		vfree(core->kmd_trace.kmd_debug_log.log);
@@ -652,7 +658,6 @@ static int __init msm_cvp_init(void)
 
 static void __exit msm_cvp_exit(void)
 {
-	cvp_dsp_device_exit();
 	platform_driver_unregister(&msm_cvp_driver);
 	kmem_cache_destroy(cvp_driver->msg_cache.cache);
 	kmem_cache_destroy(cvp_driver->frame_cache.cache);

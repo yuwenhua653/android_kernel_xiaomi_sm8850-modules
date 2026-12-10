@@ -14,7 +14,7 @@ static struct {int lock;struct msm_cvp_core *cvp_core;} driver;
 static __typeof__(driver) *cvp_driver=&driver;
 static int msm_cvp_core_attr_group;
 static struct platform_device *parent,*child;
-static int depopulated,hfi_freed,core_freed,attrs_removed,classes_removed,devices_removed,regions_removed,cdevs_removed,observers_stopped;
+static int depopulated,hfi_freed,core_freed,attrs_removed,classes_removed,devices_removed,regions_removed,cdevs_removed,observers_stopped,dsp_stopped;
 static void msm_cvp_remove(struct platform_device *pdev);
 static bool of_device_is_compatible(struct device_node *n,const char *s) {(void)s;return n->main;}
 static void *dev_get_drvdata(struct device *d) {return d->data;}
@@ -22,8 +22,10 @@ static void dev_set_drvdata(struct device *d,void *p) {d->data=p;}
 static void sysfs_remove_group(int *kobj,int *attrs) {assert(attrs==&msm_cvp_core_attr_group && kobj==&driver.cvp_core->dev->kobj);attrs_removed++;}
 static void cdev_del(int *p) {(void)p;cdevs_removed++;}
 static void cvp_stop_fault_observers(struct msm_cvp_core *core) {assert(core==driver.cvp_core && !hfi_freed);observers_stopped++;}
+static void cvp_dsp_device_quiesce(void) {assert(!hfi_freed && observers_stopped==1);dsp_stopped++;}
+static void cvp_dsp_device_exit(void) {assert(hfi_freed && dsp_stopped==1);}
 static void of_platform_depopulate(struct device *d) {assert(d==&parent->dev && !core_freed && hfi_freed==1);msm_cvp_remove(child);assert(!core_freed);depopulated++;}
-static void cvp_hfi_deinitialize(int type,int ops) {(void)type;(void)ops;assert(!depopulated && !core_freed && observers_stopped==1);hfi_freed++;}
+static void cvp_hfi_deinitialize(int type,int ops) {(void)type;(void)ops;assert(!depopulated && !core_freed && observers_stopped==1 && dsp_stopped==1);hfi_freed++;}
 static void vfree(void *p) {assert(p && hfi_freed==1);}
 static void msm_cvp_free_platform_resources(int *p) {(void)p;assert(hfi_freed==1);}
 static void device_destroy(void *cls,int n) {(void)cls;(void)n;devices_removed++;}

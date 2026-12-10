@@ -8,7 +8,6 @@
 #define _MSM_COMM_DEF_H_
 
 #include <linux/types.h>
-#include <linux/gunyah/gh_rm_drv.h>
 
 enum op_mode {
 	OP_NORMAL,

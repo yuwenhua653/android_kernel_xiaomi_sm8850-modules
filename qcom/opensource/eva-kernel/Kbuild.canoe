@@ -45,6 +45,14 @@ msm-eva-y := msm/eva/cvp.o \
 	msm/eva/vm/cvp_vm_main.o \
 	msm/eva/vm/cvp_vm_msgq.o \
 	msm/eva/vm/cvp_vm_resource.o
+
+# The Canoe host never starts or calls the legacy TVM message-queue ops.
+# Linux 6.18 uses a different Gunyah API; keep that unused transport out of
+# the primary-VM build and reject a TVM platform explicitly at probe.
+ifeq ($(VERSION).$(PATCHLEVEL),6.18)
+ccflags-y += -DEVA_PRIMARY_VM_ONLY=1
+msm-eva-y := $(filter-out msm/eva/vm/cvp_vm_msgq.o,$(msm-eva-y))
+endif
 CFLAGS_msm/eva/cvp.o += -include $(src)/config/canoe/msm-eva.h -Wno-format -Wno-array-bounds
 CFLAGS_msm/eva/cvp_core_hfi.o += -include $(src)/config/canoe/msm-eva.h -Wno-format -Wno-array-bounds
 CFLAGS_msm/eva/cvp_dump.o += -include $(src)/config/canoe/msm-eva.h -Wno-format -Wno-array-bounds

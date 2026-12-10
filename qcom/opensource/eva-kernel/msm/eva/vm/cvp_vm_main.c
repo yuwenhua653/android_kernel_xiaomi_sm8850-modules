@@ -50,7 +50,9 @@ static struct msm_cvp_vm_ops vm_ops = {
 };
 
 struct msm_cvp_vm_manager vm_manager = {
+#ifndef EVA_PRIMARY_VM_ONLY
 	.msgq_drv = &cvp_ipc_msgq,
+#endif
 	.vm_rm = &cvp_vm_rm,
 	.vm_ops = &vm_ops,
 };
@@ -64,6 +66,10 @@ static int msm_cvp_vm_start(struct msm_cvp_core *core)
 		return -EINVAL;
 	}
 
+#ifdef EVA_PRIMARY_VM_ONLY
+	if (core->platform_data->vm_id != VM_PRIMARY)
+		return -EOPNOTSUPP;
+#endif
 	vm_manager.vm_id = core->platform_data->vm_id;
 	return 0;
 }
@@ -142,6 +148,7 @@ static int msm_cvp_vm_init_reg_and_irq(struct iris_hfi_device *device,
 			res->register_base, res->register_size);
 	hal->register_size = res->register_size;
 	if (!hal->register_base) {
+		rc = -ENOMEM;
 		dprintk(CVP_ERR,
 			"could not map reg addr %pa of size %d\n",
 			&res->register_base, res->register_size);
@@ -183,6 +190,7 @@ static int msm_cvp_vm_init_reg_and_irq(struct iris_hfi_device *device,
 			"msm_cvp", device);
 	if (unlikely(rc)) {
 		dprintk(CVP_ERR, "() :request_irq for WD failed\n");
+		free_irq(res->irq, device);
 		goto error_irq_fail;
 	}
 
@@ -193,6 +201,7 @@ static int msm_cvp_vm_init_reg_and_irq(struct iris_hfi_device *device,
 		res->register_size);
 	return rc;
 error_irq_fail:
+	device->cvp_hal_data = NULL;
 	kfree(hal);
 err_core_init:
 	return rc;
