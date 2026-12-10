@@ -12,6 +12,8 @@ def functions(file,names):
   result+=m[0]+'\n'
  return result
 cases={
+ 'dspownership':functions('msm_cvp_dsp.c',['cvp_hyp_assign_to_dsp','cvp_hyp_assign_from_dsp','cvp_dsp_shutdown','cvp_dsp_send_hfi_queue']),
+ 'memcdsp':functions('msm_cvp_res_parse.c',['msm_cvp_populate_mem_cdsp']),
  'mmrm':functions('msm_cvp_clocks.c',['msm_cvp_mmrm_deregister']),
  'core':functions('cvp_hfi.c',['__load_fw','__unload_fw','iris_hfi_core_init','iris_hfi_core_release']),
  'hwfence':functions('cvp_hfi.c',['__hwfence_regs_unmap','__hwfence_regs_map']),

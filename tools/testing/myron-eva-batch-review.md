@@ -143,16 +143,40 @@ queue retention, DSP queue ownership/reclaim and final remove path still
 need a separate lifetime review. Power-off callbacks also still discard
 hardware errors; they are not covered by the PAS success guarantee.
 
-CDSP is configured and demand-started. Canoe has no qcom,cdsp-loader node;
-the legacy loader source is therefore not an established missing client.
-The supplied snapshots show no ready/fatal/stop IRQ counts for CDSP but do
-not establish whether a start was requested or rejected. Keep auto_boot
-unchanged pending the remoteproc/client/firmware diagnosis. A comparison
-with the 6.12 branch at 23e07c3b630e3ebf252a55485d5eb49f6cb9fa66 also finds
-that PAS supplied pdev->name to devm_rproc_alloc there, while 6.18 uses
-sysmon_name. This changes the exported remoteproc name. Whether the actual
-vendor PM client depends on that difference remains unverified; do not
-claim it as the cause or rename working subsystems without client evidence.
+The paired kernel follow-up now restores CDSP automatic startup via the
+existing 36-second delayed worker: original 6.12 configured auto_boot=true,
+while the Myron 6.18 profile had disabled it without an established initial
+client. FastRPC's kernel rproc_boot call is SSR recovery, not initial boot.
+The comparison libcdsprpc presence check uses substring matching against
+cdsp, so the inspected client accepts both exported name formats. The
+kernel's tools/testing/myron-android/cdsp-boot-review.md records the evidence
+and qualification. Firmware authentication and actual channel startup still
+need the handset; do not label camera or standby fixed from source tests.
+
+## DSP ownership and late publication follow-up
+
+- Require a successful DSP shutdown response before changing to INACTIVE
+  and reclaiming its queue. Transport errors and refusal preserve the prior
+  state and ownership. A failed reclaim after acknowledged shutdown can be
+  retried without sending another shutdown command.
+- An INVALID channel with still-shared memory returns an error rather than
+  allowing HFI cleanup to continue. UNINIT after SSR can retry reclaim;
+  PROBED without a shared queue needs no shutdown RPC.
+- Reject reassignment of a different address/size while a previous queue
+  remains assigned. Ignore a late queue-publication request after HFI core
+  deinitialization, even though the primary-VM queue allocation is retained.
+- Do not mark DSP READY for an unhandled non-success queue response.
+- Drop the parsed reserved-memory node reference, not the consumer's node,
+  on both successful and failed CDSP memory setup.
+
+Seven lifecycle fixture groups now pass (17 total with the two existing
+five-group suites), including real production shutdown/assignment/publication
+functions with timeout, refusal, reclaim failure/retry and late-publication
+injection. The full EVA aggregate and provider/heap ARM64 objects pass.
+The object-check script now drains LLVM output before grep to prevent
+pipefail/SIGPIPE false failures. Active unbind and the legacy coherent DSP
+queue allocation/remapping remain separate review gates; this batch does
+not establish their safety.
 
 ### Vendor PM client comparison
 

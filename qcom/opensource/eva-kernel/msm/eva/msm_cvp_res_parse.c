@@ -530,7 +530,7 @@ static int msm_cvp_populate_mem_cdsp(struct device *dev,
 	if (mem_node) {
 		ret = of_reserved_mem_device_init_by_idx(dev,
 				dev->of_node, 0);
-		of_node_put(dev->of_node);
+		of_node_put(mem_node);
 		if (ret) {
 			dprintk(CVP_ERR,
 				"Failed to initialize reserved mem, ret %d\n",

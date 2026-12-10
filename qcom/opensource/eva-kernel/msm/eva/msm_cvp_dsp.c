@@ -169,6 +169,11 @@ static int cvp_hyp_assign_to_dsp(uint64_t addr, uint32_t size)
 		{VMID_CDSP_Q6, PERM_READ | PERM_WRITE | PERM_EXEC}
 	};
 
+	if (!addr || !size)
+		return -EINVAL;
+	if (me->hyp_assigned)
+		return me->addr == addr && me->size == size ? 0 : -EBUSY;
+
 	if (!me->hyp_assigned) {
 		rc = qcom_scm_assign_mem(addr, size, &hlosVMid, dspVM, DSP_VM_NUM);
 		if (rc) {
@@ -765,27 +770,41 @@ int cvp_dsp_shutdown(void)
 {
 	struct cvp_dsp_apps *me = &gfa_cv;
 	int rc = 0;
-	struct cvp_dsp_cmd_msg cmd;
-	struct cvp_dsp_rsp_msg rsp;
+	struct cvp_dsp_cmd_msg cmd = {0};
+	struct cvp_dsp_rsp_msg rsp = {0};
 
 	cmd.type = CPU2DSP_SHUTDOWN;
 
 	mutex_lock(&me->tx_lock);
-	if (me->state == DSP_INVALID)
+	if (me->state == DSP_INVALID) {
+		/* An invalid channel does not prove the DSP stopped using memory. */
+		rc = me->hyp_assigned ? -EIO : 0;
 		goto exit;
-
-	me->state = DSP_INACTIVE;
-	rc = cvp_dsp_send_cmd_sync(&cmd, sizeof(struct cvp_dsp_cmd_msg), &rsp);
-	if (rc) {
-		dprintk(CVP_ERR,
-			"%s: cvp_dsp_send_cmd failed with rc = %d\n",
-			__func__, rc);
-		cvp_hyp_assign_from_dsp();
+	}
+	if (me->state == DSP_UNINIT || me->state == DSP_INACTIVE)
+		goto reclaim;
+	if (me->state == DSP_PROBED && !me->hyp_assigned) {
+		me->state = DSP_INACTIVE;
 		goto exit;
 	}
 
-	rc = cvp_hyp_assign_from_dsp();
+	rc = cvp_dsp_send_cmd_sync(&cmd, sizeof(cmd), &rsp);
+	if (rc) {
+		dprintk(CVP_ERR, "%s: DSP shutdown transport failed: %d\n",
+			__func__, rc);
+		goto exit;
+	}
+	if (rsp.ret != CPU2DSP_SUCCESS) {
+		dprintk(CVP_ERR, "%s: DSP refused shutdown: %d\n",
+			__func__, rsp.ret);
+		rc = -EIO;
+		goto exit;
+	}
 
+	/* Only an acknowledged stop permits reclaim or a reclaim-only retry. */
+	me->state = DSP_INACTIVE;
+reclaim:
+	rc = cvp_hyp_assign_from_dsp();
 exit:
 	mutex_unlock(&me->tx_lock);
 	return rc;
@@ -1457,6 +1476,10 @@ void cvp_dsp_send_hfi_queue(void)
 	mutex_lock(&device->lock);
 	mutex_lock(&me->tx_lock);
 
+	/* RPMSG can arrive after core release; retained queues are not live. */
+	if (device->state == IRIS_STATE_DEINIT)
+		goto exit;
+
 	if (!device->dsp_iface_q_table.align_virtual_addr) {
 		dprintk(CVP_ERR, "%s: DSP HFI queue released\n", __func__);
 		goto exit;
@@ -1522,6 +1545,10 @@ void cvp_dsp_send_hfi_queue(void)
 			return;
 		}
 		mutex_lock(&me->tx_lock);
+	} else if (rsp.ret != CPU2DSP_SUCCESS) {
+		dprintk(CVP_ERR, "%s: DSP refused HFI queue: %d\n",
+			__func__, rsp.ret);
+		goto exit;
 	}
 
 	dprintk(CVP_DSP, "%s: dsp initialized\n", __func__);
