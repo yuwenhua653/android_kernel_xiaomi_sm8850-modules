@@ -160,6 +160,20 @@ void cnss_pci_update_drv_supported(struct cnss_pci_data *pci_priv)
 	struct device_node *root_of_node;
 	bool drv_supported = false;
 
+	/* DRV keeps MHI active while the PCIe link is handed to the DSP.
+	 * It requires the vendor fast suspend/resume pair, not just the
+	 * controller's DT capability. Without MHI_BUS_MISC these helpers
+	 * return -EOPNOTSUPP. Do not negotiate DRV with firmware in that
+	 * configuration; use the existing non-DRV M3/D3 suspend path.
+	 */
+	pci_priv->drv_supported = false;
+	plat_priv->cap.cap_flag &= ~CNSS_HAS_DRV_SUPPORT;
+	cnss_clear_feature_list(plat_priv, CNSS_DRV_SUPPORT_V01);
+	if (!IS_ENABLED(CONFIG_MHI_BUS_MISC)) {
+		cnss_pr_info("PCIe DRV unavailable without MHI fast PM; use M3 suspend\n");
+		return;
+	}
+
 	if (!root_port) {
 		cnss_pr_err("PCIe DRV is not supported as root port is null\n");
 		pci_priv->drv_supported = false;
@@ -168,7 +182,7 @@ void cnss_pci_update_drv_supported(struct cnss_pci_data *pci_priv)
 
 	root_of_node = root_port->dev.of_node;
 
-	if (root_of_node->parent) {
+	if (root_of_node && root_of_node->parent) {
 		drv_supported = of_property_read_bool(root_of_node->parent,
 						      "qcom,drv-supported") ||
 				of_property_read_bool(root_of_node->parent,
