@@ -1776,6 +1776,8 @@ static int cnss_set_pci_config_space(struct cnss_pci_data *pci_priv, bool save)
 	struct pci_dev *pci_dev = pci_priv->pci_dev;
 	struct cnss_plat_data *plat_priv = pci_priv->plat_priv;
 	bool link_down_or_recovery;
+	struct pci_saved_state *saved;
+	int ret;
 
 	if (!plat_priv)
 		return -ENODEV;
@@ -1785,18 +1787,30 @@ static int cnss_set_pci_config_space(struct cnss_pci_data *pci_priv, bool save)
 
 	if (save) {
 		if (link_down_or_recovery) {
+			kfree(pci_priv->saved_state);
 			pci_priv->saved_state = NULL;
 		} else {
-			pci_save_state(pci_dev);
-			pci_priv->saved_state = pci_store_saved_state(pci_dev);
+			ret = pci_save_state(pci_dev);
+			if (ret)
+				return ret;
+			saved = pci_store_saved_state(pci_dev);
+			if (!saved)
+				return -ENOMEM;
+			kfree(pci_priv->saved_state);
+			pci_priv->saved_state = saved;
 		}
 	} else {
 		if (link_down_or_recovery) {
-			pci_load_saved_state(pci_dev, pci_priv->default_state);
+			ret = pci_load_saved_state(pci_dev, pci_priv->default_state);
+			if (ret)
+				return ret;
 			pci_restore_state(pci_dev);
 		} else if (pci_priv->saved_state) {
-			pci_load_and_free_saved_state(pci_dev,
-						      &pci_priv->saved_state);
+			ret = pci_load_saved_state(pci_dev, pci_priv->saved_state);
+			if (ret)
+				return ret;
+			kfree(pci_priv->saved_state);
+			pci_priv->saved_state = NULL;
 			pci_restore_state(pci_dev);
 		}
 	}
@@ -1972,11 +1986,11 @@ int cnss_suspend_pci_link(struct cnss_pci_data *pci_priv)
 		goto out;
 	}
 
-	pci_clear_master(pci_priv->pci_dev);
-
 	ret = cnss_set_pci_config_space(pci_priv, SAVE_PCI_CONFIG_SPACE);
 	if (ret)
 		goto out;
+
+	pci_clear_master(pci_priv->pci_dev);
 
 	pci_disable_device(pci_priv->pci_dev);
 
@@ -4183,11 +4197,11 @@ static int cnss_disable_pcie_device(struct cnss_pci_data *pci_priv)
 	if (!pci_priv)
 		return -ENODEV;
 
-	pci_clear_master(pci_priv->pci_dev);
-
 	ret = cnss_set_pci_config_space(pci_priv, SAVE_PCI_CONFIG_SPACE);
 	if (ret)
 		return ret;
+
+	pci_clear_master(pci_priv->pci_dev);
 
 	pci_disable_device(pci_priv->pci_dev);
 
@@ -4948,14 +4962,13 @@ static int cnss_pci_resume_driver(struct cnss_pci_data *pci_priv)
 }
 
 #ifndef CONFIG_NOT_SET_PCI_DSTATE
-static void
-cnss_pci_set_power_state(struct pci_dev *pci_dev, pci_power_t state)
+static int cnss_pci_set_power_state(struct pci_dev *pci_dev, pci_power_t state)
 {
 	int ret = 0;
 
 	if (!pci_dev) {
 		cnss_pr_err("pci dev is NULL\n");
-		return;
+		return -ENODEV;
 	}
 
 	ret = pci_set_power_state(pci_dev, state);
@@ -4967,93 +4980,93 @@ cnss_pci_set_power_state(struct pci_dev *pci_dev, pci_power_t state)
 		cnss_pr_err("Failed to set power state %d, err = %d\n",
 			    state, ret);
 	}
+	return ret;
 }
 #else
-static void
-cnss_pci_set_power_state(struct pci_dev *pci_dev, pci_power_t state)
+static int cnss_pci_set_power_state(struct pci_dev *pci_dev, pci_power_t state)
 {
+	return 0;
 }
 #endif
 
 int cnss_pci_suspend_bus(struct cnss_pci_data *pci_priv)
 {
 	struct pci_dev *pci_dev = pci_priv->pci_dev;
-	int ret = 0;
+	int ret, cleanup_ret;
 
 	if (pci_priv->pci_link_state == PCI_LINK_DOWN)
-		goto out;
+		return 0;
 
-	if (cnss_pci_set_mhi_state(pci_priv, CNSS_MHI_SUSPEND)) {
-		ret = -EAGAIN;
-		goto out;
+	/* Do not start another suspend while an earlier resume is incomplete. */
+	if (test_bit(CNSS_MHI_SUSPEND, &pci_priv->mhi_state))
+		return -EBUSY;
+
+	ret = cnss_pci_set_mhi_state(pci_priv, CNSS_MHI_SUSPEND);
+	if (ret)
+		return ret;
+
+	if (!pci_priv->drv_connected_last) {
+		ret = cnss_set_pci_config_space(pci_priv, SAVE_PCI_CONFIG_SPACE);
+		if (ret)
+			goto resume_bus;
+		pci_clear_master(pci_dev);
+		pci_disable_device(pci_dev);
+		ret = cnss_pci_set_power_state(pci_dev, PCI_D3hot);
+		if (ret)
+			goto resume_bus;
 	}
 
-	if (pci_priv->drv_connected_last)
-		goto skip_disable_pci;
-
-	pci_clear_master(pci_dev);
-	cnss_set_pci_config_space(pci_priv, SAVE_PCI_CONFIG_SPACE);
-	pci_disable_device(pci_dev);
-	cnss_pci_set_power_state(pci_dev, PCI_D3hot);
-
-skip_disable_pci:
-	if (cnss_set_pci_link(pci_priv, PCI_LINK_DOWN)) {
-		ret = -EAGAIN;
-		goto resume_mhi;
-	}
+	ret = cnss_set_pci_link(pci_priv, PCI_LINK_DOWN);
+	if (ret)
+		goto resume_bus;
 	pci_priv->pci_link_state = PCI_LINK_DOWN;
 
 	return 0;
 
-resume_mhi:
-	if (!pci_is_enabled(pci_dev))
-		if (pci_enable_device(pci_dev))
-			cnss_pr_err("Failed to enable PCI device\n");
-	if (pci_priv->saved_state)
-		cnss_set_pci_config_space(pci_priv, RESTORE_PCI_CONFIG_SPACE);
-	pci_set_master(pci_dev);
-	cnss_pci_set_mhi_state(pci_priv, CNSS_MHI_RESUME);
-out:
+resume_bus:
+	cleanup_ret = cnss_pci_resume_bus(pci_priv);
+	if (cleanup_ret)
+		cnss_pr_err("Failed to unwind bus suspend, err = %d\n", cleanup_ret);
 	return ret;
 }
 
 int cnss_pci_resume_bus(struct cnss_pci_data *pci_priv)
 {
 	struct pci_dev *pci_dev = pci_priv->pci_dev;
-	int ret = 0;
+	int ret;
 
-	if (pci_priv->pci_link_state == PCI_LINK_UP)
-		goto out;
-
-	if (cnss_set_pci_link(pci_priv, PCI_LINK_UP)) {
-		cnss_fatal_err("Failed to resume PCI link from suspend\n");
-		cnss_pci_link_down(&pci_dev->dev);
-		ret = -EAGAIN;
-		goto out;
+	/* Link-up is only the first stage; a previous resume may be partial. */
+	if (pci_priv->pci_link_state == PCI_LINK_DOWN) {
+		ret = cnss_set_pci_link(pci_priv, PCI_LINK_UP);
+		if (ret) {
+			cnss_fatal_err("Failed to resume PCI link from suspend\n");
+			cnss_pci_link_down(&pci_dev->dev);
+			return ret;
+		}
+		pci_priv->pci_link_state = PCI_LINK_UP;
 	}
 
-	pci_priv->pci_link_state = PCI_LINK_UP;
-
-	if (pci_priv->drv_connected_last)
-		goto skip_enable_pci;
-
-	ret = pci_enable_device(pci_dev);
-	if (ret) {
-		cnss_pr_err("Failed to enable PCI device, err = %d\n",
-			    ret);
-		goto out;
+	if (!pci_priv->drv_connected_last) {
+		/* Do not take a second enable reference when retrying MHI resume. */
+		if (!pci_is_enabled(pci_dev)) {
+			ret = pci_enable_device(pci_dev);
+			if (ret) {
+				cnss_pr_err("Failed to enable PCI device, err = %d\n", ret);
+				return ret;
+			}
+		}
+		if (pci_priv->saved_state) {
+			ret = cnss_set_pci_config_space(pci_priv, RESTORE_PCI_CONFIG_SPACE);
+			if (ret)
+				return ret;
+		}
+		pci_set_master(pci_dev);
 	}
 
-	if (pci_priv->saved_state)
-		cnss_set_pci_config_space(pci_priv,
-					  RESTORE_PCI_CONFIG_SPACE);
-	pci_set_master(pci_dev);
+	if (test_bit(CNSS_MHI_SUSPEND, &pci_priv->mhi_state))
+		return cnss_pci_set_mhi_state(pci_priv, CNSS_MHI_RESUME);
 
-skip_enable_pci:
-	if (cnss_pci_set_mhi_state(pci_priv, CNSS_MHI_RESUME))
-		ret = -EAGAIN;
-out:
-	return ret;
+	return 0;
 }
 
 static int cnss_pci_suspend(struct device *dev)
