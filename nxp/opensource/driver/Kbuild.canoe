@@ -9,7 +9,9 @@ ccflags-y += -I$(src)/../../../qcom/opensource/securemsm-kernel/include
 ccflags-y += -I$(src)/../../../qcom/opensource/securemsm-kernel/include/linux
 ccflags-y += -I$(src)/../../../qcom/opensource/securemsm-kernel/linux
 ccflags-y += -I$(src)/../../../qcom/opensource/securemsm-kernel/include/uapi/linux
+ifneq ($(CONFIG_QCOM_CANOE_SMCINVOKE),y)
 KBUILD_EXTRA_SYMBOLS += $(abspath $(obj)/../../../qcom/opensource/securemsm-kernel/Module.symvers)
+endif
 
 obj-m += nxp-nci.o
 nxp-nci-y := nfc/common.o \

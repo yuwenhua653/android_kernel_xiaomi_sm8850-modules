@@ -23,6 +23,7 @@
 #ifndef _COMMON_H_
 #define _COMMON_H_
 
+
 #include <linux/version.h>
 #include <linux/cdev.h>
 #include <linux/of_gpio.h>
@@ -37,10 +38,16 @@
 #include "i2c_drv.h"
 #include "ese_cold_reset.h"
 
+extern bool secure_peripheral_not_found;
+
 #ifdef NFC_SECURE_PERIPHERAL_ENABLED
+#if IS_ENABLED(CONFIG_QCOM_CANOE_SMCINVOKE)
+#include <linux/firmware/qcom/smcinvoke.h>
+#else
 /*secure library headers*/
 #include "smcinvoke_object.h"
 #include "IClientEnv.h"
+#endif
 #endif
 
 /* Max device count for this driver */
@@ -260,6 +267,11 @@ struct platform_configs {
 
 /* Device specific structure */
 struct nfc_dev {
+	bool post_init_done;
+	bool irq_requested;
+	bool ven_requested;
+	bool dwl_requested;
+	bool clkreq_wake_enabled;
 	wait_queue_head_t read_wq;
 	struct mutex read_mutex;
 	struct mutex write_mutex;
@@ -337,6 +349,7 @@ void set_valid_gpio(int gpio, int value);
 int nfcc_hw_check(struct nfc_dev *nfc_dev);
 unsigned int nfc_ioctl_nfcc_info(struct file *, unsigned long);
 void gpio_free_all(struct nfc_dev *nfc_dev);
+void nfc_release_post_init(struct nfc_dev *nfc_dev);
 int nfc_ldo_config(struct device *dev, struct nfc_dev *nfc_dev);
 int nfc_ldo_vote(struct nfc_dev *nfc_dev);
 int nfc_ese_pwr(struct nfc_dev *nfc_dev, unsigned long arg);

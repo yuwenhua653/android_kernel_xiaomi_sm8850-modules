@@ -122,6 +122,7 @@ int nfc_ldo_config(struct device *dev, struct nfc_dev *nfc_dev)
 	if (ret < 0) {
 		pr_err("NxpDrv: %s: LDO voting failed, ret = %d\n", __func__, ret);
 		regulator_put(nfc_dev->reg);
+		nfc_dev->reg = NULL;
 	}
 	return ret;
 }
@@ -186,12 +187,15 @@ void nfc_bob1_set(struct nfc_dev *nfc_dev, unsigned char arg)
 
 	buf = nvmem_cell_read(nfc_dev->nvmem_nfc_bob1_cell, &len);
 	if (IS_ERR(buf)) {
-		pr_err("%s: Failed to read (nfc_bob1_cell = %d)\n",
-			__func__, buf[0]);
-		kfree(buf);
+		pr_err("%s: Failed to read NFC BOB1 cell: %ld\n",
+			__func__, PTR_ERR(buf));
 		return;
 	}
 
+	if (!len) {
+		kfree(buf);
+		return;
+	}
 	if (buf[0] == arg) {
 		pr_info("%s: Successfully configured SDAM BIT (nfc_bob1_cell: %u)\n",
 			__func__, buf[0]);

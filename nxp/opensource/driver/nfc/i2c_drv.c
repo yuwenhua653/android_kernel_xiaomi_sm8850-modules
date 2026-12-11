@@ -57,7 +57,7 @@
  *
  * Return: int
  */
-int i2c_disable_irq(struct nfc_dev *dev)
+static int i2c_disable_irq(struct nfc_dev *dev)
 {
 	unsigned long flags;
 
@@ -79,7 +79,7 @@ int i2c_disable_irq(struct nfc_dev *dev)
  *
  * Return: int
  */
-int i2c_enable_irq(struct nfc_dev *dev)
+static int i2c_enable_irq(struct nfc_dev *dev)
 {
 	unsigned long flags;
 
@@ -107,7 +107,7 @@ static irqreturn_t i2c_irq_handler(int irq, void *dev_id)
 	return IRQ_HANDLED;
 }
 
-int i2c_read(struct nfc_dev *nfc_dev, char *buf, size_t count, int timeout)
+static int i2c_read(struct nfc_dev *nfc_dev, char *buf, size_t count, int timeout)
 {
 	int ret;
 	struct i2c_dev *i2c_dev = &nfc_dev->i2c_dev;
@@ -219,7 +219,7 @@ err:
 	return ret;
 }
 
-int i2c_write(struct nfc_dev *nfc_dev, const char *buf, size_t count,
+static int i2c_write(struct nfc_dev *nfc_dev, const char *buf, size_t count,
 	      int max_retry_cnt)
 {
 	int ret = -EINVAL;
@@ -272,7 +272,7 @@ int i2c_write(struct nfc_dev *nfc_dev, const char *buf, size_t count,
 	return ret;
 }
 
-ssize_t nfc_i2c_dev_read(struct file *filp, char __user *buf, size_t count,
+static ssize_t nfc_i2c_dev_read(struct file *filp, char __user *buf, size_t count,
 			 loff_t *offset)
 {
 	int ret;
@@ -306,7 +306,7 @@ ssize_t nfc_i2c_dev_read(struct file *filp, char __user *buf, size_t count,
 	return ret;
 }
 
-ssize_t nfc_i2c_dev_write(struct file *filp, const char __user *buf,
+static ssize_t nfc_i2c_dev_write(struct file *filp, const char __user *buf,
 			  size_t count, loff_t *offset)
 {
 	int ret;
@@ -402,6 +402,7 @@ int nfc_i2c_dev_probe(struct i2c_client *client, const struct i2c_device_id *id)
 		       nfc_gpio->irq);
 		goto err_free_gpio;
 	}
+	nfc_dev->irq_requested = true;
 	client->irq = ret;
 
 	/* init mutex and queues */
@@ -433,23 +434,29 @@ int nfc_i2c_dev_probe(struct i2c_client *client, const struct i2c_device_id *id)
 		goto err_ldo_config_failed;
 	}
 #ifdef NFC_SECURE_PERIPHERAL_ENABLED
-	if( nfc_dev->configs.CNSS_NFC_HW_SECURE_ENABLE == true) {
-	    /*Check NFC Secure Zone status*/
-	    if(!nfc_hw_secure_check()) {
-		   nfc_post_init(nfc_dev);
-		   nfc_dev->secure_zone = false;
-	    }
-	    else {
-		   nfc_dev->secure_zone = true;
-            }
-	    pr_info("NxpDrv: %s:nfc secure_zone = %s", __func__, nfc_dev->secure_zone ? "true" : "false");
-	}else {
-		nfc_post_init(nfc_dev);
-	}
+	if (nfc_dev->configs.CNSS_NFC_HW_SECURE_ENABLE) {
+#if IS_ENABLED(CONFIG_QCOM_CANOE_SMCINVOKE)
+		u8 state;
+
+		ret = qcom_qtee_nfc_get_state(&state);
+		if (ret) {
+			if (ret > 0)
+				ret = -EACCES;
+			goto err_post_init;
+		}
+		secure_peripheral_not_found = !state;
+		nfc_dev->secure_zone = state == 1;
 #else
-	nfc_dev->secure_zone = false;
-	nfc_post_init(nfc_dev);
+		nfc_dev->secure_zone = nfc_hw_secure_check();
 #endif
+	}
+#endif
+	if (!nfc_dev->secure_zone) {
+		ret = nfc_post_init(nfc_dev);
+		if (ret)
+			goto err_post_init;
+	}
+
 	device_init_wakeup(&client->dev, true);
 	i2c_set_clientdata(client, nfc_dev);
 	i2c_dev->irq_wake_up = false;
@@ -459,6 +466,12 @@ int nfc_i2c_dev_probe(struct i2c_client *client, const struct i2c_device_id *id)
 	return 0;
 
 
+err_post_init:
+	if (nfc_dev->reg) {
+		nfc_ldo_unvote(nfc_dev);
+		regulator_put(nfc_dev->reg);
+		nfc_dev->reg = NULL;
+	}
 err_ldo_config_failed:
 	free_irq(client->irq, nfc_dev);
 err_nfc_misc_unregister:
@@ -493,6 +506,8 @@ int nfc_i2c_dev_remove(struct i2c_client *client)
 		pr_err("NxpDrv: %s: device doesn't exist anymore\n", __func__);
 #if (LINUX_VERSION_CODE < KERNEL_VERSION(6, 1, 0))
 		return -ENODEV;
+#else
+		return;
 #endif
 	}
 	if (nfc_dev->dev_ref_count > 0) {
@@ -502,7 +517,8 @@ int nfc_i2c_dev_remove(struct i2c_client *client)
 #endif
 	}
 
-	gpio_set_value(nfc_dev->configs.gpio.ven, 0);
+	if (nfc_dev->ven_requested && !nfc_dev->secure_zone)
+		gpio_set_ven(nfc_dev, 0);
 	// HW dependent delay before LDO goes into LPM mode
 	usleep_range(10000, 10100);
 	if (nfc_dev->reg) {
@@ -539,9 +555,13 @@ int nfc_i2c_dev_suspend(struct device *device)
 	NFCLOG_IPC(nfc_dev, false, "%s: irq_enabled = %d", __func__,
 							i2c_dev->irq_enabled);
 
-	if (device_may_wakeup(&client->dev) && i2c_dev->irq_enabled) {
-		if (!enable_irq_wake(client->irq))
-			i2c_dev->irq_wake_up = true;
+	if (device_may_wakeup(&client->dev) && i2c_dev->irq_enabled &&
+	    !i2c_dev->irq_wake_up) {
+		int ret = enable_irq_wake(client->irq);
+
+		if (ret)
+			return ret;
+		i2c_dev->irq_wake_up = true;
 	}
 	pr_debug("NxpDrv: %s: irq_wake_up = %d", __func__, i2c_dev->irq_wake_up);
 	return 0;
@@ -561,9 +581,12 @@ int nfc_i2c_dev_resume(struct device *device)
 	NFCLOG_IPC(nfc_dev, false, "%s: irq_wake_up = %d", __func__,
 							i2c_dev->irq_wake_up);
 
-	if (device_may_wakeup(&client->dev) && i2c_dev->irq_wake_up) {
-		if (!disable_irq_wake(client->irq))
-			i2c_dev->irq_wake_up = false;
+	if (i2c_dev->irq_wake_up) {
+		int ret = disable_irq_wake(client->irq);
+
+		if (ret)
+			return ret;
+		i2c_dev->irq_wake_up = false;
 	}
 	pr_debug("NxpDrv: %s: irq_wake_up = %d", __func__, i2c_dev->irq_wake_up);
 	return 0;

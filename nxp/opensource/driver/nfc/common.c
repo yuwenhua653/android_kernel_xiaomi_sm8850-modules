@@ -119,7 +119,7 @@ void set_valid_gpio(int gpio, int value)
 	}
 }
 
-int get_valid_gpio(int gpio)
+static int get_valid_gpio(int gpio)
 {
 	int value = -EINVAL;
 
@@ -204,21 +204,59 @@ int configure_gpio(unsigned int gpio, int flag)
 	return ret;
 }
 
+static int nfc_clkreq_wakeup(struct nfc_dev *nfc_dev, bool enable)
+{
+#ifndef NFC_CLK_REQ_GPIO_WAKEUP
+	struct of_phandle_args spec;
+	int ret;
+
+	ret = of_parse_phandle_with_args(nfc_dev->i2c_dev.client->dev.of_node,
+			DTS_CLKREQ_GPIO_STR, "#gpio-cells", 0, &spec);
+	if (ret)
+		return ret;
+	if (!spec.args_count) {
+		ret = -EINVAL;
+		goto out;
+	}
+#if IS_ENABLED(CONFIG_QCOM_CANOE_SMCINVOKE)
+	ret = qcom_tlmm_set_gpio_wakeup(spec.np, spec.args[0], enable);
+#else
+	ret = msm_gpio_mpm_wake_set(spec.args[0], enable);
+#endif
+out:
+	of_node_put(spec.np);
+	return ret;
+#else
+	return 0;
+#endif
+}
+
+void nfc_release_post_init(struct nfc_dev *nfc_dev)
+{
+	struct platform_gpio *gpio = &nfc_dev->configs.gpio;
+
+	if (nfc_dev->clkreq_wake_enabled) {
+		if (!nfc_clkreq_wakeup(nfc_dev, false))
+			nfc_dev->clkreq_wake_enabled = false;
+	}
+	if (nfc_dev->dwl_requested) {
+		gpio_free(gpio->dwl_req);
+		nfc_dev->dwl_requested = false;
+	}
+	if (nfc_dev->ven_requested) {
+		gpio_free(gpio->ven);
+		nfc_dev->ven_requested = false;
+	}
+	nfc_dev->post_init_done = false;
+}
+
 void gpio_free_all(struct nfc_dev *nfc_dev)
 {
-	struct platform_gpio *nfc_gpio = &nfc_dev->configs.gpio;
-
-	if (gpio_is_valid(nfc_gpio->clkreq))
-		gpio_free(nfc_gpio->clkreq);
-
-	if (gpio_is_valid(nfc_gpio->dwl_req))
-		gpio_free(nfc_gpio->dwl_req);
-
-	if (gpio_is_valid(nfc_gpio->irq))
-		gpio_free(nfc_gpio->irq);
-
-	if (gpio_is_valid(nfc_gpio->ven))
-		gpio_free(nfc_gpio->ven);
+	nfc_release_post_init(nfc_dev);
+	if (nfc_dev->irq_requested) {
+		gpio_free(nfc_dev->configs.gpio.irq);
+		nfc_dev->irq_requested = false;
+	}
 }
 
 void nfc_misc_unregister(struct nfc_dev *nfc_dev, int count)
@@ -301,6 +339,7 @@ int nfc_misc_register(struct nfc_dev *nfc_dev,
 
 	return 0;
 }
+
 
 /**
  * nfc_gpio_info() - gets the status of nfc gpio pins and encodes into a byte.
@@ -463,82 +502,53 @@ long nfc_dev_compat_ioctl(struct file *pfile, unsigned int cmd,
  */
 int nfc_post_init(struct nfc_dev *nfc_dev)
 {
-	int ret=0;
-#ifndef NFC_CLK_REQ_GPIO_WAKEUP
-	unsigned int clkreq_gpio = 0;
-#endif
-#ifdef CONFIG_NFC_BOB1
-	struct i2c_dev *i2c_dev = &nfc_dev->i2c_dev;
-#endif
-	static int post_init_success;
-	struct platform_configs nfc_configs;
-	struct platform_gpio *nfc_gpio;
+	struct platform_gpio *gpio;
+	int ret;
 
-	if(post_init_success)
-		return 0;
 	if (!nfc_dev)
 		return -ENODEV;
-
-	memcpy(&nfc_configs, &nfc_dev->configs, sizeof(struct platform_configs));
-	nfc_gpio = &nfc_configs.gpio;
-
-	ret = configure_gpio(nfc_gpio->ven, GPIO_OUTPUT);
-	if (ret) {
-		pr_err("NxpDrv: %s: unable to request nfc reset gpio [%d]\n",
-			__func__, nfc_gpio->ven);
-		return ret;
-	}
-
-	ret = configure_gpio(nfc_gpio->dwl_req, GPIO_OUTPUT);
-	if (ret) {
-		pr_err("NxpDrv: %s: unable to request nfc firm downl gpio [%d]\n",
-			__func__, nfc_gpio->dwl_req);
-	}
-
-#ifndef NFC_CLK_REQ_GPIO_WAKEUP
-        /* Read clkreq GPIO number from device tree*/
-        ret = of_property_read_u32_index(nfc_dev->i2c_dev.client->dev.of_node, DTS_CLKREQ_GPIO_STR, 1, &clkreq_gpio);
-        if (ret < 0) {
-            pr_err("NxpDrv: %s Failed to read clkreq gipo number, ret: %d\n", __func__, ret);
-            return ret;
-        }
-        /* configure clkreq GPIO as wakeup capable */
-        ret = msm_gpio_mpm_wake_set(clkreq_gpio, true);
-        if (ret < 0) {
-            pr_err("NxpDrv: %s Failed to setup clkreq gpio %d as wakeup capable, ret: %d\n", __func__, clkreq_gpio , ret);
-            return ret;
-        } else {
-                pr_info("NxpDrv: %s clkreq gpio %d successfully setup for wakeup capable\n", __func__, clkreq_gpio);
-        }
-#endif
-	ret = nfcc_hw_check(nfc_dev);
-	if (ret || nfc_dev->nfc_state == NFC_STATE_UNKNOWN) {
-		pr_err("NxpDrv: nfc hw check failed ret %d\n", ret);
-		gpio_free(nfc_gpio->dwl_req);
-		gpio_free(nfc_gpio->ven);
-		return ret;
-	}
-
+	if (nfc_dev->post_init_done)
+		return 0;
+	gpio = &nfc_dev->configs.gpio;
 #ifdef CONFIG_NFC_BOB1
-        /*Get NFC BOB1 NVMEM  Cell Handler */
-	nfc_dev->nvmem_nfc_bob1_cell = devm_nvmem_cell_get(&i2c_dev->client->dev, "nfc_bob1_cell");
-	if (IS_ERR_OR_NULL(nfc_dev->nvmem_nfc_bob1_cell)) {
-		ret = PTR_ERR(nfc_dev->nvmem_nfc_bob1_cell);
-		pr_err("%s:Failed to get nfc bob1nvmem-cells %d\n", __func__, ret);
+	if (!nfc_dev->nvmem_nfc_bob1_cell) {
+		nfc_dev->nvmem_nfc_bob1_cell = devm_nvmem_cell_get(
+			&nfc_dev->i2c_dev.client->dev, "nfc_bob1_cell");
+		if (IS_ERR(nfc_dev->nvmem_nfc_bob1_cell)) {
+			ret = PTR_ERR(nfc_dev->nvmem_nfc_bob1_cell);
+			nfc_dev->nvmem_nfc_bob1_cell = NULL;
+			return ret;
+		}
 	}
 #endif
-
+	ret = configure_gpio(gpio->ven, GPIO_OUTPUT);
+	if (ret)
+		return ret;
+	nfc_dev->ven_requested = true;
+	if (gpio_is_valid(gpio->dwl_req)) {
+		ret = configure_gpio(gpio->dwl_req, GPIO_OUTPUT);
+		if (ret)
+			goto unwind;
+		nfc_dev->dwl_requested = true;
+	}
+	ret = nfc_clkreq_wakeup(nfc_dev, true);
+	if (ret)
+		goto unwind;
+	nfc_dev->clkreq_wake_enabled = true;
+	ret = nfcc_hw_check(nfc_dev);
+	if (!ret && nfc_dev->nfc_state == NFC_STATE_UNKNOWN)
+		ret = -ENODEV;
+	if (ret)
+		goto unwind;
 #ifdef NFC_SECURE_PERIPHERAL_ENABLED
-	/*Initialising sempahore to disbale NFC Ven GPIO only after eSE is power off flag is set */
-	if (nfc_dev->configs.CNSS_NFC_HW_SECURE_ENABLE == true) {
-		sema_init(&sem_eSE_pwr_off,0);
-	}
+	if (nfc_dev->configs.CNSS_NFC_HW_SECURE_ENABLE)
+		sema_init(&sem_eSE_pwr_off, 0);
 #endif
-	post_init_success = 1;
-	pr_info("NxpDrv: %s success\n", __func__);
+	nfc_dev->post_init_done = true;
 	return 0;
-
-
+unwind:
+	nfc_release_post_init(nfc_dev);
+	return ret;
 }
 
 #ifdef NFC_SECURE_PERIPHERAL_ENABLED
@@ -551,6 +561,21 @@ int nfc_post_init(struct nfc_dev *nfc_dev)
  *  return 1 if nfc_sec_state = 1(secure zone) or error otherwise
  */
 
+#if IS_ENABLED(CONFIG_QCOM_CANOE_SMCINVOKE)
+bool nfc_hw_secure_check(void)
+{
+	u8 state;
+	int ret;
+
+	ret = qcom_qtee_nfc_get_state(&state);
+	if (ret) {
+		pr_err_ratelimited("NxpDrv: NFC ownership query failed: %d\n", ret);
+		return true;
+	}
+	secure_peripheral_not_found = !state;
+	return state == 1;
+}
+#else
 bool nfc_hw_secure_check(void)
 {
 	struct Object client_env;
@@ -610,6 +635,8 @@ bool nfc_hw_secure_check(void)
 	return  retstat;
 }
 
+#endif
+
 /**
  * nfc_dynamic_protection_ioctl() - dynamic protection control
  * @nfc_dev:    nfc device data structure
@@ -627,7 +654,6 @@ int nfc_dynamic_protection_ioctl(struct nfc_dev *nfc_dev, unsigned long sec_zone
 {
 	int ret = 0;
 
-	static int init_flag=1;
 
 	struct platform_gpio *nfc_gpio = &nfc_dev->configs.gpio;
 	if(sec_zone_trans == 1) {
@@ -655,11 +681,11 @@ int nfc_dynamic_protection_ioctl(struct nfc_dev *nfc_dev, unsigned long sec_zone
 		chk_eSE_pwr_off = 0;
 		nfc_dev->secure_zone = false;
 
-		if(init_flag) {
+		if (!nfc_dev->post_init_done) {
 			/*Initialize once,only during the  first non-secure entry*/
 			ret = nfc_post_init(nfc_dev);
-			if(ret == 0)
-				init_flag=0;
+			if (ret)
+				nfc_dev->secure_zone = true;
 		}
 		else {
 			if(!gpio_get_value(nfc_gpio->ven))
