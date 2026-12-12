@@ -5,9 +5,12 @@
 #include <string.h>
 #include <errno.h>
 #define IS_ENABLED(x) ((x) != 0)
+#define READ_ONCE(x) (x)
 #define CNSS_HAS_DRV_SUPPORT (1U << 3)
 #define CNSS_DRV_SUPPORT_V01 4
 #define PEACH_DEVICE_ID 0x110e
+enum { QCA6390_DEVICE_ID, QCA6490_DEVICE_ID, KIWI_DEVICE_ID,
+	MANGO_DEVICE_ID, COLOGNE_DEVICE_ID, FIG_DEVICE_ID, CNSS_DEV_ERR_NOTIFY };
 #define CNSS_MHI_SUSPEND 6
 #define DISABLE_DRV 2
 #define CNSS_INTERNAL_RESUME 3
@@ -29,17 +32,19 @@
 struct device_node { struct device_node *parent; bool supported; const char *name; };
 struct device { struct device_node *of_node; };
 struct pci_bus { struct device dev; };
-struct pci_dev { struct device dev; struct pci_bus *bus; };
+struct pci_dev { struct device dev; struct pci_bus *bus; int device; };
 struct cnss_wlan_driver {
 	struct runtime_ops { int (*runtime_resume)(struct pci_dev *dev); } *runtime_ops;
 };
 struct cnss_plat_data {
+	unsigned long driver_state;
 	struct { int sw_ctrl_gpio; int wlan_sw_ctrl_gpio; } pinctrl_info;
 	struct { unsigned cap_flag; } cap;
 	uint64_t features;
 	struct { unsigned long quirks; unsigned mhi_m2_timeout; } ctrl_params;
 	bool rc_pm_control;
 };
+struct mhi_controller { void *mhi_dev; };
 struct cnss_pci_data {
 	struct pci_dev *pci_dev;
 	struct cnss_plat_data *plat_priv;
@@ -48,7 +53,7 @@ struct cnss_pci_data {
 	struct cnss_wlan_driver *driver_ops;
 	int device_id, cur_link_speed;
 	bool pci_link_down_ind, auto_suspended;
-	void *mhi_ctrl;
+	struct mhi_controller *mhi_ctrl;
 };
 static struct pci_dev *root_port;
 static const char *board;
@@ -69,6 +74,29 @@ static bool of_machine_is_compatible(const char *name) { return !strcmp(board, n
 static int cnss_set_feature_list(struct cnss_plat_data *p, unsigned bit) { p->features |= 1ULL << bit; return 0; }
 static int cnss_clear_feature_list(struct cnss_plat_data *p, unsigned bit) { p->features &= ~(1ULL << bit); return 0; }
 static bool cnss_pci_get_drv_connected(struct cnss_pci_data *pci) { return pci->connected; }
+static int held, normal_release, failed_release;
+static int mhi_device_get_sync(void *dev) { assert(dev); held++; return 0; }
+static void mhi_device_put(void *dev) { assert(dev && held); held--; normal_release++; }
+#if CONFIG_MHI_BUS_MISC
+static int mhi_device_get_sync_atomic(void *dev, int timeout, bool panic)
+{
+	assert(dev && timeout == 60000);
+	return panic ? -EIO : -EBUSY;
+}
+#elif MHI_HAS_ACTIVE_ATOMIC_WAKE
+static int mhi_device_put_no_access(void *dev)
+{
+	assert(dev && held);
+	held--; failed_release++;
+	return 0;
+}
+static int mhi_device_get_active_atomic(void *dev, int timeout)
+{
+	if (timeout == 500) { assert(dev); held++; return 0; }
+	assert(dev && timeout == 60000);
+	return -ETIMEDOUT;
+}
+#endif
 #if CONFIG_MHI_BUS_MISC
 static int mhi_pm_fast_suspend(void *ctrl, bool notify) { assert(ctrl && notify); return -EAGAIN; }
 static int mhi_pm_fast_resume(void *ctrl, bool notify) { assert(ctrl && notify); return -ERANGE; }
@@ -137,7 +165,46 @@ int main(void)
 		assert(plat.features & (1ULL << 8));
 		if (!CONFIG_MHI_BUS_MISC && !MHI_HAS_PCIE_DRV_PM) assert(!queries);
 	}
-	pci.mhi_ctrl = &pci;
+	struct mhi_controller ctrl = { .mhi_dev = &pci };
+	pci.mhi_ctrl = &ctrl;
+	pci.device_id = PEACH_DEVICE_ID;
+	pci.pci_link_state = 1;
+	active = &pci;
+	endpoint.device = PEACH_DEVICE_ID;
+	assert(!cnss_pci_force_wake_request_sync(&endpoint.dev, 0));
+	assert(!cnss_pci_force_wake_release(&endpoint.dev));
+	assert(!held && normal_release == 1);
+	if (!CONFIG_MHI_BUS_MISC && MHI_HAS_ACTIVE_ATOMIC_WAKE) {
+		assert(!cnss_pci_force_wake_request_sync(&endpoint.dev, 500));
+		plat.driver_state = 1UL << CNSS_DEV_ERR_NOTIFY;
+		assert(cnss_pci_force_wake_request_sync(&endpoint.dev, 500) == -EAGAIN);
+		assert(!cnss_pci_force_wake_release(&endpoint.dev));
+		assert(!held && failed_release == 1 && normal_release == 1);
+		plat.driver_state = 0;
+		assert(!cnss_pci_force_wake_request_sync(&endpoint.dev, 0));
+		pci.pci_link_down_ind = true;
+		assert(!cnss_pci_force_wake_release(&endpoint.dev));
+		assert(!held && failed_release == 2 && normal_release == 1);
+		pci.pci_link_down_ind = false;
+	}
+	assert(cnss_mhi_device_get_sync_atomic(&pci, 60000, false) ==
+	       (CONFIG_MHI_BUS_MISC ? -EBUSY : MHI_HAS_ACTIVE_ATOMIC_WAKE ? -ETIMEDOUT : -EOPNOTSUPP));
+	assert(cnss_mhi_device_get_sync_atomic(&pci, 60000, true) ==
+	       (CONFIG_MHI_BUS_MISC ? -EIO : -EOPNOTSUPP));
+	if (!CONFIG_MHI_BUS_MISC && MHI_HAS_ACTIVE_ATOMIC_WAKE) {
+		pci.pci_link_state = PCI_LINK_DOWN;
+		assert(cnss_mhi_device_get_sync_atomic(&pci, 60000, false) == -EAGAIN);
+		pci.pci_link_state = 1;
+		pci.pci_link_down_ind = true;
+		assert(cnss_mhi_device_get_sync_atomic(&pci, 60000, false) == -EAGAIN);
+		pci.pci_link_down_ind = false;
+		pci.device_id = 0x1103;
+		assert(cnss_mhi_device_get_sync_atomic(&pci, 60000, false) == -EOPNOTSUPP);
+		pci.device_id = PEACH_DEVICE_ID;
+		ctrl.mhi_dev = NULL;
+		assert(cnss_mhi_device_get_sync_atomic(&pci, 60000, false) == -ENODEV);
+		ctrl.mhi_dev = &pci;
+	}
 	plat.ctrl_params.mhi_m2_timeout = 25;
 	assert(cnss_mhi_pm_fast_suspend(&pci, true) ==
 	       (CONFIG_MHI_BUS_MISC ? -EAGAIN : MHI_HAS_PCIE_DRV_PM ? -EBUSY : -EOPNOTSUPP));

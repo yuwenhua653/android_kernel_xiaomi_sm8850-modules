@@ -1125,7 +1125,20 @@ static void cnss_mhi_set_m2_timeout_ms(struct cnss_pci_data *pci_priv,
 static int cnss_mhi_device_get_sync_atomic(struct cnss_pci_data *pci_priv,
 					   int timeout_us, bool in_panic)
 {
+#if IS_ENABLED(MHI_HAS_ACTIVE_ATOMIC_WAKE)
+	/* Panic recovery needs a separate trace doorbell and polling path. */
+	if (in_panic || pci_priv->device_id != PEACH_DEVICE_ID)
+		return -EOPNOTSUPP;
+	if (!pci_priv->mhi_ctrl || !pci_priv->mhi_ctrl->mhi_dev)
+		return -ENODEV;
+	if (READ_ONCE(pci_priv->pci_link_state) == PCI_LINK_DOWN ||
+	    READ_ONCE(pci_priv->pci_link_down_ind))
+		return -EAGAIN;
+
+	return mhi_device_get_active_atomic(pci_priv->mhi_ctrl->mhi_dev, timeout_us);
+#else
 	return -EOPNOTSUPP;
+#endif
 }
 
 #if defined(CONFIG_CNSS2_SMMU_DB_SUPPORT) && \
@@ -1603,7 +1616,7 @@ static int cnss_pci_force_wake_get(struct cnss_pci_data *pci_priv)
 					       FORCE_WAKE_DELAY_TIMEOUT_US);
 	if (ret) {
 		if (ret != -EAGAIN)
-			cnss_pr_err("Failed to request force wake\n");
+			cnss_pr_err("Failed to request force wake: %d\n", ret);
 		return ret;
 	}
 
@@ -5827,6 +5840,7 @@ int cnss_pci_force_wake_release(struct device *dev)
 	struct cnss_pci_data *pci_priv = cnss_get_pci_priv(pci_dev);
 	struct cnss_plat_data *plat_priv;
 	struct mhi_controller *mhi_ctrl;
+	bool failed;
 
 	if (!pci_priv)
 		return -ENODEV;
@@ -5852,7 +5866,18 @@ int cnss_pci_force_wake_release(struct device *dev)
 	if (!plat_priv)
 		return -ENODEV;
 
-	if (test_bit(CNSS_DEV_ERR_NOTIFY, &plat_priv->driver_state))
+	failed = test_bit(CNSS_DEV_ERR_NOTIFY, &plat_priv->driver_state);
+#if IS_ENABLED(MHI_HAS_ACTIVE_ATOMIC_WAKE) && !IS_ENABLED(CONFIG_MHI_BUS_MISC)
+	/* A successful get still owns a vote when the endpoint fails. */
+	if (pci_priv->device_id == PEACH_DEVICE_ID &&
+	    (failed || READ_ONCE(pci_priv->pci_link_state) == PCI_LINK_DOWN ||
+	     READ_ONCE(pci_priv->pci_link_down_ind))) {
+		if (!mhi_ctrl->mhi_dev)
+			return -ENODEV;
+		return mhi_device_put_no_access(mhi_ctrl->mhi_dev);
+	}
+#endif
+	if (failed)
 		return -EAGAIN;
 
 	mhi_device_put(mhi_ctrl->mhi_dev);
