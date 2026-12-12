@@ -69,6 +69,7 @@ struct cam_eeprom_map_t {
  * @poll            :   poll memory
  * @mem             :   mem
  * @saddr           :   slave addr
+ * @page_sw_delay   :   previous page write requested a host-side delay
  *
  */
 struct cam_eeprom_memory_map_t {
@@ -77,6 +78,7 @@ struct cam_eeprom_memory_map_t {
 	struct cam_eeprom_map_t poll;
 	struct cam_eeprom_map_t mem;
 	uint32_t saddr;
+	bool page_sw_delay;
 };
 
 /**

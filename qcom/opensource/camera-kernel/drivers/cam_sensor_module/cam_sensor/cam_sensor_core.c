@@ -434,6 +434,12 @@ static int32_t cam_sensor_generic_blob_handler(void *user_data,
 	return rc;
 }
 
+/* Xiaomi 407 sends delayed register settings after stream-on. */
+#define CAM_NEZHA_SENSOR_DELAY_CONFIG 13
+
+static int cam_nezha_apply_delay_config(struct cam_sensor_ctrl_t *s_ctrl,
+	struct i2c_settings_array *settings);
+
 static int32_t cam_sensor_pkt_parse(struct cam_sensor_ctrl_t *s_ctrl,
 	void *arg)
 {
@@ -445,6 +451,7 @@ static int32_t cam_sensor_pkt_parse(struct cam_sensor_ctrl_t *s_ctrl,
 	struct cam_cmd_buf_desc *cmd_desc = NULL;
 	struct cam_buf_io_cfg *io_cfg = NULL;
 	struct i2c_settings_array *i2c_reg_settings = NULL;
+	struct i2c_settings_array delay_config;
 	struct i2c_settings_array *i2c_set_per_req[CAM_SENSOR_MAX_PER_REQ_SETTINGS];
 	size_t len_of_buff = 0;
 	size_t remain_len = 0;
@@ -527,6 +534,18 @@ static int32_t cam_sensor_pkt_parse(struct cam_sensor_ctrl_t *s_ctrl,
 	i2c_data = &(s_ctrl->i2c_data);
 	CAM_DBG(CAM_SENSOR, "Header OpCode: %d", csl_packet->header.op_code);
 	switch (csl_packet->header.op_code & 0xFFFFFF) {
+	case CAM_NEZHA_SENSOR_DELAY_CONFIG:
+		if (!IS_ENABLED(CONFIG_TARGET_PRODUCT_NEZHA) ||
+		    s_ctrl->sensor_state == CAM_SENSOR_INIT) {
+			rc = -EINVAL;
+			goto end;
+		}
+		/* A private list keeps streaming state and per-frame queues intact. */
+		memset(&delay_config, 0, sizeof(delay_config));
+		INIT_LIST_HEAD(&delay_config.list_head);
+		delay_config.is_settings_valid = 1;
+		i2c_reg_settings = &delay_config;
+		break;
 	case CAM_SENSOR_PACKET_OPCODE_SENSOR_INITIAL_CONFIG: {
 		i2c_reg_settings = &i2c_data->init_settings;
 		i2c_reg_settings->request_id = 0;
@@ -711,6 +730,13 @@ static int32_t cam_sensor_pkt_parse(struct cam_sensor_ctrl_t *s_ctrl,
 		}
 
 		cmd_buf_type = cmd_desc[i].meta_data;
+		if (i2c_reg_settings == &delay_config &&
+		    cmd_buf_type != CAM_SENSOR_PACKET_I2C_COMMANDS) {
+			CAM_ERR(CAM_SENSOR, "P1 delay config unexpected meta %u",
+				cmd_buf_type);
+			rc = -EINVAL;
+			goto end;
+		}
 		CAM_DBG(CAM_SENSOR, "cam:%d cmd_buf_type:%d",
 			s_ctrl->soc_info.index, cmd_buf_type);
 
@@ -812,6 +838,11 @@ static int32_t cam_sensor_pkt_parse(struct cam_sensor_ctrl_t *s_ctrl,
 		}
 	}
 
+	if (i2c_reg_settings == &delay_config) {
+		rc = cam_nezha_apply_delay_config(s_ctrl, &delay_config);
+		goto end;
+	}
+
 	/*
 	 * If no res info in current request, then we pick previous
 	 * resolution info as current resolution info.
@@ -855,10 +886,49 @@ static int32_t cam_sensor_pkt_parse(struct cam_sensor_ctrl_t *s_ctrl,
 	}
 
 end:
+	if (i2c_reg_settings == &delay_config) {
+		delete_request(&delay_config);
+		pr_info_ratelimited("P1 camera delay config slot=%u buffers=%u rc=%d\n",
+			s_ctrl->soc_info.index, csl_packet->num_cmd_buf, rc);
+	}
 	cam_common_mem_free(csl_packet);
 put_ref:
 	cam_mem_put_cpu_buf(config.packet_handle);
 	return rc;
+}
+
+/* S5KHPE uses WAIT 4 when changing modes. Wait for the 16-bit CCI
+ * value to differ. Bus errors and a sensor that never changes are failures.
+ */
+static int cam_nezha_poll_not_equal(struct camera_io_master *io,
+	const struct cam_sensor_i2c_reg_setting *cfg)
+{
+	const struct cam_sensor_i2c_reg_array *reg = cfg->reg_setting;
+	uint32_t i, data;
+	int rc;
+
+	if (!IS_ENABLED(CONFIG_TARGET_PRODUCT_NEZHA) || !io ||
+	    io->master_type != CCI_MASTER || !io->cci_client ||
+	    cfg->size != 1 || !reg || !reg->delay ||
+	    reg->delay > CAM_NEZHA_MAX_POLL_MS)
+		return -EINVAL;
+
+	for (i = 0; i < reg->delay; ++i) {
+		if (i)
+			usleep_range(1000, 1010);
+		rc = camera_io_dev_read(io, reg->reg_addr, &data,
+			cfg->addr_type, cfg->data_type, false);
+		if (rc)
+			return rc < 0 ? rc : -EIO;
+		if ((uint16_t)data != (uint16_t)reg->reg_data) {
+			pr_info_ratelimited("P1 wait 4 sensor=%s reg=%#x reads=%u ready\n",
+				io->sensor_name, reg->reg_addr, i + 1);
+			return 0;
+		}
+	}
+	CAM_ERR(CAM_SENSOR, "P1 wait 4 sensor=%s reg=%#x timeout",
+		io->sensor_name, reg->reg_addr);
+	return -ETIMEDOUT;
 }
 
 static int32_t cam_sensor_i2c_modes_util(
@@ -899,6 +969,9 @@ static int32_t cam_sensor_i2c_modes_util(
 				rc);
 			return rc;
 		}
+	} else if (i2c_list->op_code == CAM_SENSOR_I2C_POLL_NOT_EQUAL) {
+		return cam_nezha_poll_not_equal(io_master_info,
+			&i2c_list->i2c_settings);
 	} else if (i2c_list->op_code == CAM_SENSOR_I2C_POLL) {
 		size = i2c_list->i2c_settings.size;
 		for (i = 0; i < size; i++) {
@@ -919,6 +992,38 @@ static int32_t cam_sensor_i2c_modes_util(
 	}
 
 	return rc;
+}
+
+/* Called under cam_sensor_mutex after parsing the whole packet. */
+static int cam_nezha_apply_delay_config(struct cam_sensor_ctrl_t *s_ctrl,
+	struct i2c_settings_array *settings)
+{
+	struct i2c_settings_list *entry;
+	int rc;
+
+	list_for_each_entry(entry, &settings->list_head, list) {
+		switch (entry->op_code) {
+		case CAM_SENSOR_I2C_WRITE_RANDOM:
+		case CAM_SENSOR_I2C_WRITE_SEQ:
+		case CAM_SENSOR_I2C_WRITE_BURST:
+		case CAM_SENSOR_I2C_POLL:
+		case CAM_SENSOR_I2C_POLL_NOT_EQUAL:
+			break;
+		default:
+			return -EINVAL;
+		}
+	}
+
+	if (s_ctrl->hw_no_ops)
+		return 0;
+	list_for_each_entry(entry, &settings->list_head, list) {
+		rc = cam_sensor_i2c_modes_util(&s_ctrl->io_master_info, entry);
+		if (rc < 0)
+			return rc;
+		if (entry->op_code == CAM_SENSOR_I2C_POLL && rc == 1)
+			return -ETIMEDOUT;
+	}
+	return 0;
 }
 
 int32_t cam_sensor_update_i2c_info(struct cam_cmd_i2c_info *i2c_info,
@@ -1705,12 +1810,18 @@ int32_t cam_sensor_driver_cmd(struct cam_sensor_ctrl_t *s_ctrl,
 	}
 		break;
 	case CAM_QUERY_CAP: {
-		struct  cam_sensor_query_cap sensor_cap;
+		struct cam_sensor_query_cap_nezha sensor_cap = { 0 };
+		size_t cap_size = sizeof(sensor_cap.base);
 
 		CAM_DBG(CAM_SENSOR, "%s Sensor Queried", s_ctrl->sensor_name);
-		cam_sensor_query_cap(s_ctrl, &sensor_cap);
+		cam_sensor_query_cap(s_ctrl, &sensor_cap.base);
+		if (IS_ENABLED(CONFIG_TARGET_PRODUCT_NEZHA)) {
+			sensor_cap.zoom_slot_id =
+				s_ctrl->sensordata->subdev_id[SUB_MODULE_ZOOM];
+			cap_size = sizeof(sensor_cap);
+		}
 		if (copy_to_user(u64_to_user_ptr(cmd->handle),
-			&sensor_cap, sizeof(struct  cam_sensor_query_cap))) {
+			&sensor_cap, cap_size)) {
 			CAM_ERR(CAM_SENSOR, "Failed Copy to User");
 			rc = -EFAULT;
 			goto release_mutex;
@@ -2054,6 +2165,7 @@ int cam_sensor_power_up(struct cam_sensor_ctrl_t *s_ctrl)
 
 	if (s_ctrl->hw_no_ops)
 		return rc;
+	CAM_NEZHA_CCI_POWER_GUARD(&s_ctrl->io_master_info);
 
 	power_info = &s_ctrl->sensordata->power_info;
 	slave_info = &(s_ctrl->sensordata->slave_info);
@@ -2137,6 +2249,7 @@ int cam_sensor_power_down(struct cam_sensor_ctrl_t *s_ctrl)
 
 	if (s_ctrl->hw_no_ops)
 		return rc;
+	CAM_NEZHA_CCI_POWER_GUARD(&s_ctrl->io_master_info);
 
 	/*
 	 * Even if any section of powerdown fails, we still need to move on

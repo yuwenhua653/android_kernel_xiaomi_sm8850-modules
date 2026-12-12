@@ -13,7 +13,11 @@
 
 #define CAM_SENSOR_PROBE_CMD      (CAM_COMMON_OPCODE_MAX + 1)
 #define CAM_FLASH_MAX_LED_TRIGGERS 2
+#if defined(CONFIG_TARGET_PRODUCT_NEZHA) && CONFIG_TARGET_PRODUCT_NEZHA
+#define MAX_OIS_NAME_SIZE 64
+#else
 #define MAX_OIS_NAME_SIZE 32
+#endif
 #define MAX_OIS_FW_COUNT  2
 #define CAM_CSIPHY_SECURE_MODE_ENABLED 1
 #define CAM_SENSOR_NAME_MAX_SIZE 32
@@ -82,6 +86,9 @@ enum cam_actuator_packet_opcodes {
 	CAM_ACTUATOR_PACKET_MANUAL_MOVE_LENS,
 	CAM_ACTUATOR_PACKET_OPCODE_READ,
 	CAM_ACTUATOR_PACKET_OPCODE_PARK_LENS,
+	/* OEM opcodes are explicit so the generic ABI is unchanged. */
+	CAM_ACTUATOR_PACKET_OPCODE_MIPARK_LENS = 5,
+	CAM_ACTUATOR_PACKET_OPCODE_SET_VOLTAGE = 6,
 	CAM_ACTUATOR_PACKET_NOP_OPCODE = 127
 };
 
@@ -94,7 +101,8 @@ enum cam_ois_packet_opcodes {
 	CAM_OIS_PACKET_OPCODE_INIT,
 	CAM_OIS_PACKET_OPCODE_OIS_CONTROL,
 	CAM_OIS_PACKET_OPCODE_READ,
-	CAM_OIS_PACKET_OPCODE_WRITE_TIME
+	CAM_OIS_PACKET_OPCODE_WRITE_TIME,
+	CAM_OIS_PACKET_OPCODE_OIS_PARKLENS = 4
 };
 
 enum camera_sensor_i2c_op_code {
@@ -464,6 +472,16 @@ struct cam_ois_opcode {
 	__u32 coeff;
 	__u32 pheripheral;
 	__u32 memory;
+#if defined(CONFIG_TARGET_PRODUCT_NEZHA) && CONFIG_TARGET_PRODUCT_NEZHA
+	/* MiCode songyuan-w-oss 798f548761f3: packed OEM slave-info ABI. */
+	__u32 afcoeff;
+	__u32 fw_version_addr;
+	__u8 fw_addr_type;
+	__u8 is_addr_increase;
+	__u8 customized_ois_flag;
+	__u8 fw_mem_store;
+	__u8 is_ois_fw_update;
+#endif
 } __attribute__((packed));
 
 /**
@@ -1328,6 +1346,15 @@ struct cam_flash_query_curr {
 	__u16    reserved1;
 } __attribute__ ((packed));
 
+/* Songyuan / OS4 Nezha ABI. Keep the generic 12-byte ABI unchanged. */
+struct cam_flash_query_curr_nezha {
+	__u16 reserved;
+	__u8 opcode;
+	__u8 cmd_type;
+	__u32 query_current_ma;
+} __attribute__((packed));
+
+
 /**
  * struct cam_flash_query_cap  :  capabilities info for flash
  *
@@ -1369,5 +1396,51 @@ struct cam_flash_query_cap_info_v2 {
 	__u32    param_mask;
 	__u32    params[3];
 } __attribute__ ((packed));
+
+
+#define MAX_ZOOM_NAME_SIZE 64
+
+enum cam_zoom_packet_opcodes {
+	CAM_ZOOM_PACKET_OPCODE_INIT,
+	CAM_ZOOM_PACKET_AUTO_MOVE_LENS,
+	CAM_ZOOM_PACKET_MANUAL_MOVE_LENS,
+	CAM_ZOOM_PACKET_OPCODE_READ,
+	CAM_ZOOM_PACKET_OPCODE_PROBE = 5,
+	CAM_ZOOM_PACKET_NOP_OPCODE = 127,
+};
+
+struct cam_zoom_query_cap {
+	__u32            slot_info;
+	__u32            reserved;
+} __attribute__((packed));
+
+struct cam_cmd_zoom_info {
+	__u32    slave_addr;
+	__u8     i2c_freq_mode;
+	__u8     cmd_type;
+	__u16    reserved;
+	__u32    zoom_3polefw_version;
+	__u32    zoom_5polefw_version;
+	__u32    zoom_5poleP2fw_version;
+	__u32	 zoom_5poleP2Recalfw_version;
+	__u32    zoom_hw_version;
+	char     zoom_name[MAX_ZOOM_NAME_SIZE];
+	__u8     noupdate_fw_flash;
+} __attribute__((packed));
+
+/* OS4 Nezha sensor capability ABI; the generic ABI remains 40 bytes. */
+struct cam_sensor_query_cap_nezha {
+	struct cam_sensor_query_cap base;
+	__u32 zoom_slot_id;
+} __attribute__((packed));
+
+/* MiCode songyuan-w-oss 798f548761f3: actuator voltage command, type 19. */
+#define CAMERA_SENSOR_POWER_CMD_TYPE_SET_VOLTAGE 19
+struct cam_cmd_set_power_voltage {
+	__u32 voltage;
+	__u8 pin_type;
+	__u8 cmd_type;
+	__u16 delay_ms;
+} __attribute__((packed));
 
 #endif

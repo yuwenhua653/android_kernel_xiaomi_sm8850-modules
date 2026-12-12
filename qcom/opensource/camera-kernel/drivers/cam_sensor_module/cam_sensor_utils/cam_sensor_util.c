@@ -12,6 +12,36 @@
 #include "cam_mem_mgr.h"
 #include "cam_res_mgr_api.h"
 #include "cam_mem_mgr_api.h"
+#if defined(CONFIG_TARGET_PRODUCT_NEZHA) && CONFIG_TARGET_PRODUCT_NEZHA
+/* Dimensions match Nezha's upstream camera power synchronisation table. */
+static struct mutex nezha_cci_power[4][3];
+static DEFINE_MUTEX(nezha_unknown_cci_power);
+
+void cam_nezha_init_cci_power_locks(void)
+{
+	unsigned int device, master;
+
+	for (device = 0; device < ARRAY_SIZE(nezha_cci_power); device++)
+		for (master = 0; master < ARRAY_SIZE(nezha_cci_power[0]); master++)
+			mutex_init(&nezha_cci_power[device][master]);
+}
+
+struct mutex *cam_nezha_lock_cci_power(struct camera_io_master *io)
+{
+	struct mutex *lock = &nezha_unknown_cci_power;
+	unsigned int device, master;
+
+	if (io->master_type != CCI_MASTER || !io->cci_client)
+		return NULL;
+	device = io->cci_client->cci_device;
+	master = io->cci_client->cci_i2c_master;
+	if (device < ARRAY_SIZE(nezha_cci_power) && master < ARRAY_SIZE(nezha_cci_power[0]))
+		lock = &nezha_cci_power[device][master];
+	mutex_lock(lock);
+	return lock;
+}
+#endif
+
 #define CAM_SENSOR_PINCTRL_STATE_SLEEP "cam_suspend"
 #define CAM_SENSOR_PINCTRL_STATE_DEFAULT "cam_default"
 
@@ -230,6 +260,45 @@ int32_t cam_sensor_handle_delay(
 	}
 
 	return rc;
+}
+
+static int cam_nezha_parse_wait(struct camera_io_master *io,
+	uint32_t **cmd, size_t remaining, struct i2c_settings_array *settings,
+	uint32_t *used, uint32_t *offset, struct list_head **list)
+{
+	struct cam_cmd_conditional_wait wait;
+	struct i2c_settings_list *entry;
+
+	/* Only a probed V2 sensor owns a sensor_name on this shared bus. */
+	if (!IS_ENABLED(CONFIG_TARGET_PRODUCT_NEZHA) || !io ||
+	    io->master_type != CCI_MASTER || !io->sensor_name[0] ||
+	    remaining < sizeof(wait))
+		return -EINVAL;
+
+	memcpy(&wait, *cmd, sizeof(wait));
+	if (wait.op_code != CAM_NEZHA_WAIT_NOT_EQUAL ||
+	    wait.cmd_type != CAMERA_SENSOR_CMD_TYPE_WAIT ||
+	    !wait.addr_type || wait.addr_type >= CAMERA_SENSOR_I2C_TYPE_MAX ||
+	    !wait.data_type || wait.data_type >= CAMERA_SENSOR_I2C_TYPE_MAX ||
+	    !wait.timeout || wait.timeout > CAM_NEZHA_MAX_POLL_MS)
+		return -EINVAL;
+
+	entry = cam_sensor_get_i2c_ptr(settings, 1);
+	if (!entry)
+		return -ENOMEM;
+
+	entry->op_code = CAM_SENSOR_I2C_POLL_NOT_EQUAL;
+	entry->i2c_settings.addr_type = wait.addr_type;
+	entry->i2c_settings.data_type = wait.data_type;
+	entry->i2c_settings.reg_setting->reg_addr = wait.reg_addr;
+	entry->i2c_settings.reg_setting->reg_data = wait.reg_data;
+	entry->i2c_settings.reg_setting->delay = wait.timeout;
+	/* Like 407's equality wait, this command does not import data_mask. */
+	*cmd += sizeof(wait) / sizeof(**cmd);
+	*used += sizeof(wait);
+	*offset = 1;
+	*list = &entry->list;
+	return 0;
 }
 
 int32_t cam_sensor_handle_poll(
@@ -760,6 +829,17 @@ int cam_sensor_i2c_command_parser(
 				break;
 			}
 			case CAMERA_SENSOR_CMD_TYPE_WAIT: {
+				if (generic_op_code == CAM_NEZHA_WAIT_NOT_EQUAL &&
+				    IS_ENABLED(CONFIG_TARGET_PRODUCT_NEZHA)) {
+					rc = cam_nezha_parse_wait(io_master, &cmd_buf,
+						cmd_desc[i].length - byte_cnt,
+						i2c_reg_settings, &byte_cnt, &j, &list);
+					if (rc < 0) {
+						CAM_ERR(CAM_SENSOR_UTIL, "P1 wait 4 parse: %d", rc);
+						goto end;
+					}
+					break;
+				}
 				if ((((generic_op_code == CAMERA_SENSOR_WAIT_OP_HW_UCND) ||
 					(generic_op_code == CAMERA_SENSOR_WAIT_OP_SW_UCND)) &&
 					((remain_len - byte_cnt) <
@@ -1001,89 +1081,161 @@ int cam_sensor_util_i2c_apply_setting(
 	return rc;
 }
 
-int32_t cam_sensor_i2c_read_data(
-	struct i2c_settings_array *i2c_settings,
-	struct camera_io_master *io_master_info)
+/*
+ * Each parsed read maps io_cfg[0]. All reads in this packet share the same
+ * output plane. Keep one mapping through ioctl completion, including across
+ * any writes and polls, and balance every additional mapping immediately.
+ */
+int cam_sensor_parse_lens_read(struct camera_io_master *io,
+	struct i2c_settings_array *settings, struct cam_cmd_buf_desc *desc,
+	struct cam_buf_io_cfg *out, struct list_head *pending)
 {
-	int32_t                   rc = 0;
-	struct i2c_settings_list  *i2c_list = NULL;
-	uint32_t                  cnt = 0;
-	uint8_t                   *read_buff = NULL;
-	uint32_t                  buff_length = 0;
-	uint32_t                  read_length = 0;
+	struct i2c_settings_list *entry;
+	bool pinned = false;
+	int rc;
 
-	list_for_each_entry(i2c_list,
-		&(i2c_settings->list_head), list) {
-		read_buff = i2c_list->i2c_settings.read_buff;
-		buff_length = i2c_list->i2c_settings.read_buff_len;
-		if ((read_buff == NULL) || (buff_length == 0)) {
-			CAM_ERR(CAM_SENSOR_UTIL,
-				"Invalid input buffer, buffer: %pK, length: %d",
-				read_buff, buff_length);
-			return -EINVAL;
+	rc = cam_sensor_i2c_command_parser(io, settings, desc, 1, out);
+	list_for_each_entry(entry, &settings->list_head, list) {
+		if (!entry->i2c_settings.read_buff)
+			continue;
+		if (!rc && !pinned) {
+			rc = cam_sensor_util_add_read_buf_to_list(pending,
+				out->mem_handle[0]);
+			if (!rc) {
+				pinned = true;
+				continue;
+			}
 		}
+		cam_mem_put_cpu_buf(out->mem_handle[0]);
+	}
+	if (rc)
+		delete_request(settings);
+	return rc;
+}
 
-		if (i2c_list->op_code == CAM_SENSOR_I2C_READ_RANDOM) {
-			read_length = i2c_list->i2c_settings.data_type *
-				i2c_list->i2c_settings.size;
-			if ((read_length > buff_length) ||
-				(read_length < i2c_list->i2c_settings.size)) {
-				CAM_ERR(CAM_SENSOR_UTIL,
-				"Invalid size, readLen:%d, bufLen:%d, size: %d",
-				read_length, buff_length,
-				i2c_list->i2c_settings.size);
-				return -EINVAL;
-			}
-			for (cnt = 0; cnt < (i2c_list->i2c_settings.size);
-				cnt++) {
-				struct cam_sensor_i2c_reg_array *reg_setting =
-				&(i2c_list->i2c_settings.reg_setting[cnt]);
-				rc = camera_io_dev_read(io_master_info,
-					reg_setting->reg_addr,
-					&reg_setting->reg_data,
-					i2c_list->i2c_settings.addr_type,
-					i2c_list->i2c_settings.data_type,
-					false);
-				if (rc < 0) {
-					CAM_ERR(CAM_SENSOR_UTIL,
-					"Failed: random read I2C settings: %d",
-					rc);
-					return rc;
-				}
-				if (i2c_list->i2c_settings.data_type <
-					CAMERA_SENSOR_I2C_TYPE_MAX) {
-					memcpy(read_buff,
-					&reg_setting->reg_data,
-					i2c_list->i2c_settings.data_type);
-					read_buff +=
-					i2c_list->i2c_settings.data_type;
-				}
-			}
-		} else if (i2c_list->op_code == CAM_SENSOR_I2C_READ_SEQ) {
-			read_length = i2c_list->i2c_settings.size;
-			if (read_length > buff_length) {
-				CAM_ERR(CAM_SENSOR_UTIL,
-				"Invalid buffer size, readLen: %d, bufLen: %d",
-				read_length, buff_length);
-				return -EINVAL;
-			}
-			rc = camera_io_dev_read_seq(
-				io_master_info,
-				i2c_list->i2c_settings.reg_setting[0].reg_addr,
-				read_buff,
-				i2c_list->i2c_settings.addr_type,
-				i2c_list->i2c_settings.data_type,
-				i2c_list->i2c_settings.size);
-			if (rc < 0) {
-				CAM_ERR(CAM_SENSOR_UTIL,
-					"failed: seq read I2C settings: %d",
-					rc);
+static int cam_sensor_read_size(const struct i2c_settings_list *entry,
+	size_t offset, size_t *bytes)
+{
+	const struct cam_sensor_i2c_reg_setting *s = &entry->i2c_settings;
+	size_t size = s->size;
+
+	if (!s->read_buff || !s->read_buff_len || !s->reg_setting ||
+	    offset > s->read_buff_len)
+		return -EINVAL;
+
+	if (entry->op_code == CAM_SENSOR_I2C_READ_RANDOM) {
+		if (s->data_type < CAMERA_SENSOR_I2C_TYPE_BYTE ||
+		    s->data_type >= CAMERA_SENSOR_I2C_TYPE_MAX ||
+		    check_mul_overflow(size, (size_t)s->data_type, &size))
+			return -EINVAL;
+	}
+	if (size > s->read_buff_len - offset)
+		return -EINVAL;
+	*bytes = size;
+	return 0;
+}
+
+static int cam_sensor_read_one(struct camera_io_master *io,
+	struct i2c_settings_list *entry, size_t *offset)
+{
+	struct cam_sensor_i2c_reg_setting *s = &entry->i2c_settings;
+	struct cam_sensor_i2c_reg_array *reg = s->reg_setting;
+	u8 *dst;
+	size_t bytes;
+	u32 i;
+	int rc;
+
+	rc = cam_sensor_read_size(entry, *offset, &bytes);
+	if (rc)
+		return rc;
+	dst = s->read_buff + *offset;
+	if (entry->op_code == CAM_SENSOR_I2C_READ_SEQ) {
+		rc = camera_io_dev_read_seq(io, reg[0].reg_addr, dst,
+			s->addr_type, s->data_type, s->size);
+		if (rc < 0)
+			return rc;
+	} else {
+		for (i = 0; i < s->size; i++) {
+			rc = camera_io_dev_read(io, reg[i].reg_addr,
+				&reg[i].reg_data, s->addr_type, s->data_type, false);
+			if (rc < 0)
 				return rc;
-			}
+			memcpy(dst, &reg[i].reg_data, s->data_type);
+			dst += s->data_type;
+		}
+	}
+	*offset += bytes;
+	return 0;
+}
+
+int32_t cam_sensor_i2c_read_data(struct i2c_settings_array *settings,
+	struct camera_io_master *io)
+{
+	struct i2c_settings_list *entry;
+	int rc;
+
+	list_for_each_entry(entry, &settings->list_head, list) {
+		size_t offset = 0;
+
+		if (!entry->i2c_settings.read_buff || !entry->i2c_settings.read_buff_len)
+			return -EINVAL;
+		if (entry->op_code != CAM_SENSOR_I2C_READ_RANDOM &&
+		    entry->op_code != CAM_SENSOR_I2C_READ_SEQ)
+			continue;
+		rc = cam_sensor_read_one(io, entry, &offset);
+		if (rc)
+			return rc;
+	}
+	return 0;
+}
+
+/* The 407 actuator and OIS READ opcodes accept ordered CCI transactions. */
+int cam_sensor_i2c_read_lens_data(struct i2c_settings_array *settings,
+	struct camera_io_master *io)
+{
+	struct i2c_settings_list *entry;
+	size_t used = 0, bytes;
+	int rc;
+
+	if (!IS_ENABLED(CONFIG_TARGET_PRODUCT_NEZHA))
+		return cam_sensor_i2c_read_data(settings, io);
+
+	/* Check the whole reply before a selector write can move the device. */
+	list_for_each_entry(entry, &settings->list_head, list) {
+		switch (entry->op_code) {
+		case CAM_SENSOR_I2C_READ_RANDOM:
+		case CAM_SENSOR_I2C_READ_SEQ:
+			rc = cam_sensor_read_size(entry, used, &bytes);
+			if (rc)
+				return rc;
+			used += bytes;
+			break;
+		case CAM_SENSOR_I2C_WRITE_RANDOM:
+		case CAM_SENSOR_I2C_POLL:
+			if (!entry->i2c_settings.reg_setting)
+				return -EINVAL;
+			break;
+		default:
+			return -EOPNOTSUPP;
 		}
 	}
 
-	return rc;
+	used = 0;
+	list_for_each_entry(entry, &settings->list_head, list) {
+		if (entry->op_code == CAM_SENSOR_I2C_WRITE_RANDOM ||
+		    entry->op_code == CAM_SENSOR_I2C_POLL) {
+			rc = cam_sensor_util_i2c_apply_setting(io, entry);
+			/* A completed poll with a differing value is advisory on 407. */
+			if (entry->op_code == CAM_SENSOR_I2C_POLL &&
+			    rc == I2C_COMPARE_MISMATCH)
+				continue;
+		} else {
+			rc = cam_sensor_read_one(io, entry, &used);
+		}
+		if (rc)
+			return rc < 0 ? rc : -EIO;
+	}
+	return 0;
 }
 
 int32_t msm_camera_fill_vreg_params(
@@ -2198,6 +2350,18 @@ static int cam_config_mclk_reg(struct cam_sensor_power_ctrl_t *ctrl,
 	return rc;
 }
 
+/*
+ * P1 tele sensor, EEPROM, focus and zoom share L3N and L5N. At enable
+ * time the 407 power sequence specifies a floor on these supplies.
+ * An exact vote from the sensor would lock out the motor's higher vote.
+ * Explicit actuator voltage commands still use their exact set point.
+ */
+static bool cam_nezha_shared_tele_rail(int slot, const char *name)
+{
+	return IS_ENABLED(CONFIG_TARGET_PRODUCT_NEZHA) && slot == 3 && name &&
+		(!strcmp(name, "cam_v_custom1") || !strcmp(name, "cam_vaf"));
+}
+
 int cam_sensor_core_power_up(struct cam_sensor_power_ctrl_t *ctrl,
 		struct cam_hw_soc_info *soc_info, struct completion *i3c_probe_status)
 {
@@ -2408,7 +2572,10 @@ int cam_sensor_core_power_up(struct cam_sensor_power_ctrl_t *ctrl,
 
 				if (power_setting->valid_config) {
 					seq_min_volt = power_setting->config_val;
-					seq_max_volt = power_setting->config_val;
+					seq_max_volt = seq_min_volt;
+					if (cam_nezha_shared_tele_rail(soc_info->index,
+						soc_info->rgltr_name[vreg_idx]))
+						seq_max_volt = soc_info->rgltr_max_volt[vreg_idx];
 				} else {
 					seq_min_volt = soc_info->rgltr_min_volt[vreg_idx];
 					seq_max_volt = soc_info->rgltr_max_volt[vreg_idx];
@@ -2423,10 +2590,17 @@ int cam_sensor_core_power_up(struct cam_sensor_power_ctrl_t *ctrl,
 					soc_info->rgltr_delay[vreg_idx]);
 				if (rc) {
 					CAM_ERR(CAM_SENSOR_UTIL,
-						"Reg Enable failed for %s",
-						soc_info->rgltr_name[vreg_idx]);
+						"slot:%u %s enable min:%u max:%u rc:%d",
+						soc_info->index, soc_info->rgltr_name[vreg_idx],
+						seq_min_volt, seq_max_volt, rc);
 					goto power_up_failed;
 				}
+				if (cam_nezha_shared_tele_rail(soc_info->index,
+					soc_info->rgltr_name[vreg_idx]))
+					CAM_INFO(CAM_SENSOR_UTIL,
+						"P1 tele %s enable min:%u max:%u",
+						soc_info->rgltr_name[vreg_idx],
+						seq_min_volt, seq_max_volt);
 				power_setting->data[0] =
 						soc_info->rgltr[vreg_idx];
 			} else {
@@ -2863,7 +3037,7 @@ int cam_sensor_util_parse_and_request_resources(struct camera_io_master *io_mast
 		soc_info->clk[i] = devm_clk_get(soc_info->dev,
 			soc_info->clk_name[i]);
 		if (IS_ERR_OR_NULL(soc_info->clk[i])) {
-			rc = PTR_ERR(soc_info->rgltr[i]);
+			rc = PTR_ERR(soc_info->clk[i]);
 			rc = rc ? rc : -EINVAL;
 			CAM_ERR(CAM_SENSOR_UTIL, "get failed for %s",
 				soc_info->clk_name[i]);

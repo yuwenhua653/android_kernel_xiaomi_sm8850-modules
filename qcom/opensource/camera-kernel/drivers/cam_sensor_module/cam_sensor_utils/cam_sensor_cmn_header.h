@@ -32,6 +32,7 @@
 
 #define CAM_SENSOR_NAME    "cam-sensor"
 #define CAM_ACTUATOR_NAME  "cam-actuator"
+#define CAM_ZOOM_NAME      "cam-zoom"
 #define CAM_CSIPHY_NAME    "cam-csiphy"
 #define CAM_FLASH_NAME     "cam-flash"
 #define CAM_EEPROM_NAME    "cam-eeprom"
@@ -48,6 +49,7 @@ enum camera_flash_opcode {
 	CAMERA_SENSOR_FLASH_OP_FIRELOW,
 	CAMERA_SENSOR_FLASH_OP_FIREHIGH,
 	CAMERA_SENSOR_FLASH_OP_FIREDURATION,
+	CAMERA_SENSOR_FLASH_OP_LOW_FIREDURATION,
 	CAMERA_SENSOR_FLASH_OP_MAX,
 };
 
@@ -96,6 +98,7 @@ enum sensor_sub_module {
 	SUB_MODULE_CSIPHY,
 	SUB_MODULE_OIS,
 	SUB_MODULE_EXT,
+	SUB_MODULE_ZOOM,
 	SUB_MODULE_MAX,
 };
 
@@ -169,8 +172,13 @@ enum cam_sensor_i2c_cmd_type {
 	CAM_SENSOR_I2C_WRITE_SEQ,
 	CAM_SENSOR_I2C_READ_RANDOM,
 	CAM_SENSOR_I2C_READ_SEQ,
-	CAM_SENSOR_I2C_POLL
+	CAM_SENSOR_I2C_POLL,
+	CAM_SENSOR_I2C_POLL_NOT_EQUAL,
 };
+
+/* Xiaomi 407 sensor WAIT subtype and maximum number of 1 ms CCI polls. */
+#define CAM_NEZHA_WAIT_NOT_EQUAL 4
+#define CAM_NEZHA_MAX_POLL_MS 200
 
 struct common_header {
 	uint32_t    first_word;

@@ -1527,17 +1527,18 @@ static struct fastrpc_pool_ctx *fastrpc_session_alloc(
 		isess = &cctx->session[i];
 
 		/*
-		 * If the extended-map context bank supports SID sharing, then
-		 * allow client-apps requesting extended mapping to share that
-		 * context bank.
+		 * Sharing an extended-map SID is a property of this candidate.
+		 * A shared bank can precede the root and user banks in DT order.
+		 * Do not carry its sharing mode over to other banks.
 		 */
-		if (isess->pd_type == EXT_MAP_PD_TYPE && isess->sharedcb)
-			sharedcb = true;
+		if (isess->sharedcb != sharedcb &&
+		    !(pd_type == EXT_MAP_PD_TYPE &&
+		      isess->pd_type == EXT_MAP_PD_TYPE && isess->sharedcb))
+			continue;
 
 		if ((isess->usecount == 0 || isess->smmucount > 1) &&
 			isess->smmucb[DEFAULT_SMMU_IDX].valid &&
 			isess->secure == secure &&
-			isess->sharedcb == sharedcb &&
 			(pd_type == DEFAULT_UNUSED || isess->pd_type == pd_type || secure)) {
 			session = isess;
 			/*

@@ -16,6 +16,38 @@
 
 #define MAX_READ_SIZE  0x7FFFF
 
+/*
+ * Cold S5KHPE enumeration can finish the initial poll before the first
+ * frame. Keep the expected value and allow up to 40 additional reads.
+ * Stop on the first bus error. Other maps retain the original result.
+ */
+static int cam_nezha_tele_poll_retry(struct cam_eeprom_ctrl_t *e_ctrl,
+	const struct cam_eeprom_memory_map_t *map, int rc)
+{
+	u32 data;
+	int i;
+
+	if (!IS_ENABLED(CONFIG_TARGET_PRODUCT_NEZHA) || rc != 1 ||
+	    e_ctrl->io_master_info.master_type != CCI_MASTER ||
+	    e_ctrl->soc_info.index != 3 || map->poll.addr != 0x5 ||
+	    map->poll.data != 1)
+		return rc;
+
+	for (i = 0; i < 40; i++) {
+		usleep_range(1000, 1200);
+		rc = camera_io_dev_read(&e_ctrl->io_master_info, map->poll.addr,
+			&data, map->poll.addr_type, map->poll.data_type, false);
+		if (rc)
+			return rc;
+		if (data == map->poll.data) {
+			CAM_INFO(CAM_EEPROM, "P1 tele ready after %d extra reads",
+				i + 1);
+			return 0;
+		}
+	}
+	return 1; /* CCI compare mismatch */
+}
+
 /**
  * cam_eeprom_read_memory() - read map data into buffer
  * @e_ctrl:     eeprom control struct
@@ -34,6 +66,8 @@ static int cam_eeprom_read_memory(struct cam_eeprom_ctrl_t *e_ctrl,
 	struct cam_eeprom_memory_map_t    *emap = block->map;
 	struct cam_eeprom_soc_private     *eb_info = NULL;
 	uint8_t                           *memptr = block->mapdata;
+	bool                               nezha_tele;
+	unsigned int                       sw_waits = 0;
 
 	if (!e_ctrl) {
 		CAM_ERR(CAM_EEPROM, "e_ctrl is NULL");
@@ -41,6 +75,8 @@ static int cam_eeprom_read_memory(struct cam_eeprom_ctrl_t *e_ctrl,
 	}
 
 	eb_info = (struct cam_eeprom_soc_private *)e_ctrl->soc_info.soc_private;
+	nezha_tele = IS_ENABLED(CONFIG_TARGET_PRODUCT_NEZHA) &&
+		e_ctrl->soc_info.index == 3;
 
 	for (j = 0; j < block->num_map; j++) {
 		CAM_DBG(CAM_EEPROM, "slave-addr = 0x%X", emap[j].saddr);
@@ -63,9 +99,16 @@ static int cam_eeprom_read_memory(struct cam_eeprom_ctrl_t *e_ctrl,
 			i2c_reg_array.reg_addr = emap[j].page.addr;
 			i2c_reg_array.reg_data = emap[j].page.data;
 			i2c_reg_array.delay = emap[j].page.delay;
+			if (nezha_tele && emap[j].page_sw_delay && emap[j].page.delay) {
+				/* 407 uses a millisecond wait after the bus transfer. */
+				i2c_reg_settings.delay = emap[j].page.delay;
+				i2c_reg_array.delay = 0;
+				sw_waits++;
+			}
 			i2c_reg_settings.reg_setting = &i2c_reg_array;
 			rc = camera_io_dev_write(&e_ctrl->io_master_info,
 				&i2c_reg_settings);
+			i2c_reg_settings.delay = 0;
 			if (rc) {
 				CAM_ERR(CAM_EEPROM, "page write failed rc %d",
 					rc);
@@ -96,9 +139,10 @@ static int cam_eeprom_read_memory(struct cam_eeprom_ctrl_t *e_ctrl,
 				0, emap[j].poll.addr_type,
 				emap[j].poll.data_type,
 				emap[j].poll.delay);
+			rc = cam_nezha_tele_poll_retry(e_ctrl, &emap[j], rc);
 			if (rc) {
-				CAM_ERR(CAM_EEPROM, "poll failed rc %d",
-					rc);
+				CAM_ERR(CAM_EEPROM, "slot:%u map:%d reg:0x%x poll failed rc %d",
+					e_ctrl->soc_info.index, j, emap[j].poll.addr, rc);
 				return rc;
 			}
 		}
@@ -135,6 +179,9 @@ static int cam_eeprom_read_memory(struct cam_eeprom_ctrl_t *e_ctrl,
 			}
 		}
 	}
+	if (nezha_tele)
+		CAM_INFO(CAM_EEPROM, "P1 tele EEPROM read %u bytes, %u software waits",
+			block->num_data, sw_waits);
 	return rc;
 }
 
@@ -533,6 +580,8 @@ static int32_t cam_eeprom_parse_memory_map(
 			 */
 			map[*num_map - 1].mem.delay = i2c_uncond_wait->delay;
 			map[*num_map - 1].page.delay = i2c_uncond_wait->delay;
+			map[*num_map - 1].page_sw_delay =
+				generic_op_code == CAMERA_SENSOR_WAIT_OP_SW_UCND;
 			map[*num_map - 1].pageen.delay = i2c_uncond_wait->delay;
 		} else if (generic_op_code ==
 			CAMERA_SENSOR_WAIT_OP_COND) {

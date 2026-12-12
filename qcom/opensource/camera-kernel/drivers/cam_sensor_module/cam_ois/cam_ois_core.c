@@ -4,17 +4,18 @@
  * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
  */
 
-#include <linux/module.h>
-#include <linux/firmware.h>
-#include "cam_sensor_cmn_header.h"
 #include "cam_ois_core.h"
-#include "cam_ois_soc.h"
-#include "cam_sensor_util.h"
-#include "cam_debug_util.h"
-#include "cam_res_mgr_api.h"
 #include "cam_common_util.h"
-#include "cam_packet_util.h"
+#include "cam_debug_util.h"
 #include "cam_mem_mgr_api.h"
+#include "cam_ois_soc.h"
+#include "cam_packet_util.h"
+#include "cam_res_mgr_api.h"
+#include "cam_sensor_cmn_header.h"
+#include "cam_sensor_util.h"
+#include <linux/firmware.h>
+#include <linux/module.h>
+#include <linux/unaligned.h>
 
 #define CAM_OIS_FW_VERSION_CHECK_MASK 0x1
 
@@ -124,6 +125,10 @@ static int cam_ois_get_dev_handle(struct cam_ois_ctrl_t *o_ctrl,
 	CAM_DBG(CAM_OIS, "Device Handle: %d", ois_acq_dev.device_handle);
 	if (copy_to_user(u64_to_user_ptr(cmd->handle), &ois_acq_dev,
 		sizeof(struct cam_sensor_acquire_dev))) {
+		if (!cam_destroy_device_hdl(o_ctrl->bridge_intf.device_hdl)) {
+			o_ctrl->bridge_intf.device_hdl = -1;
+			o_ctrl->bridge_intf.session_hdl = -1;
+		}
 		CAM_ERR(CAM_OIS, "ACQUIRE_DEV: copy to user failed");
 		return -EFAULT;
 	}
@@ -137,6 +142,7 @@ static int cam_ois_power_up(struct cam_ois_ctrl_t *o_ctrl)
 	struct cam_ois_soc_private             *soc_private;
 	struct cam_sensor_power_ctrl_t         *power_info;
 	struct completion                      *i3c_probe_completion = NULL;
+	CAM_NEZHA_CCI_POWER_GUARD(&o_ctrl->io_master_info);
 
 	soc_private = (struct cam_ois_soc_private *)o_ctrl->soc_info.soc_private;
 	power_info = &soc_private->power_info;
@@ -213,6 +219,7 @@ static int cam_ois_power_down(struct cam_ois_ctrl_t *o_ctrl)
 	struct cam_hw_soc_info          *soc_info =
 		&o_ctrl->soc_info;
 	struct cam_ois_soc_private *soc_private;
+	CAM_NEZHA_CCI_POWER_GUARD(&o_ctrl->io_master_info);
 
 	if (!o_ctrl) {
 		CAM_ERR(CAM_OIS, "failed: o_ctrl %pK", o_ctrl);
@@ -310,112 +317,107 @@ static int cam_ois_update_time(struct i2c_settings_array *i2c_set,
 	return rc;
 }
 
-static int cam_ois_apply_settings(struct cam_ois_ctrl_t *o_ctrl,
-	struct i2c_settings_array *i2c_set)
+static int cam_ois_apply_one(struct cam_ois_ctrl_t *ctrl, struct i2c_settings_list *step)
 {
-	struct i2c_settings_list *i2c_list;
-	int32_t rc = 0;
-	uint32_t i, size;
+	struct cam_sensor_i2c_reg_setting *setting = &step->i2c_settings;
+	unsigned int i;
+	int ret;
 
-	if (o_ctrl == NULL || i2c_set == NULL) {
-		CAM_ERR(CAM_OIS, "Invalid Args");
-		return -EINVAL;
-	}
+	switch (step->op_code) {
+	case CAM_SENSOR_I2C_WRITE_RANDOM:
+		return camera_io_dev_write(&ctrl->io_master_info, setting);
+	case CAM_SENSOR_I2C_WRITE_SEQ:
+	case CAM_SENSOR_I2C_WRITE_BURST:
+		return camera_io_dev_write_continuous(&ctrl->io_master_info, setting, step->op_code);
+	case CAM_SENSOR_I2C_POLL:
+		for (i = 0; i < setting->size; i++) {
+			struct cam_sensor_i2c_reg_array *reg = &setting->reg_setting[i];
 
-	if (i2c_set->is_settings_valid != 1) {
-		CAM_ERR(CAM_OIS, " Invalid settings");
-		return -EINVAL;
-	}
-
-	list_for_each_entry(i2c_list,
-		&(i2c_set->list_head), list) {
-		if (i2c_list->op_code ==  CAM_SENSOR_I2C_WRITE_RANDOM) {
-			rc = camera_io_dev_write(&(o_ctrl->io_master_info),
-				&(i2c_list->i2c_settings));
-			if (rc < 0) {
-				CAM_ERR(CAM_OIS,
-					"Failed in Applying i2c wrt settings");
-				return rc;
-			}
-		} else if (i2c_list->op_code == CAM_SENSOR_I2C_WRITE_SEQ) {
-			rc = camera_io_dev_write_continuous(
-				&(o_ctrl->io_master_info),
-				&(i2c_list->i2c_settings),
-				CAM_SENSOR_I2C_WRITE_SEQ);
-			if (rc < 0) {
-				CAM_ERR(CAM_OIS,
-					"Failed to seq write I2C settings: %d",
-					rc);
-				return rc;
-			}
-		} else if (i2c_list->op_code == CAM_SENSOR_I2C_POLL) {
-			size = i2c_list->i2c_settings.size;
-			for (i = 0; i < size; i++) {
-				rc = camera_io_dev_poll(
-				&(o_ctrl->io_master_info),
-				i2c_list->i2c_settings.reg_setting[i].reg_addr,
-				i2c_list->i2c_settings.reg_setting[i].reg_data,
-				i2c_list->i2c_settings.reg_setting[i].data_mask,
-				i2c_list->i2c_settings.addr_type,
-				i2c_list->i2c_settings.data_type,
-				i2c_list->i2c_settings.reg_setting[i].delay);
-				if (rc < 0) {
-					CAM_ERR(CAM_OIS,
-						"i2c poll apply setting Fail");
-					return rc;
-				} else if (rc ==  I2C_COMPARE_MISMATCH) {
-					CAM_ERR(CAM_OIS, "i2c poll mismatch");
-					return rc;
-				}
-			}
+			ret = camera_io_dev_poll(&ctrl->io_master_info, reg->reg_addr, reg->reg_data,
+					reg->data_mask, setting->addr_type, setting->data_type, reg->delay);
+			if (ret < 0 || ret == I2C_COMPARE_MISMATCH)
+				return ret;
 		}
+		return 0;
+	default:
+		return -EOPNOTSUPP;
 	}
+}
 
-	return rc;
+static int cam_ois_apply_settings(struct cam_ois_ctrl_t *ctrl,
+				  struct i2c_settings_array *settings)
+{
+	struct i2c_settings_list *step;
+	int ret;
+
+	if (!ctrl || !settings || settings->is_settings_valid != 1)
+		return -EINVAL;
+	list_for_each_entry(step, &settings->list_head, list) {
+		/* This path historically skips non-write/poll and burst settings. */
+		if (step->op_code != CAM_SENSOR_I2C_WRITE_RANDOM &&
+		    step->op_code != CAM_SENSOR_I2C_WRITE_SEQ && step->op_code != CAM_SENSOR_I2C_POLL)
+			continue;
+		ret = cam_ois_apply_one(ctrl, step);
+		if (ret)
+			return ret;
+	}
+	return 0;
 }
 
 static int cam_ois_slaveInfo_pkt_parser(struct cam_ois_ctrl_t *o_ctrl,
-	uint32_t *cmd_buf, size_t len)
+					uint32_t *cmd_buf, size_t len)
 {
-	int32_t rc = 0;
-	struct cam_cmd_ois_info *ois_info;
+	struct cam_cmd_ois_info info = { 0 };
+	const struct cam_cmd_ois_info *ois_info = &info;
 
-	if (!o_ctrl || !cmd_buf || len < sizeof(struct cam_cmd_ois_info)) {
-		CAM_ERR(CAM_OIS, "Invalid Args");
+	if (!o_ctrl || !cmd_buf)
+		return -EINVAL;
+	if (len >= sizeof(info)) {
+		memcpy(&info, cmd_buf, sizeof(info));
+#if defined(CONFIG_TARGET_PRODUCT_NEZHA) && CONFIG_TARGET_PRODUCT_NEZHA
+	} else if (len == offsetof(struct cam_cmd_ois_info, opcode.is_ois_fw_update)) {
+		/* P1 CamX submits 25 dwords, omitting the persistent-update flag. */
+		memcpy(&info, cmd_buf, offsetof(struct cam_cmd_ois_info, opcode.is_ois_fw_update));
+		info.opcode.is_ois_fw_update = 0;
+		if (info.opcode.customized_ois_flag || info.opcode.fw_mem_store)
+			info.ois_fw_flag = 0;
+#endif
+	} else {
 		return -EINVAL;
 	}
-
-	ois_info = (struct cam_cmd_ois_info *)cmd_buf;
+	if (!memchr(info.ois_name, '\0', sizeof(info.ois_name)))
+		return -EINVAL;
+	if (o_ctrl->io_master_info.master_type == CCI_MASTER) {
+		if (!o_ctrl->io_master_info.cci_client)
+			return -EINVAL;
+	} else if (o_ctrl->io_master_info.master_type == I2C_MASTER) {
+		if (!o_ctrl->io_master_info.qup_client ||
+		    !o_ctrl->io_master_info.qup_client->i2c_client)
+			return -EINVAL;
+	} else
+		return -EINVAL;
+#if defined(CONFIG_TARGET_PRODUCT_NEZHA) && CONFIG_TARGET_PRODUCT_NEZHA
+	if (ois_info->opcode.customized_ois_flag > 1 ||
+	    ois_info->opcode.fw_mem_store > 1 ||
+	    ois_info->opcode.is_ois_fw_update > 1)
+		return -EINVAL;
+#endif
 	if (o_ctrl->io_master_info.master_type == CCI_MASTER) {
 		o_ctrl->io_master_info.cci_client->i2c_freq_mode =
 			ois_info->i2c_freq_mode;
-		o_ctrl->io_master_info.cci_client->sid =
-			ois_info->slave_addr >> 1;
-		o_ctrl->ois_fw_flag = ois_info->ois_fw_flag;
-		o_ctrl->is_ois_calib = ois_info->is_ois_calib;
-		memcpy(o_ctrl->ois_name, ois_info->ois_name, OIS_NAME_LEN);
-		o_ctrl->ois_name[OIS_NAME_LEN - 1] = '\0';
+		o_ctrl->io_master_info.cci_client->sid = ois_info->slave_addr >>
+							 1;
 		o_ctrl->io_master_info.cci_client->retries = 3;
 		o_ctrl->io_master_info.cci_client->id_map = 0;
-		memcpy(&(o_ctrl->opcode), &(ois_info->opcode),
-			sizeof(struct cam_ois_opcode));
-		CAM_DBG(CAM_OIS, "Slave addr: 0x%x Freq Mode: %d",
-			ois_info->slave_addr, ois_info->i2c_freq_mode);
-	} else if (o_ctrl->io_master_info.master_type == I2C_MASTER) {
-		if (!o_ctrl->io_master_info.qup_client) {
-			CAM_ERR(CAM_OIS, "io_master_info.qup_client is NULL");
-			return -EINVAL;
-		}
+	} else {
 		o_ctrl->io_master_info.qup_client->i2c_client->addr =
 			ois_info->slave_addr;
-		CAM_DBG(CAM_OIS, "Slave addr: 0x%x", ois_info->slave_addr);
-	} else {
-		CAM_ERR(CAM_OIS, "Invalid Master type : %d",
-			o_ctrl->io_master_info.master_type);
-		rc = -EINVAL;
 	}
-
-	return rc;
+	o_ctrl->ois_fw_flag = ois_info->ois_fw_flag;
+	o_ctrl->is_ois_calib = ois_info->is_ois_calib;
+	memcpy(o_ctrl->ois_name, ois_info->ois_name, sizeof(o_ctrl->ois_name));
+	memcpy(&o_ctrl->opcode, &ois_info->opcode, sizeof(o_ctrl->opcode));
+	return 0;
 }
 
 static int cam_ois_parse_fw_setting(uint8_t *cmd_buf, uint32_t size,
@@ -705,8 +707,8 @@ static int cam_ois_fw_info_pkt_parser(struct cam_ois_ctrl_t *o_ctrl,
 				goto release;
 			}
 
-			pSettingData += version_size;
 		}
+		pSettingData += version_size;
 
 		o_ctrl->i2c_fw_init_data     = CAM_MEM_ZALLOC(sizeof(struct i2c_settings_array) * ois_fw_info->fw_count, GFP_KERNEL);
 		o_ctrl->i2c_fw_finalize_data = CAM_MEM_ZALLOC(sizeof(struct i2c_settings_array) * ois_fw_info->fw_count, GFP_KERNEL);
@@ -777,37 +779,34 @@ release:
 
 int cam_ois_fw_info_input_check(uint32_t *cmd_buf, size_t len)
 {
-	int32_t     rc           = 0;
-	uint32_t    version_size = 0;
-	size_t      cmdsize      = 0;
-	uint8_t     count        = 0;
-	struct cam_cmd_ois_fw_info_v2  *ois_fw_info;
+	struct cam_cmd_ois_fw_info_v2 *info = (void *)cmd_buf;
+	size_t remaining, table_size;
+	unsigned int i;
 
-	ois_fw_info  = (struct cam_cmd_ois_fw_info_v2 *)cmd_buf;
-	if ((ois_fw_info->param_mask & CAM_OIS_FW_VERSION_CHECK_MASK) == 0x1) {
-		version_size = ois_fw_info->params[0];
-		CAM_DBG(CAM_OIS, "versionSize: %d", version_size);
+	if (!info || len < sizeof(*info))
+		return -EINVAL;
+	if (!info->fw_count)
+		return -EINVAL;
+	remaining = len - sizeof(*info);
+	table_size = sizeof(struct cam_cmd_ois_fw_param) * info->fw_count;
+	/* Validate the entire parameter table BEFORE dereferencing its entries. */
+	if (table_size > remaining)
+		return -EINVAL;
+	remaining -= table_size;
+	if (info->param_mask & CAM_OIS_FW_VERSION_CHECK_MASK) {
+		if (info->params[0] > remaining)
+			return -EINVAL;
+		remaining -= info->params[0];
 	}
-
-	cmdsize += sizeof(struct cam_cmd_ois_fw_info_v2);
-	cmdsize += sizeof(struct cam_cmd_ois_fw_param) * ois_fw_info->fw_count;
-	cmdsize += version_size;
-	for (count = 0; count < ois_fw_info->fw_count; count++){
-		if (ois_fw_info->fw_param[count].fw_init_size > 0){
-			cmdsize += ois_fw_info->fw_param[count].fw_init_size;
-			CAM_DBG(CAM_OIS, "count:%d, fw init size:%d", count, ois_fw_info->fw_param[count].fw_init_size);
-		}
-		if (ois_fw_info->fw_param[count].fw_finalize_size > 0){
-			cmdsize += ois_fw_info->fw_param[count].fw_finalize_size;
-			CAM_DBG(CAM_OIS, "count:%d, fw finalize size:%d", count, ois_fw_info->fw_param[count].fw_finalize_size);
-		}
+	for (i = 0; i < info->fw_count; i++) {
+		if (info->fw_param[i].fw_init_size > remaining)
+			return -EINVAL;
+		remaining -= info->fw_param[i].fw_init_size;
+		if (info->fw_param[i].fw_finalize_size > remaining)
+			return -EINVAL;
+		remaining -= info->fw_param[i].fw_finalize_size;
 	}
-	if (cmdsize != len){
-		CAM_ERR(CAM_OIS, "cmd size validate error! cmdsize:%d, expect:%d", cmdsize, len);
-		rc = -EINVAL;
-	}
-
-	return rc;
+	return remaining ? -EINVAL : 0;
 }
 
 static int cam_ois_fw_info_pkt_parser_v2(struct cam_ois_ctrl_t *o_ctrl,
@@ -863,8 +862,8 @@ static int cam_ois_fw_info_pkt_parser_v2(struct cam_ois_ctrl_t *o_ctrl,
 				CAM_ERR(CAM_OIS, "Failed to parse fw version settings");
 				goto release;
 			}
-			pSettingData += version_size;
 		}
+		pSettingData += version_size;
 
 		o_ctrl->i2c_fw_init_data     = CAM_MEM_ZALLOC(sizeof(struct i2c_settings_array) * ois_fw_info->fw_count, GFP_KERNEL);
 		o_ctrl->i2c_fw_finalize_data = CAM_MEM_ZALLOC(sizeof(struct i2c_settings_array) * ois_fw_info->fw_count, GFP_KERNEL);
@@ -1048,84 +1047,192 @@ release_firmware:
 	return rc;
 }
 
+static int cam_ois_validate_fw_param(const struct cam_cmd_ois_fw_param *param)
+{
+	uint32_t words;
+
+	if (!param || !memchr(param->fw_name, '\0', sizeof(param->fw_name)) ||
+	    !param->fw_name[0] || !param->fw_size)
+		return -EINVAL;
+	if (param->fw_data_type != CAMERA_SENSOR_I2C_TYPE_BYTE &&
+	    param->fw_data_type != CAMERA_SENSOR_I2C_TYPE_WORD)
+		return -EINVAL;
+	if (!param->fw_len_per_write ||
+	    param->fw_len_per_write % param->fw_data_type ||
+	    param->fw_size % param->fw_data_type)
+		return -EINVAL;
+	words = param->fw_len_per_write / param->fw_data_type;
+	if (words > 0xffff)
+		return -EINVAL;
+	if (param->fw_operation != CAMERA_SENSOR_I2C_OP_RNDM_WR &&
+	    param->fw_operation != CAMERA_SENSOR_I2C_OP_CONT_WR_BRST &&
+	    param->fw_operation != CAMERA_SENSOR_I2C_OP_CONT_WR_SEQN)
+		return -EINVAL;
+	/* Every register address below uses fw_reg_addr + word offset. */
+	if (param->fw_size / param->fw_data_type - 1 >
+	    (uint32_t)~0U - param->fw_reg_addr)
+		return -EINVAL;
+	return 0;
+}
+
 static int write_ois_fw(uint8_t *fw_data, enum cam_endianness_type endianness,
 	struct cam_cmd_ois_fw_param *fw_param, struct camera_io_master io_master_info,
 	uint8_t i2c_operation)
 {
-	int32_t                             rc = 0;
-	struct cam_sensor_i2c_reg_setting   setting;
-	uint8_t                            *ptr = fw_data;
-	int32_t                             cnt = 0, wcnt = 0;
-	void                               *vaddr = NULL;
-	uint16_t                            data_type = fw_param->fw_data_type;
-	uint16_t                            len_per_write = fw_param->fw_len_per_write /
-								fw_param->fw_data_type;
+	struct cam_sensor_i2c_reg_setting setting = {0};
+	uint32_t total, batch, offset, i, words;
+	uint16_t data_type;
+	int rc;
 
-	vaddr = vmalloc((sizeof(struct cam_sensor_i2c_reg_array) * len_per_write));
-	if (!vaddr) {
-		CAM_ERR(CAM_OIS,
-			"Failed in allocating i2c_array: size: %u",
-			(sizeof(struct cam_sensor_i2c_reg_array) * len_per_write));
+	rc = cam_ois_validate_fw_param(fw_param);
+	if (rc || !fw_data)
+		return -EINVAL;
+	if (endianness != CAM_ENDIANNESS_BIG && endianness != CAM_ENDIANNESS_LITTLE)
+		return -EINVAL;
+	if (i2c_operation != CAM_SENSOR_I2C_WRITE_RANDOM &&
+	    i2c_operation != CAM_SENSOR_I2C_WRITE_BURST &&
+	    i2c_operation != CAM_SENSOR_I2C_WRITE_SEQ)
+		return -EINVAL;
+	data_type = fw_param->fw_data_type;
+	total = fw_param->fw_size / data_type;
+	batch = fw_param->fw_len_per_write / data_type;
+	setting.reg_setting = vmalloc(sizeof(*setting.reg_setting) * batch);
+	if (!setting.reg_setting)
 		return -ENOMEM;
-	}
+	setting.addr_type = fw_param->fw_addr_type;
+	setting.data_type = data_type;
+	setting.delay = fw_param->fw_delayUs;
+	for (offset = 0; offset < total; offset += words) {
+		words = min(batch, total - offset);
+		setting.size = words;
+		for (i = 0; i < words; i++) {
+			const uint8_t *ptr = fw_data + (offset + i) * data_type;
+			uint32_t value = ptr[0];
 
-	setting.reg_setting = (struct cam_sensor_i2c_reg_array *) (vaddr);
-	setting.addr_type   = fw_param->fw_addr_type;
-	setting.data_type   = fw_param->fw_data_type;
-	setting.size        = len_per_write;
-	setting.delay       = fw_param->fw_delayUs;
-
-	for (wcnt = 0; wcnt < (fw_param->fw_size/data_type); wcnt += len_per_write) {
-		for (cnt = 0; cnt < len_per_write; cnt++, ptr += data_type) {
-			setting.reg_setting[cnt].reg_addr =
-				fw_param->fw_reg_addr + wcnt + cnt;
-			/* Big */
-			if (endianness == CAM_ENDIANNESS_BIG) {
-				setting.reg_setting[cnt].reg_data =
-					(uint32_t)swap_high_byte_and_low_byte(ptr, data_type);
-			/* Little */
-			} else if (endianness == CAM_ENDIANNESS_LITTLE) {
-				switch (data_type) {
-				case CAMERA_SENSOR_I2C_TYPE_BYTE:
-					setting.reg_setting[cnt].reg_data = *((uint8_t *)ptr);
-					break;
-				case CAMERA_SENSOR_I2C_TYPE_WORD:
-					setting.reg_setting[cnt].reg_data = *((uint16_t *)ptr);
-					break;
-				default:
-					CAM_ERR(CAM_OIS,
-						"Unsupported data type");
-					rc = -EINVAL;
-					goto End;
-				}
-			}
-
-			setting.reg_setting[cnt].delay = fw_param->fw_delayUs;
-			setting.reg_setting[cnt].data_mask = 0;
+			if (data_type == CAMERA_SENSOR_I2C_TYPE_WORD)
+				value = endianness == CAM_ENDIANNESS_BIG ?
+					((uint32_t)ptr[0] << 8) | ptr[1] :
+					((uint32_t)ptr[1] << 8) | ptr[0];
+			setting.reg_setting[i].reg_addr = fw_param->fw_reg_addr + offset + i;
+			setting.reg_setting[i].reg_data = value;
+			setting.reg_setting[i].delay = fw_param->fw_delayUs;
+			setting.reg_setting[i].data_mask = 0;
 		}
-
-		if (i2c_operation == CAM_SENSOR_I2C_WRITE_RANDOM) {
-			rc = camera_io_dev_write(&(io_master_info),
-				&setting);
-		} else if (i2c_operation == CAM_SENSOR_I2C_WRITE_BURST ||
-			i2c_operation == CAM_SENSOR_I2C_WRITE_SEQ) {
+		if (i2c_operation == CAM_SENSOR_I2C_WRITE_RANDOM)
+			rc = camera_io_dev_write(&io_master_info, &setting);
+		else
 			rc = camera_io_dev_write_continuous(&io_master_info,
 				&setting, i2c_operation);
-		}
-
-		if (rc < 0) {
-			CAM_ERR(CAM_OIS,
-				"Failed in Applying i2c wrt settings");
+		if (rc)
 			break;
-		}
 	}
-
-End:
-	vfree(vaddr);
-	vaddr = NULL;
-
+	vfree(setting.reg_setting);
 	return rc;
 }
+
+#if defined(CONFIG_TARGET_PRODUCT_NEZHA) && CONFIG_TARGET_PRODUCT_NEZHA
+#define SEM1218S_APP_SIZE (48 * 1024)
+#define SEM1218S_FW_CTRL 0x1000
+#define SEM1218S_FW_ERR 0x1001
+#define SEM1218S_APP_VER 0x1008
+#define SEM1218S_FW_CRC 0x1010
+
+static int cam_ois_sem1218s_param_check(const struct cam_cmd_ois_fw_param *p)
+{
+	if (!p || p->fw_size != SEM1218S_APP_SIZE ||
+	    p->fw_data_type != CAMERA_SENSOR_I2C_TYPE_BYTE ||
+	    p->fw_addr_type != CAMERA_SENSOR_I2C_TYPE_WORD ||
+	    (p->fw_len_per_write != 32 && p->fw_len_per_write != 64 &&
+	     p->fw_len_per_write != 128 && p->fw_len_per_write != 256) ||
+	    p->fw_reg_addr > 0xffff - p->fw_len_per_write + 1)
+		return -EINVAL;
+	return 0;
+}
+
+static int cam_ois_sem1218s_write(struct camera_io_master *io, uint32_t addr,
+				  const uint8_t *data, uint32_t count)
+{
+	struct cam_sensor_i2c_reg_array regs[4] = { 0 };
+	struct cam_sensor_i2c_reg_setting setting = { 0 };
+	uint32_t i;
+	if (!data || !count || count > ARRAY_SIZE(regs))
+		return -EINVAL;
+	for (i = 0; i < count; i++) {
+		regs[i].reg_addr = addr + i;
+		regs[i].reg_data = data[i];
+	}
+	setting.reg_setting = regs;
+	setting.size = count;
+	setting.addr_type = CAMERA_SENSOR_I2C_TYPE_WORD;
+	setting.data_type = CAMERA_SENSOR_I2C_TYPE_BYTE;
+	return camera_io_dev_write_continuous(io, &setting,
+					      CAM_SENSOR_I2C_WRITE_SEQ);
+}
+
+static int write_ois_fw_sem1218s(const uint8_t *data,
+				 const struct cam_cmd_ois_fw_param *p,
+				 struct camera_io_master io)
+{
+	struct cam_sensor_i2c_reg_setting setting = { 0 };
+	uint32_t offset, j, bit, crc = 0, expected;
+	uint8_t result[4], command[4];
+	int rc = cam_ois_sem1218s_param_check(p);
+	if (rc || !data)
+		return -EINVAL;
+	expected = get_unaligned_le32(data + SEM1218S_APP_SIZE - 12);
+	setting.reg_setting = vzalloc(
+		array_size(p->fw_len_per_write, sizeof(*setting.reg_setting)));
+	if (!setting.reg_setting)
+		return -ENOMEM;
+	setting.size = p->fw_len_per_write;
+	setting.addr_type = CAMERA_SENSOR_I2C_TYPE_WORD;
+	setting.data_type = CAMERA_SENSOR_I2C_TYPE_BYTE;
+	msleep(200);
+	for (offset = 0; offset < p->fw_size; offset += p->fw_len_per_write) {
+		for (j = 0; j < p->fw_len_per_write; j++) {
+			setting.reg_setting[j].reg_addr = p->fw_reg_addr + j;
+			setting.reg_setting[j].reg_data = data[offset + j];
+			crc ^= (uint32_t)data[offset + j] << 24;
+			for (bit = 0; bit < 8; bit++)
+				crc = (crc & 0x80000000) ?
+					      (crc << 1) ^ 0x04c11db7 :
+					      crc << 1;
+		}
+		rc = camera_io_dev_write_continuous(&io, &setting,
+						    CAM_SENSOR_I2C_WRITE_SEQ);
+		if (rc)
+			goto out;
+		msleep(20);
+	}
+	put_unaligned_le32(crc, command);
+	rc = cam_ois_sem1218s_write(&io, SEM1218S_FW_CRC, command, 4);
+	if (rc)
+		goto out;
+	msleep(200);
+	rc = camera_io_dev_read_seq(&io, SEM1218S_FW_ERR, result,
+				    CAMERA_SENSOR_I2C_TYPE_WORD,
+				    CAMERA_SENSOR_I2C_TYPE_BYTE, 1);
+	if (rc)
+		goto out;
+	if (result[0]) {
+		rc = -EIO;
+		goto out;
+	}
+	command[0] = 0x80;
+	rc = cam_ois_sem1218s_write(&io, SEM1218S_FW_CTRL, command, 1);
+	if (rc)
+		goto out;
+	msleep(200);
+	rc = camera_io_dev_read_seq(&io, SEM1218S_APP_VER, result,
+				    CAMERA_SENSOR_I2C_TYPE_WORD,
+				    CAMERA_SENSOR_I2C_TYPE_BYTE, 4);
+	if (!rc && get_unaligned_le32(result) != expected)
+		rc = -EIO;
+out:
+	vfree(setting.reg_setting);
+	return rc;
+}
+#endif
 
 static int cam_ois_fw_download_v2(struct cam_ois_ctrl_t *o_ctrl)
 {
@@ -1141,11 +1248,20 @@ static int cam_ois_fw_download_v2(struct cam_ois_ctrl_t *o_ctrl)
 	uint8_t                             fwcnt = 0;
 	uint8_t                             endianness = 0;
 
-	if (!o_ctrl) {
+	if (!o_ctrl || !o_ctrl->fw_info.fw_count ||
+	    !o_ctrl->fw_info.fw_param || !o_ctrl->i2c_fw_init_data ||
+	    !o_ctrl->i2c_fw_finalize_data) {
 		CAM_ERR(CAM_OIS, "Invalid Args");
 		return -EINVAL;
 	}
 
+#if defined(CONFIG_TARGET_PRODUCT_NEZHA) && CONFIG_TARGET_PRODUCT_NEZHA
+	/* A persistent SEM1218S update requires the HAL's explicit update flag.
+         */
+	if (o_ctrl->opcode.customized_ois_flag == 1 &&
+	    !o_ctrl->opcode.is_ois_fw_update)
+		return 0;
+#endif
 	if (o_ctrl->i2c_fw_version_data.is_settings_valid == 1) {
 		CAM_DBG(CAM_OIS, "check version to decide FW download");
 		rc = cam_ois_apply_settings(o_ctrl, &o_ctrl->i2c_fw_version_data);
@@ -1170,6 +1286,7 @@ static int cam_ois_fw_download_v2(struct cam_ois_ctrl_t *o_ctrl)
 			CAM_INFO(CAM_OIS, "OIS FW version not matched, load FW");
 		} else {
 			CAM_WARN(CAM_OIS, "OIS FW version check failed,rc=%d", rc);
+			return rc < 0 ? rc : -EINVAL;
 		}
 	}
 
@@ -1180,34 +1297,62 @@ static int cam_ois_fw_download_v2(struct cam_ois_ctrl_t *o_ctrl)
 	}
 
 	for (count = 0; count < fwcnt; count++, fw_param++) {
-		fw_size       = fw_param->fw_size;
-		len_per_write = fw_param->fw_len_per_write / fw_param->fw_data_type;
+#if defined(CONFIG_TARGET_PRODUCT_NEZHA) && CONFIG_TARGET_PRODUCT_NEZHA
+		if (o_ctrl->opcode.customized_ois_flag == 1) {
+			rc = cam_ois_sem1218s_param_check(fw_param);
+			if (rc)
+				return rc;
+			if (o_ctrl->opcode.prog != 0xffffffff) {
+				rc = snprintf(fw_param->fw_name,
+					      sizeof(fw_param->fw_name),
+					      "%s.prog", o_ctrl->ois_name);
+				if (rc < 0 || rc >= sizeof(fw_param->fw_name))
+					return -ENAMETOOLONG;
+			}
+		}
+#endif
+		rc = cam_ois_validate_fw_param(fw_param);
+		if (rc)
+			return rc;
+		fw_size = fw_param->fw_size;
+		len_per_write =
+			fw_param->fw_len_per_write / fw_param->fw_data_type;
 
-		CAM_DBG(CAM_OIS, "count: %d, fw_size: %d, data_type: %d, len_per_write: %d",
+		CAM_DBG(CAM_OIS,
+			"count: %d, fw_size: %d, data_type: %d, len_per_write: %d",
 			count, fw_size, fw_param->fw_data_type, len_per_write);
 
 		/* Load FW */
 		dev = &(o_ctrl->pdev->dev);
 		rc = request_firmware(&fw, fw_param->fw_name, dev);
 		if (rc) {
-			CAM_ERR(CAM_OIS, "Failed to locate %s", fw_param->fw_name);
+			CAM_ERR(CAM_OIS, "Failed to locate %s",
+				fw_param->fw_name);
 			return rc;
 		}
 
-		if (0 == rc && NULL != fw &&
-			(fw_size <= fw->size - fw_param->fw_start_pos)) {
-
+		if (!fw || fw_param->fw_start_pos > fw->size ||
+		    fw_size > fw->size - fw_param->fw_start_pos) {
+			rc = -EINVAL;
+			goto release_firmware;
+		}
+		{
 			/* fw init */
 			CAM_DBG(CAM_OIS, "fw init");
-			if (o_ctrl->i2c_fw_init_data[count].is_settings_valid == 1) {
-				rc = cam_ois_apply_settings(o_ctrl,
+			if (o_ctrl->i2c_fw_init_data[count].is_settings_valid ==
+			    1) {
+				rc = cam_ois_apply_settings(
+					o_ctrl,
 					&o_ctrl->i2c_fw_init_data[count]);
 				if ((rc == -EAGAIN) &&
-					(o_ctrl->io_master_info.master_type == CCI_MASTER)) {
-					CAM_WARN(CAM_OIS,
-					"CCI HW is resetting: Reapplying FW init settings");
+				    (o_ctrl->io_master_info.master_type ==
+				     CCI_MASTER)) {
+					CAM_WARN(
+						CAM_OIS,
+						"CCI HW is resetting: Reapplying FW init settings");
 					usleep_range(1000, 1010);
-					rc = cam_ois_apply_settings(o_ctrl,
+					rc = cam_ois_apply_settings(
+						o_ctrl,
 						&o_ctrl->i2c_fw_init_data[count]);
 				}
 				if (rc) {
@@ -1216,36 +1361,60 @@ static int cam_ois_fw_download_v2(struct cam_ois_ctrl_t *o_ctrl)
 						rc);
 					goto release_firmware;
 				} else {
-					CAM_DBG(CAM_OIS, "OIS FW init settings success");
+					CAM_DBG(CAM_OIS,
+						"OIS FW init settings success");
 				}
 			}
 
 			/* send fw */
-			CAM_DBG(CAM_OIS, "send fw, operation %d", fw_param->fw_operation);
+			CAM_DBG(CAM_OIS, "send fw, operation %d",
+				fw_param->fw_operation);
 
 			ptr = (uint8_t *)(fw->data + fw_param->fw_start_pos);
-			if (fw_param->fw_operation == CAMERA_SENSOR_I2C_OP_RNDM_WR)
+			if (fw_param->fw_operation ==
+			    CAMERA_SENSOR_I2C_OP_RNDM_WR)
 				cont_wr_flag = CAM_SENSOR_I2C_WRITE_RANDOM;
-			else if (fw_param->fw_operation == CAMERA_SENSOR_I2C_OP_CONT_WR_BRST)
+			else if (fw_param->fw_operation ==
+				 CAMERA_SENSOR_I2C_OP_CONT_WR_BRST)
 				cont_wr_flag = CAM_SENSOR_I2C_WRITE_BURST;
-			else if (fw_param->fw_operation == CAMERA_SENSOR_I2C_OP_CONT_WR_SEQN)
+			else if (fw_param->fw_operation ==
+				 CAMERA_SENSOR_I2C_OP_CONT_WR_SEQN)
 				cont_wr_flag = CAM_SENSOR_I2C_WRITE_SEQ;
 
-			write_ois_fw(ptr, (endianness & OIS_ENDIANNESS_MASK_FW),
-					fw_param, o_ctrl->io_master_info, cont_wr_flag);
+#if defined(CONFIG_TARGET_PRODUCT_NEZHA) && CONFIG_TARGET_PRODUCT_NEZHA
+			if (o_ctrl->opcode.customized_ois_flag == 1) {
+				rc = write_ois_fw_sem1218s(
+					ptr, fw_param, o_ctrl->io_master_info);
+			} else
+#endif
+			{
+				rc = write_ois_fw(
+					ptr,
+					(endianness & OIS_ENDIANNESS_MASK_FW),
+					fw_param, o_ctrl->io_master_info,
+					cont_wr_flag);
+			}
+			if (rc)
+				goto release_firmware;
 
 			/* fw finalize */
 			CAM_DBG(CAM_OIS, "fw finalize");
-			if (o_ctrl->i2c_fw_finalize_data[count].is_settings_valid == 1) {
-				rc = cam_ois_apply_settings(o_ctrl,
+			if (o_ctrl->i2c_fw_finalize_data[count]
+				    .is_settings_valid == 1) {
+				rc = cam_ois_apply_settings(
+					o_ctrl,
 					&o_ctrl->i2c_fw_finalize_data[count]);
 				if ((rc == -EAGAIN) &&
-					(o_ctrl->io_master_info.master_type == CCI_MASTER)) {
-					CAM_WARN(CAM_OIS,
-					"CCI HW is resetting: Reapplying FW finalize settings");
+				    (o_ctrl->io_master_info.master_type ==
+				     CCI_MASTER)) {
+					CAM_WARN(
+						CAM_OIS,
+						"CCI HW is resetting: Reapplying FW finalize settings");
 					usleep_range(1000, 1010);
-					rc = cam_ois_apply_settings(o_ctrl,
-						&o_ctrl->i2c_fw_finalize_data[count]);
+					rc = cam_ois_apply_settings(
+						o_ctrl,
+						&o_ctrl->i2c_fw_finalize_data
+							 [count]);
 				}
 				if (rc) {
 					CAM_ERR(CAM_OIS,
@@ -1253,7 +1422,8 @@ static int cam_ois_fw_download_v2(struct cam_ois_ctrl_t *o_ctrl)
 						rc);
 					goto release_firmware;
 				} else {
-					CAM_DBG(CAM_OIS, "OIS FW finalize settings success");
+					CAM_DBG(CAM_OIS,
+						"OIS FW finalize settings success");
 				}
 			}
 		}
@@ -1280,6 +1450,72 @@ release_firmware:
  *
  * Returns success or failure
  */
+#if defined(CONFIG_TARGET_PRODUCT_NEZHA) && CONFIG_TARGET_PRODUCT_NEZHA
+/* OEM park packets carry the same parsed I2C settings as the public driver.
+ * Complete the sequence and power-down under the caller's device mutex. This
+ * deliberately keeps ownership until completion instead of retaining a raw
+ * device pointer in an unjoined private parking thread. */
+/* Stock accounts one tick per command and one per millisecond of delay. */
+static int cam_ois_nezha_park_steps(struct cam_ois_ctrl_t *ctrl,
+				   struct i2c_settings_array *settings)
+{
+	struct i2c_settings_list *step;
+	unsigned int remaining = 100;
+	int ret;
+
+	if (list_empty(&settings->list_head))
+		return -EINVAL;
+	list_for_each_entry(step, &settings->list_head, list) {
+		unsigned int delay = step->i2c_settings.delay;
+		unsigned int wait;
+
+		if (!remaining)
+			return -ETIMEDOUT;
+		remaining--;
+		step->i2c_settings.delay = 0;
+		ret = cam_ois_apply_one(ctrl, step);
+		if (ret)
+			return ret == I2C_COMPARE_MISMATCH ? -EIO : ret;
+		wait = min(delay, remaining);
+		if (wait)
+			usleep_range(wait * 1000, wait * 1000 + 100);
+		if (wait < delay)
+			return -ETIMEDOUT;
+		remaining -= wait;
+	}
+	return 0;
+}
+
+static int cam_ois_nezha_park(struct cam_ois_ctrl_t *ctrl,
+			      struct cam_cmd_buf_desc *desc)
+{
+	struct i2c_settings_array settings = { 0 };
+	int ret, rc;
+	if (!ctrl || !desc || !desc->length ||
+	    ctrl->cam_ois_state < CAM_OIS_CONFIG)
+		return -EINVAL;
+
+	INIT_LIST_HEAD(&settings.list_head);
+	settings.is_settings_valid = 1;
+	ret = cam_sensor_i2c_command_parser(&ctrl->io_master_info, &settings,
+					    desc, 1, NULL);
+	if (ret)
+		goto cleanup;
+	ret = cam_ois_nezha_park_steps(ctrl, &settings);
+	/* A failed movement still attempts power-down, preserving the first error. */
+	rc = cam_ois_power_down(ctrl);
+	if (!rc)
+		ctrl->cam_ois_state = CAM_OIS_ACQUIRE;
+	if (!ret)
+		ret = rc;
+cleanup:
+	rc = delete_request(&settings);
+	if (!ret)
+		ret = rc;
+	return ret;
+}
+#endif
+
 static int cam_ois_pkt_parse(struct cam_ois_ctrl_t *o_ctrl, void *arg)
 {
 	int32_t                         rc = 0;
@@ -1381,7 +1617,16 @@ static int cam_ois_pkt_parse(struct cam_ois_ctrl_t *o_ctrl, void *arg)
 				cam_mem_put_cpu_buf(cmd_desc[i].mem_handle);
 				goto end;
 			}
-			remain_len = len_of_buff - cmd_desc[i].offset;
+			if (cmd_desc[i].offset % sizeof(uint32_t) ||
+			    total_cmd_buf_in_bytes <
+				    sizeof(struct common_header) ||
+			    total_cmd_buf_in_bytes >
+				    len_of_buff - cmd_desc[i].offset) {
+				rc = -EINVAL;
+				cam_mem_put_cpu_buf(cmd_desc[i].mem_handle);
+				goto end;
+			}
+			remain_len = total_cmd_buf_in_bytes;
 			cmd_buf += cmd_desc[i].offset / sizeof(uint32_t);
 			cmm_hdr = (struct common_header *)cmd_buf;
 
@@ -1705,28 +1950,21 @@ static int cam_ois_pkt_parse(struct cam_ois_ctrl_t *o_ctrl, void *arg)
 		cmd_desc = (struct cam_cmd_buf_desc *)(offset);
 		i2c_read_settings.is_settings_valid = 1;
 		i2c_read_settings.request_id = 0;
-		rc = cam_sensor_i2c_command_parser(&o_ctrl->io_master_info,
-			&i2c_read_settings,
-			cmd_desc, 1, &io_cfg[0]);
-		if (rc < 0) {
-			CAM_ERR(CAM_OIS, "OIS read pkt parsing failed: %d", rc);
-			goto end;
-		}
-
-		rc = cam_sensor_util_add_read_buf_to_list(&(o_ctrl->read_buf_list),
-			io_cfg->mem_handle[0]);
-		if (rc < 0) {
-			CAM_ERR(CAM_OIS, "Add read buf to list failed rc:%d", rc);
+		rc = cam_sensor_parse_lens_read(&o_ctrl->io_master_info,
+			&i2c_read_settings, cmd_desc, io_cfg, &o_ctrl->read_buf_list);
+		if (rc) {
+			CAM_ERR(CAM_OIS, "Failed to prepare lens read: %d", rc);
 			goto end;
 		}
 
 		rc = cam_sensor_util_get_current_qtimer_ns(&qtime_ns);
 		if (rc < 0) {
-			CAM_ERR(CAM_OIS, "failed to get qtimer rc:%d");
+			CAM_ERR(CAM_OIS, "failed to get qtimer rc:%d", rc);
+			delete_request(&i2c_read_settings);
 			goto end;
 		}
 
-		rc = cam_sensor_i2c_read_data(
+		rc = cam_sensor_i2c_read_lens_data(
 			&i2c_read_settings,
 			&o_ctrl->io_master_info);
 		if (rc < 0) {
@@ -1803,6 +2041,18 @@ static int cam_ois_pkt_parse(struct cam_ois_ctrl_t *o_ctrl, void *arg)
 		}
 		break;
 	}
+#if defined(CONFIG_TARGET_PRODUCT_NEZHA) && CONFIG_TARGET_PRODUCT_NEZHA
+	case CAM_OIS_PACKET_OPCODE_OIS_PARKLENS:
+		if (csl_packet->num_cmd_buf != 1) {
+			rc = -EINVAL;
+			goto end;
+		}
+		offset = (uint32_t *)&csl_packet->payload_flex;
+		offset += csl_packet->cmd_buf_offset / sizeof(uint32_t);
+		cmd_desc = (struct cam_cmd_buf_desc *)offset;
+		rc = cam_ois_nezha_park(o_ctrl, cmd_desc);
+		goto end;
+#endif
 	default:
 		CAM_ERR(CAM_OIS, "Invalid Opcode: %d",
 			(csl_packet->header.op_code & 0xFFFFFF));
@@ -1822,30 +2072,12 @@ put_ref:
 	return rc;
 }
 
-void cam_ois_shutdown(struct cam_ois_ctrl_t *o_ctrl)
+static void cam_ois_free_session(struct cam_ois_ctrl_t *o_ctrl)
 {
 	int rc = 0, i = 0;
 	struct cam_ois_soc_private *soc_private =
 		(struct cam_ois_soc_private *)o_ctrl->soc_info.soc_private;
 	struct cam_sensor_power_ctrl_t *power_info = &soc_private->power_info;
-
-	if (o_ctrl->cam_ois_state == CAM_OIS_INIT)
-		return;
-
-	if (o_ctrl->cam_ois_state >= CAM_OIS_CONFIG) {
-		rc = cam_ois_power_down(o_ctrl);
-		if (rc < 0)
-			CAM_ERR(CAM_OIS, "OIS Power down failed");
-	}
-
-	if (o_ctrl->cam_ois_state >= CAM_OIS_ACQUIRE) {
-		rc = cam_destroy_device_hdl(o_ctrl->bridge_intf.device_hdl);
-		if (rc < 0)
-			CAM_ERR(CAM_OIS, "destroying the device hdl");
-		o_ctrl->bridge_intf.device_hdl = -1;
-		o_ctrl->bridge_intf.link_hdl = -1;
-		o_ctrl->bridge_intf.session_hdl = -1;
-	}
 
 	if (o_ctrl->i2c_fwinit_data.is_settings_valid == 1)
 		delete_request(&o_ctrl->i2c_fwinit_data);
@@ -1902,6 +2134,29 @@ void cam_ois_shutdown(struct cam_ois_ctrl_t *o_ctrl)
 	power_info->power_down_setting_size = 0;
 	power_info->power_setting_size = 0;
 
+	memset(&o_ctrl->fw_info, 0, sizeof(o_ctrl->fw_info));
+	o_ctrl->ois_fw_flag = 0;
+	o_ctrl->is_ois_calib = 0;
+}
+
+void cam_ois_shutdown(struct cam_ois_ctrl_t *o_ctrl)
+{
+	int rc;
+
+	if (o_ctrl->cam_ois_state >= CAM_OIS_CONFIG) {
+		rc = cam_ois_power_down(o_ctrl);
+		if (rc < 0)
+			CAM_ERR(CAM_OIS, "OIS power down failed: %d", rc);
+	}
+	if (o_ctrl->bridge_intf.device_hdl >= 0) {
+		rc = cam_destroy_device_hdl(o_ctrl->bridge_intf.device_hdl);
+		if (rc < 0)
+			CAM_ERR(CAM_OIS, "OIS handle release failed: %d", rc);
+	}
+	o_ctrl->bridge_intf.device_hdl = -1;
+	o_ctrl->bridge_intf.link_hdl = -1;
+	o_ctrl->bridge_intf.session_hdl = -1;
+	cam_ois_free_session(o_ctrl);
 	o_ctrl->cam_ois_state = CAM_OIS_INIT;
 }
 
@@ -1914,11 +2169,9 @@ void cam_ois_shutdown(struct cam_ois_ctrl_t *o_ctrl)
  */
 int cam_ois_driver_cmd(struct cam_ois_ctrl_t *o_ctrl, void *arg)
 {
-	int                              rc = 0, i = 0;
+	int                              rc = 0;
 	struct cam_ois_query_cap_t       ois_cap = {0};
 	struct cam_control              *cmd = (struct cam_control *)arg;
-	struct cam_ois_soc_private      *soc_private = NULL;
-	struct cam_sensor_power_ctrl_t  *power_info = NULL;
 
 	if (!o_ctrl || !cmd) {
 		CAM_ERR(CAM_OIS, "Invalid arguments");
@@ -1930,10 +2183,6 @@ int cam_ois_driver_cmd(struct cam_ois_ctrl_t *o_ctrl, void *arg)
 			cmd->handle_type);
 		return -EINVAL;
 	}
-
-	soc_private =
-		(struct cam_ois_soc_private *)o_ctrl->soc_info.soc_private;
-	power_info = &soc_private->power_info;
 
 	mutex_lock(&(o_ctrl->ois_mutex));
 	switch (cmd->op_code) {
@@ -1976,88 +2225,27 @@ int cam_ois_driver_cmd(struct cam_ois_ctrl_t *o_ctrl, void *arg)
 		}
 		break;
 	case CAM_RELEASE_DEV:
-		if (o_ctrl->cam_ois_state == CAM_OIS_START) {
+		if (o_ctrl->cam_ois_state == CAM_OIS_START || o_ctrl->bridge_intf.device_hdl == -1) {
 			rc = -EINVAL;
-			CAM_WARN(CAM_OIS,
-				"Cant release ois: in start state");
 			goto release_mutex;
 		}
-
+		if (o_ctrl->bridge_intf.link_hdl != -1) {
+			rc = -EAGAIN;
+			goto release_mutex;
+		}
 		if (o_ctrl->cam_ois_state == CAM_OIS_CONFIG) {
 			rc = cam_ois_power_down(o_ctrl);
-			if (rc < 0) {
-				CAM_ERR(CAM_OIS, "OIS Power down failed");
+			if (rc)
 				goto release_mutex;
-			}
-		}
-
-		if (o_ctrl->bridge_intf.device_hdl == -1) {
-			CAM_ERR(CAM_OIS, "link hdl: %d device hdl: %d",
-				o_ctrl->bridge_intf.device_hdl,
-				o_ctrl->bridge_intf.link_hdl);
-			rc = -EINVAL;
-			goto release_mutex;
+			o_ctrl->cam_ois_state = CAM_OIS_ACQUIRE;
 		}
 		rc = cam_destroy_device_hdl(o_ctrl->bridge_intf.device_hdl);
-		if (rc < 0)
-			CAM_ERR(CAM_OIS, "destroying the device hdl");
+		if (rc)
+			goto release_mutex;
 		o_ctrl->bridge_intf.device_hdl = -1;
-		o_ctrl->bridge_intf.link_hdl = -1;
 		o_ctrl->bridge_intf.session_hdl = -1;
+		cam_ois_free_session(o_ctrl);
 		o_ctrl->cam_ois_state = CAM_OIS_INIT;
-
-		CAM_MEM_FREE(power_info->power_setting);
-		CAM_MEM_FREE(power_info->power_down_setting);
-		power_info->power_setting = NULL;
-		power_info->power_down_setting = NULL;
-		power_info->power_down_setting_size = 0;
-		power_info->power_setting_size = 0;
-
-		if (o_ctrl->i2c_mode_data.is_settings_valid == 1)
-			delete_request(&o_ctrl->i2c_mode_data);
-
-		if (o_ctrl->i2c_calib_data.is_settings_valid == 1)
-			delete_request(&o_ctrl->i2c_calib_data);
-
-		if (o_ctrl->i2c_init_data.is_settings_valid == 1)
-			delete_request(&o_ctrl->i2c_init_data);
-
-		if (o_ctrl->i2c_fwinit_data.is_settings_valid == 1)
-			delete_request(&o_ctrl->i2c_fwinit_data);
-
-		for (i = 0; i < o_ctrl->fw_info.fw_count; i++) {
-			if (o_ctrl->i2c_fw_init_data &&
-				(o_ctrl->i2c_fw_init_data[i].is_settings_valid == 1)) {
-				rc = delete_request(&o_ctrl->i2c_fw_init_data[i]);
-				if (rc < 0) {
-					CAM_WARN(CAM_OIS,
-						"Fail deleting i2c_fw_init_data: rc: %d", rc);
-					rc = 0;
-				}
-			}
-			if (o_ctrl->i2c_fw_finalize_data &&
-				(o_ctrl->i2c_fw_finalize_data[i].is_settings_valid == 1)) {
-				rc = delete_request(&o_ctrl->i2c_fw_finalize_data[i]);
-				if (rc < 0) {
-					CAM_WARN(CAM_OIS,
-						"Fail deleting i2c_fw_finalize_data: rc: %d", rc);
-					rc = 0;
-				}
-			}
-		}
-
-		if (o_ctrl->i2c_fw_init_data){
-			CAM_MEM_FREE(o_ctrl->i2c_fw_init_data);
-			o_ctrl->i2c_fw_init_data = NULL;
-		}
-		if (o_ctrl->i2c_fw_finalize_data){
-			CAM_MEM_FREE(o_ctrl->i2c_fw_finalize_data);
-			o_ctrl->i2c_fw_finalize_data = NULL;
-		}
-		if (o_ctrl->fw_info.fw_param) {
-			CAM_MEM_FREE(o_ctrl->fw_info.fw_param);
-			o_ctrl->fw_info.fw_param = NULL;
-		}
 		break;
 	case CAM_STOP_DEV:
 		if (o_ctrl->cam_ois_state != CAM_OIS_START) {

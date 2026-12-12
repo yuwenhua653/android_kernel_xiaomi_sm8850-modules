@@ -264,6 +264,8 @@ int dsi_display_set_backlight(struct drm_connector *connector,
 	mutex_lock(&panel->panel_lock);
 
 	if (!dsi_panel_initialized(panel)) {
+		if (IS_ENABLED(CONFIG_TARGET_PRODUCT_NEZHA))
+			pr_info_ratelimited("P1_BL skip=uninitialized in=%u\n", bl_lvl);
 		rc = -EINVAL;
 		goto error;
 	}
@@ -295,6 +297,8 @@ int dsi_display_set_backlight(struct drm_connector *connector,
 	if (sde_conn->bl_dirty_change) {
 		rc = 0;
 		sde_conn->bl_dirty_value = bl_temp;
+		if (IS_ENABLED(CONFIG_TARGET_PRODUCT_NEZHA))
+			pr_info_ratelimited("P1_BL deferred=%u\n", (u32)bl_temp);
 		goto error;
 	}
 
@@ -302,6 +306,11 @@ int dsi_display_set_backlight(struct drm_connector *connector,
 		bl_scale, bl_scale_sv, (u32)bl_temp);
 
 	rc = dsi_panel_set_backlight(panel, (u32)bl_temp);
+	if (IS_ENABLED(CONFIG_TARGET_PRODUCT_NEZHA))
+		pr_info_ratelimited("P1_BL panel in=%u dbv=%u scale=%u/%u dcs=%d rc=%d\n",
+			bl_lvl, (u32)bl_temp, bl_scale, bl_scale_sv,
+			panel->bl_config.type == DSI_BACKLIGHT_DCS &&
+				!panel->host_config.ext_bridge_mode, rc);
 	if (rc)
 		DSI_ERR("unable to set backlight\n");
 

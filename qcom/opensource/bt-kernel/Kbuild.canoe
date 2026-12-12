@@ -11,6 +11,11 @@ KBUILD_EXTRA_SYMBOLS += $(abspath $(obj)/../audio-kernel/Module.symvers)
 KBUILD_EXTRA_SYMBOLS += $(abspath $(obj)/../wlan/platform/Module.symvers)
 
 obj-m += btpower.o
+ifeq ($(CONFIG_TARGET_PRODUCT_NEZHA),y)
+obj-m += spi_cnss_proto.o
+spi_cnss_proto-y := spi/spi_cnss_proto.o
+CFLAGS_spi/spi_cnss_proto.o += -I$(src)/spi/include
+endif
 btpower-y := pwr/btpower.o
 CFLAGS_pwr/btpower.o += -DCONFIG_MSM_BT_POWER -DCONFIG_I2C_RTC6226_QCA -DCONFIG_SLIM_BTFM_CODEC -DCONFIG_BTFM_CODEC -DCONFIG_BTFM_SWR -DCONFIG_FMD_ENABLE -DCONFIG_SPI_CNSS_PROTO -DCONFIG_THQSPI_PROTO -DCONFIG_EXT_BUCK
 

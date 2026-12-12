@@ -8,6 +8,7 @@
 #include <cam_sensor_cmn_header.h>
 #include "cam_actuator_core.h"
 #include "cam_sensor_util.h"
+#include "cam_nezha_focus_trace.h"
 #include "cam_trace.h"
 #include "cam_common_util.h"
 #include "cam_packet_util.h"
@@ -59,6 +60,7 @@ static int32_t cam_actuator_power_up(struct cam_actuator_ctrl_t *a_ctrl)
 	struct cam_actuator_soc_private        *soc_private;
 	struct cam_sensor_power_ctrl_t         *power_info;
 	struct completion                      *i3c_probe_completion = NULL;
+	CAM_NEZHA_CCI_POWER_GUARD(&a_ctrl->io_master_info);
 
 	soc_private =
 		(struct cam_actuator_soc_private *)a_ctrl->soc_info.soc_private;
@@ -130,6 +132,7 @@ static int32_t cam_actuator_power_down(struct cam_actuator_ctrl_t *a_ctrl)
 	struct cam_sensor_power_ctrl_t *power_info;
 	struct cam_hw_soc_info *soc_info = &a_ctrl->soc_info;
 	struct cam_actuator_soc_private  *soc_private;
+	CAM_NEZHA_CCI_POWER_GUARD(&a_ctrl->io_master_info);
 
 	if (!a_ctrl) {
 		CAM_ERR(CAM_ACTUATOR, "failed: a_ctrl %pK", a_ctrl);
@@ -158,7 +161,7 @@ static int32_t cam_actuator_power_down(struct cam_actuator_ctrl_t *a_ctrl)
 
 static int32_t cam_actuator_i2c_modes_util(
 	struct camera_io_master *io_master_info,
-	struct i2c_settings_list *i2c_list)
+	struct i2c_settings_list *i2c_list, bool parking)
 {
 	int32_t rc = 0;
 	uint32_t i, size;
@@ -205,10 +208,10 @@ static int32_t cam_actuator_i2c_modes_util(
 			i2c_list->i2c_settings.addr_type,
 			i2c_list->i2c_settings.data_type,
 			i2c_list->i2c_settings.reg_setting[i].delay);
-			if (rc < 0) {
+			if (rc < 0 || (parking && rc == I2C_COMPARE_MISMATCH)) {
 				CAM_ERR(CAM_ACTUATOR,
 					"i2c poll apply setting Fail: %d", rc);
-				return rc;
+				return rc == I2C_COMPARE_MISMATCH ? -EIO : rc;
 			}
 		}
 	}
@@ -268,11 +271,15 @@ int32_t cam_actuator_apply_settings(struct cam_actuator_ctrl_t *a_ctrl,
 		&(i2c_set->list_head), list) {
 		rc = cam_actuator_i2c_modes_util(
 			&(a_ctrl->io_master_info),
-			i2c_list);
+			i2c_list, false);
+		cam_nezha_focus_trace("actuator", a_ctrl->soc_info.index,
+			i2c_set->request_id, i2c_list, rc);
 		if (rc < 0) {
 			CAM_ERR(CAM_ACTUATOR,
 				"Failed to apply settings: %d",
 				rc);
+			if (IS_ENABLED(CONFIG_TARGET_PRODUCT_NEZHA))
+				return rc;
 		} else {
 			CAM_DBG(CAM_ACTUATOR,
 				"Success:request ID: %d",
@@ -438,61 +445,47 @@ int32_t cam_actuator_publish_dev_info(struct cam_req_mgr_device_info *info)
 
 static int32_t cam_actuator_park_lens_cb(void *priv, void *data)
 {
-	int32_t rc = 0;
 	struct cam_actuator_ctrl_t *a_ctrl = priv;
-	struct cam_actuator_soc_private *soc_private = NULL;
-	struct cam_sensor_power_ctrl_t  *power_info = NULL;
-
-	if (!a_ctrl) {
-		CAM_ERR(CAM_ACTUATOR, "Invalid Args");
+	struct cam_actuator_soc_private *soc_private;
+	struct cam_sensor_power_ctrl_t *power_info;
+	int ret = 0, rc;
+	bool powered_down = false;
+	if (!a_ctrl)
 		return -EINVAL;
-	}
-
-	soc_private =
-		(struct cam_actuator_soc_private *)a_ctrl->soc_info.soc_private;
+	soc_private = a_ctrl->soc_info.soc_private;
 	power_info = &soc_private->power_info;
-
-	mutex_lock(&(a_ctrl->actuator_park_mutex));
-	CAM_DBG(CAM_ACTUATOR, "Actuator park start in state: %d",
-		a_ctrl->cam_act_state);
+	mutex_lock(&a_ctrl->actuator_park_mutex);
 	if (a_ctrl->cam_act_state < CAM_ACTUATOR_CONFIG) {
-		CAM_ERR(CAM_ACTUATOR, "Actuator park in invalid state: %d",
-			a_ctrl->cam_act_state);
-		rc = -EINVAL;
-		goto end;
+		ret = -EINVAL;
+		goto cleanup;
 	}
-
-	rc = cam_actuator_apply_settings(a_ctrl, &a_ctrl->i2c_data.config_settings);
-	/* Power off regulator and release cci even if the apply is failed */
-	if (rc < 0)
-		CAM_ERR(CAM_ACTUATOR, "Apply park lens settings failed");
-
+	ret = cam_actuator_apply_settings(a_ctrl,
+					  &a_ctrl->i2c_data.config_settings);
 	rc = cam_actuator_power_down(a_ctrl);
-	if (rc < 0) {
-		CAM_ERR(CAM_ACTUATOR, "Actuator power down failed");
-		goto delete_req;
+	if (!ret)
+		ret = rc;
+	if (!rc) {
+		powered_down = true;
+		a_ctrl->cam_act_state = a_ctrl->bridge_intf.device_hdl >= 0 ?
+			CAM_ACTUATOR_ACQUIRE : CAM_ACTUATOR_INIT;
 	}
-
-	a_ctrl->is_deferred_park_lens = false;
-	a_ctrl->cam_act_state = CAM_ACTUATOR_INIT;
-
-delete_req:
-	/* Delete the request even if the power down is failed */
+cleanup:
 	rc = delete_request(&a_ctrl->i2c_data.config_settings);
-	if (rc < 0)
-		CAM_ERR(CAM_ACTUATOR, "Fail in deleting the config settings");
-end:
-	CAM_MEM_FREE(power_info->power_setting);
-	CAM_MEM_FREE(power_info->power_down_setting);
-	power_info->power_setting = NULL;
-	power_info->power_down_setting = NULL;
-	power_info->power_down_setting_size = 0;
-	power_info->power_setting_size = 0;
-
-	CAM_DBG(CAM_ACTUATOR, "Actuator park end");
-	mutex_unlock(&(a_ctrl->actuator_park_mutex));
+	if (!ret)
+		ret = rc;
+	/* Keep the rail sequence for shutdown to retry a failed power-down. */
+	if (powered_down) {
+		CAM_MEM_FREE(power_info->power_setting);
+		CAM_MEM_FREE(power_info->power_down_setting);
+		power_info->power_setting = NULL;
+		power_info->power_down_setting = NULL;
+		power_info->power_setting_size = 0;
+		power_info->power_down_setting_size = 0;
+	}
+	WRITE_ONCE(a_ctrl->is_deferred_park_lens, false);
 	complete_all(&a_ctrl->park_lens_complete);
-	return rc;
+	mutex_unlock(&a_ctrl->actuator_park_mutex);
+	return ret;
 }
 
 static int cam_actuator_schedule_park_lens_task(
@@ -531,6 +524,180 @@ static int cam_actuator_wait_for_park_done(
 
 	return rc;
 }
+
+#if defined(CONFIG_TARGET_PRODUCT_NEZHA) && CONFIG_TARGET_PRODUCT_NEZHA
+/* Validate the complete descriptor before changing any supply. Roll back the
+ * preceding changes if a later regulator fails; never replace the first errno.
+ */
+static int cam_actuator_set_voltage(struct cam_actuator_ctrl_t *a_ctrl,
+				    const struct cam_cmd_buf_desc *desc)
+{
+	struct cam_hw_soc_info *soc;
+	struct cam_cmd_set_power_voltage *cmd = NULL;
+	uintptr_t address;
+	size_t size, count;
+	int index[MAX_POWER_CONFIG], old_uv[MAX_POWER_CONFIG];
+	int rc, rollback, i, j;
+	const char *name;
+	if (!a_ctrl)
+		return -EINVAL;
+	soc = &a_ctrl->soc_info;
+	if (!desc || a_ctrl->cam_act_state < CAM_ACTUATOR_CONFIG ||
+	    !desc->length || desc->length % sizeof(*cmd) ||
+	    desc->length / sizeof(*cmd) > MAX_POWER_CONFIG ||
+	    soc->num_rgltr <= 0 || soc->num_rgltr > CAM_SOC_MAX_REGULATOR)
+		return -EINVAL;
+	rc = cam_mem_get_cpu_buf(desc->mem_handle, &address, &size);
+	if (rc)
+		return rc;
+	if (desc->offset > size || desc->length > size - desc->offset) {
+		rc = -EINVAL;
+		goto put;
+	}
+	cmd = kmemdup((void *)(address + desc->offset), desc->length,
+		      GFP_KERNEL);
+	if (!cmd) {
+		rc = -ENOMEM;
+		goto put;
+	}
+	count = desc->length / sizeof(*cmd);
+	for (i = 0; i < count; i++) {
+		if (cmd[i].cmd_type !=
+			    CAMERA_SENSOR_POWER_CMD_TYPE_SET_VOLTAGE ||
+		    !cmd[i].voltage || cmd[i].voltage > INT_MAX) {
+			rc = -EINVAL;
+			goto put;
+		}
+		if (cmd[i].pin_type == SENSOR_BOB)
+			name = "cam_bob";
+		else if (cmd[i].pin_type == SENSOR_VAF)
+			name = "cam_vaf";
+		else {
+			rc = -EINVAL;
+			goto put;
+		}
+		for (j = 0; j < soc->num_rgltr; j++)
+			if (soc->rgltr_name[j] &&
+			    !strcmp(soc->rgltr_name[j], name))
+				break;
+		if (j == soc->num_rgltr || IS_ERR_OR_NULL(soc->rgltr[j])) {
+			rc = -ENODEV;
+			goto put;
+		}
+		index[i] = j;
+		rc = regulator_is_supported_voltage(
+			soc->rgltr[j], cmd[i].voltage, cmd[i].voltage);
+		if (rc <= 0) {
+			if (!rc)
+				rc = -ERANGE;
+			goto put;
+		}
+		old_uv[i] = regulator_get_voltage(soc->rgltr[j]);
+		if (old_uv[i] <= 0) {
+			rc = old_uv[i] ? old_uv[i] : -EIO;
+			goto put;
+		}
+	}
+	/* Release the imported buffer before sleeping on regulator transactions. */
+	cam_mem_put_cpu_buf(desc->mem_handle);
+	for (i = 0; i < count; i++) {
+		rc = regulator_set_voltage(soc->rgltr[index[i]], cmd[i].voltage,
+					   cmd[i].voltage);
+		if (rc) {
+			for (j = i; j >= 0; j--) {
+				rollback = regulator_set_voltage(
+					soc->rgltr[index[j]], old_uv[j],
+					old_uv[j]);
+				if (rollback)
+					CAM_ERR(CAM_ACTUATOR,
+						"Voltage rollback failed: %d",
+						rollback);
+			}
+			goto free;
+		}
+		if (cmd[i].delay_ms)
+			msleep(cmd[i].delay_ms);
+	}
+	rc = 0;
+	goto free;
+put:
+	cam_mem_put_cpu_buf(desc->mem_handle);
+free:
+	kfree(cmd);
+	return rc;
+}
+#endif
+
+#if defined(CONFIG_TARGET_PRODUCT_NEZHA) && CONFIG_TARGET_PRODUCT_NEZHA
+/* OEM park packets carry the same parsed I2C settings as the public driver.
+ * Complete the sequence and power-down under the caller's device mutex. This
+ * deliberately keeps ownership until completion instead of retaining a raw
+ * device pointer in an unjoined private parking thread. */
+/* The Nezha actuator allows 20 moves and settles for 10 ms by default. */
+static int cam_actuator_nezha_park_steps(struct cam_actuator_ctrl_t *ctrl,
+					struct i2c_settings_array *settings)
+{
+	struct i2c_settings_list *step;
+	unsigned int count = 0;
+	int ret;
+
+	if (list_empty(&settings->list_head))
+		return -EINVAL;
+	list_for_each_entry(step, &settings->list_head, list) {
+		unsigned int delay = step->i2c_settings.delay;
+
+		if (step->op_code != CAM_SENSOR_I2C_WRITE_RANDOM &&
+		    step->op_code != CAM_SENSOR_I2C_WRITE_SEQ &&
+		    step->op_code != CAM_SENSOR_I2C_WRITE_BURST &&
+		    step->op_code != CAM_SENSOR_I2C_POLL)
+			return -EOPNOTSUPP;
+		step->i2c_settings.delay = 0;
+		ret = cam_actuator_i2c_modes_util(&ctrl->io_master_info, step, true);
+		if (ret)
+			return ret == I2C_COMPARE_MISMATCH ? -EIO : ret;
+		msleep(delay > 10 && delay < 100 ? delay : 10);
+		/* 407 powers down after 20 moves, even with a longer table. */
+		if (++count == 20)
+			break;
+	}
+	return 0;
+}
+
+static int cam_actuator_nezha_park(struct cam_actuator_ctrl_t *ctrl,
+				   struct cam_cmd_buf_desc *desc)
+{
+	struct i2c_settings_array settings = { 0 };
+	int ret, rc;
+	if (!ctrl || !desc || !desc->length ||
+	    ctrl->cam_act_state < CAM_ACTUATOR_CONFIG)
+		return -EINVAL;
+	mutex_lock(&ctrl->actuator_park_mutex);
+	if (ctrl->is_deferred_park_lens) {
+		mutex_unlock(&ctrl->actuator_park_mutex);
+		return -EBUSY;
+	}
+
+	INIT_LIST_HEAD(&settings.list_head);
+	settings.is_settings_valid = 1;
+	ret = cam_sensor_i2c_command_parser(&ctrl->io_master_info, &settings,
+					    desc, 1, NULL);
+	if (ret)
+		goto cleanup;
+	ret = cam_actuator_nezha_park_steps(ctrl, &settings);
+	/* A failed movement still attempts power-down, preserving the first error. */
+	rc = cam_actuator_power_down(ctrl);
+	if (!rc)
+		ctrl->cam_act_state = CAM_ACTUATOR_ACQUIRE;
+	if (!ret)
+		ret = rc;
+cleanup:
+	rc = delete_request(&settings);
+	if (!ret)
+		ret = rc;
+	mutex_unlock(&ctrl->actuator_park_mutex);
+	return ret;
+}
+#endif
 
 int32_t cam_actuator_i2c_pkt_parse(struct cam_actuator_ctrl_t *a_ctrl,
 	void *arg)
@@ -763,6 +930,8 @@ int32_t cam_actuator_i2c_pkt_parse(struct cam_actuator_ctrl_t *a_ctrl,
 			goto end;
 		}
 		rc = cam_actuator_update_req_mgr(a_ctrl, csl_packet);
+		cam_nezha_focus_submit("actuator", a_ctrl->soc_info.index,
+			csl_packet->header.request_id, false, rc);
 		if (rc) {
 			CAM_ERR(CAM_ACTUATOR,
 				"Failed in adding request to request manager");
@@ -800,6 +969,8 @@ int32_t cam_actuator_i2c_pkt_parse(struct cam_actuator_ctrl_t *a_ctrl,
 		}
 
 		rc = cam_actuator_update_req_mgr(a_ctrl, csl_packet);
+		cam_nezha_focus_submit("actuator", a_ctrl->soc_info.index,
+			csl_packet->header.request_id, true, rc);
 		if (rc) {
 			CAM_ERR(CAM_ACTUATOR,
 				"Failed in adding request to request manager");
@@ -858,25 +1029,18 @@ int32_t cam_actuator_i2c_pkt_parse(struct cam_actuator_ctrl_t *a_ctrl,
 		cmd_desc = (struct cam_cmd_buf_desc *)(offset);
 		i2c_read_settings.is_settings_valid = 1;
 		i2c_read_settings.request_id = 0;
-		rc = cam_sensor_i2c_command_parser(&a_ctrl->io_master_info,
-			&i2c_read_settings,
-			cmd_desc, 1, io_cfg);
-		if (rc < 0) {
-			CAM_ERR(CAM_ACTUATOR,
-				"actuator read pkt parsing failed: %d", rc);
+		rc = cam_sensor_parse_lens_read(&a_ctrl->io_master_info,
+			&i2c_read_settings, cmd_desc, io_cfg, &a_ctrl->read_buf_list);
+		if (rc) {
+			CAM_ERR(CAM_ACTUATOR, "Failed to prepare lens read: %d", rc);
 			goto end;
 		}
 
-		rc = cam_sensor_util_add_read_buf_to_list(&(a_ctrl->read_buf_list),
-			io_cfg->mem_handle[0]);
-		if (rc < 0) {
-			CAM_ERR(CAM_ACTUATOR, "Add read buf to list failed rc:%d", rc);
-			goto end;
-		}
-
-		rc = cam_sensor_i2c_read_data(
+		rc = cam_sensor_i2c_read_lens_data(
 			&i2c_read_settings,
 			&a_ctrl->io_master_info);
+		cam_nezha_focus_reply("actuator", a_ctrl->soc_info.index,
+			csl_packet->header.request_id, &i2c_read_settings, rc);
 		if (rc < 0) {
 			CAM_ERR(CAM_ACTUATOR, "cannot read data, rc:%d", rc);
 			delete_request(&i2c_read_settings);
@@ -886,7 +1050,7 @@ int32_t cam_actuator_i2c_pkt_parse(struct cam_actuator_ctrl_t *a_ctrl,
 		if (csl_packet->num_io_configs > 1) {
 			rc = cam_sensor_util_get_current_qtimer_ns(&qtime_ns);
 			if (rc < 0) {
-				CAM_ERR(CAM_SENSOR, "failed to get qtimer rc:%d");
+				CAM_ERR(CAM_ACTUATOR, "failed to get qtimer rc:%d", rc);
 				delete_request(&i2c_read_settings);
 				goto end;
 			}
@@ -956,12 +1120,39 @@ int32_t cam_actuator_i2c_pkt_parse(struct cam_actuator_ctrl_t *a_ctrl,
 		rc = cam_actuator_schedule_park_lens_task(a_ctrl);
 		if (rc) {
 			CAM_ERR(CAM_ACTUATOR, "Worker task scheduling failed %d", rc);
+			a_ctrl->is_deferred_park_lens = false;
+			delete_request(i2c_reg_settings);
+			complete_all(&a_ctrl->park_lens_complete);
 			mutex_unlock(&(a_ctrl->actuator_park_mutex));
 			break;
 		}
 
 		mutex_unlock(&(a_ctrl->actuator_park_mutex));
 		break;
+#if defined(CONFIG_TARGET_PRODUCT_NEZHA) && CONFIG_TARGET_PRODUCT_NEZHA
+	case CAM_ACTUATOR_PACKET_OPCODE_SET_VOLTAGE:
+		if (csl_packet->num_cmd_buf != 1) {
+			rc = -EINVAL;
+			break;
+		}
+		offset = (uint32_t *)&csl_packet->payload_flex;
+		offset += csl_packet->cmd_buf_offset / sizeof(uint32_t);
+		cmd_desc = (struct cam_cmd_buf_desc *)offset;
+		rc = cam_actuator_set_voltage(a_ctrl, cmd_desc);
+		break;
+#endif
+#if defined(CONFIG_TARGET_PRODUCT_NEZHA) && CONFIG_TARGET_PRODUCT_NEZHA
+	case CAM_ACTUATOR_PACKET_OPCODE_MIPARK_LENS:
+		if (csl_packet->num_cmd_buf != 1) {
+			rc = -EINVAL;
+			break;
+		}
+		offset = (uint32_t *)&csl_packet->payload_flex;
+		offset += csl_packet->cmd_buf_offset / sizeof(uint32_t);
+		cmd_desc = (struct cam_cmd_buf_desc *)offset;
+		rc = cam_actuator_nezha_park(a_ctrl, cmd_desc);
+		break;
+#endif
 	default:
 		CAM_ERR(CAM_ACTUATOR, "Wrong Opcode: %d",
 			csl_packet->header.op_code & 0xFFFFFF);
@@ -988,13 +1179,11 @@ void cam_actuator_shutdown(struct cam_actuator_ctrl_t *a_ctrl)
 		"Actuator shutdown in state: %d is_deferred_park_lens: %d",
 		a_ctrl->cam_act_state, a_ctrl->is_deferred_park_lens);
 
-	if (a_ctrl->is_deferred_park_lens)
-		cam_actuator_wait_for_park_done(a_ctrl);
+	if (READ_ONCE(a_ctrl->is_deferred_park_lens))
+		wait_for_completion(&a_ctrl->park_lens_complete);
+	mutex_lock(&a_ctrl->actuator_park_mutex);
 
 	a_ctrl->is_deferred_park_lens = false;
-
-	if (a_ctrl->cam_act_state == CAM_ACTUATOR_INIT)
-		return;
 
 	if (a_ctrl->cam_act_state >= CAM_ACTUATOR_CONFIG) {
 		rc = cam_actuator_power_down(a_ctrl);
@@ -1003,7 +1192,7 @@ void cam_actuator_shutdown(struct cam_actuator_ctrl_t *a_ctrl)
 		a_ctrl->cam_act_state = CAM_ACTUATOR_ACQUIRE;
 	}
 
-	if (a_ctrl->cam_act_state >= CAM_ACTUATOR_ACQUIRE) {
+	if (a_ctrl->bridge_intf.device_hdl >= 0) {
 		rc = cam_destroy_device_hdl(a_ctrl->bridge_intf.device_hdl);
 		if (rc < 0)
 			CAM_ERR(CAM_ACTUATOR, "destroying  dhdl failed");
@@ -1021,6 +1210,7 @@ void cam_actuator_shutdown(struct cam_actuator_ctrl_t *a_ctrl)
 	a_ctrl->last_flush_req = 0;
 
 	a_ctrl->cam_act_state = CAM_ACTUATOR_INIT;
+	mutex_unlock(&a_ctrl->actuator_park_mutex);
 }
 
 int32_t cam_actuator_driver_cmd(struct cam_actuator_ctrl_t *a_ctrl,
@@ -1055,10 +1245,8 @@ int32_t cam_actuator_driver_cmd(struct cam_actuator_ctrl_t *a_ctrl,
 		struct cam_sensor_acquire_dev actuator_acq_dev;
 		struct cam_create_dev_hdl bridge_params;
 
-		if ((a_ctrl->cam_act_state != CAM_ACTUATOR_INIT) &&
-			a_ctrl->is_deferred_park_lens) {
-			CAM_DBG(CAM_ACTUATOR, "Wait for park done in state: %d",
-				a_ctrl->cam_act_state);
+		cam_nezha_focus_open("actuator", a_ctrl->soc_info.index);
+		if (READ_ONCE(a_ctrl->is_deferred_park_lens)) {
 			rc = cam_actuator_wait_for_park_done(a_ctrl);
 			if (rc)
 				goto release_mutex;
@@ -1072,7 +1260,8 @@ int32_t cam_actuator_driver_cmd(struct cam_actuator_ctrl_t *a_ctrl,
 		rc = copy_from_user(&actuator_acq_dev,
 			u64_to_user_ptr(cmd->handle),
 			sizeof(actuator_acq_dev));
-		if (rc < 0) {
+		if (rc) {
+			rc = -EFAULT;
 			CAM_ERR(CAM_ACTUATOR, "Failed Copying from user\n");
 			goto release_mutex;
 		}
@@ -1100,6 +1289,10 @@ int32_t cam_actuator_driver_cmd(struct cam_actuator_ctrl_t *a_ctrl,
 		if (copy_to_user(u64_to_user_ptr(cmd->handle),
 			&actuator_acq_dev,
 			sizeof(struct cam_sensor_acquire_dev))) {
+			if (!cam_destroy_device_hdl(a_ctrl->bridge_intf.device_hdl)) {
+				a_ctrl->bridge_intf.device_hdl = -1;
+				a_ctrl->bridge_intf.session_hdl = -1;
+			}
 			CAM_ERR(CAM_ACTUATOR, "Failed Copy to User");
 			rc = -EFAULT;
 			goto release_mutex;
@@ -1125,42 +1318,38 @@ int32_t cam_actuator_driver_cmd(struct cam_actuator_ctrl_t *a_ctrl,
 			goto release_mutex;
 		}
 
-		if (a_ctrl->cam_act_state == CAM_ACTUATOR_CONFIG) {
-			if (a_ctrl->is_deferred_park_lens) {
-				CAM_DBG(CAM_ACTUATOR, "Actuator park in deferred task");
-			} else {
-				rc = cam_actuator_power_down(a_ctrl);
-				if (rc < 0) {
-					CAM_ERR(CAM_ACTUATOR,
-						"Actuator Power Down Failed");
-					goto release_mutex;
-				}
-
-				a_ctrl->cam_act_state = CAM_ACTUATOR_INIT;
-				CAM_MEM_FREE(power_info->power_setting);
-				CAM_MEM_FREE(power_info->power_down_setting);
-				power_info->power_setting = NULL;
-				power_info->power_down_setting = NULL;
-				power_info->power_down_setting_size = 0;
-				power_info->power_setting_size = 0;
-			}
-		}
-
 		if (a_ctrl->bridge_intf.link_hdl != -1) {
-			CAM_ERR(CAM_ACTUATOR,
-				"Device [%d] still active on link 0x%x",
-				a_ctrl->cam_act_state,
-				a_ctrl->bridge_intf.link_hdl);
 			rc = -EAGAIN;
 			goto release_mutex;
 		}
-
-		rc = cam_destroy_device_hdl(a_ctrl->bridge_intf.device_hdl);
-		if (rc < 0)
-			CAM_ERR(CAM_ACTUATOR, "destroying the device hdl");
-		a_ctrl->bridge_intf.device_hdl = -1;
-		a_ctrl->bridge_intf.link_hdl = -1;
-		a_ctrl->bridge_intf.session_hdl = -1;
+		if (READ_ONCE(a_ctrl->is_deferred_park_lens)) {
+			rc = cam_actuator_wait_for_park_done(a_ctrl);
+			if (rc)
+				goto release_mutex;
+		}
+		/* The park worker never takes actuator_mutex. */
+		mutex_lock(&a_ctrl->actuator_park_mutex);
+		if (a_ctrl->cam_act_state == CAM_ACTUATOR_CONFIG) {
+			rc = cam_actuator_power_down(a_ctrl);
+			if (!rc)
+				a_ctrl->cam_act_state = CAM_ACTUATOR_ACQUIRE;
+		}
+		if (!rc)
+			rc = cam_destroy_device_hdl(a_ctrl->bridge_intf.device_hdl);
+		if (!rc) {
+			CAM_MEM_FREE(power_info->power_setting);
+			CAM_MEM_FREE(power_info->power_down_setting);
+			power_info->power_setting = NULL;
+			power_info->power_down_setting = NULL;
+			power_info->power_setting_size = 0;
+			power_info->power_down_setting_size = 0;
+			a_ctrl->bridge_intf.device_hdl = -1;
+			a_ctrl->bridge_intf.session_hdl = -1;
+			a_ctrl->cam_act_state = CAM_ACTUATOR_INIT;
+		}
+		mutex_unlock(&a_ctrl->actuator_park_mutex);
+		if (rc)
+			goto release_mutex;
 		a_ctrl->last_flush_req = 0;
 	}
 		break;
@@ -1232,6 +1421,8 @@ int32_t cam_actuator_driver_cmd(struct cam_actuator_ctrl_t *a_ctrl,
 
 		if (a_ctrl->setting_apply_state ==
 			ACT_APPLY_SETTINGS_NOW) {
+			int cleanup;
+
 			rc = cam_actuator_apply_settings(a_ctrl,
 				&a_ctrl->i2c_data.init_settings);
 			if ((rc == -EAGAIN) &&
@@ -1247,14 +1438,11 @@ int32_t cam_actuator_driver_cmd(struct cam_actuator_ctrl_t *a_ctrl,
 				CAM_ERR(CAM_ACTUATOR,
 					"Failed to apply Init settings: rc = %d",
 					rc);
-			/* Delete the request even if the apply is failed */
-			rc = delete_request(&a_ctrl->i2c_data.init_settings);
-			if (rc < 0) {
-				CAM_ERR(CAM_ACTUATOR,
-					"Failed in Deleting the Init Pkt: %d",
-					rc);
-				goto release_mutex;
-			}
+			cleanup = delete_request(&a_ctrl->i2c_data.init_settings);
+			if (cleanup < 0)
+				CAM_ERR(CAM_ACTUATOR, "Failed to free move settings: %d", cleanup);
+			if (!IS_ENABLED(CONFIG_TARGET_PRODUCT_NEZHA) || rc >= 0)
+				rc = cleanup;
 		}
 	}
 		break;

@@ -27,6 +27,7 @@
 #include <linux/leds-qti-flash.h>
 #endif
 #include <linux/hrtimer.h>
+#include <linux/workqueue.h>
 
 #include "cam_req_mgr_util.h"
 #include "cam_req_mgr_interface.h"
@@ -49,11 +50,9 @@
 #define CAM_FLASH_PACKET_OPCODE_INIT                 0
 #define CAM_FLASH_PACKET_OPCODE_SET_OPS              1
 #define CAM_FLASH_PACKET_OPCODE_NON_REALTIME_SET_OPS 2
-#define CAM_FLASH_WORKER_NUM_TASK                    1
 #define CAM_FLASH_PACKET_OPCODE_STREAM_OFF           3
 #define CAM_FLASH_PACKET_OPCODE_INIT_FIRE            4
 
-#define CAM_FLASH_WQ_NAME_SIZE  32
 
 struct cam_flash_ctrl;
 
@@ -73,13 +72,6 @@ enum cam_flash_flush_type {
 	FLUSH_ALL = 0,
 	FLUSH_REQ,
 	FLUSH_MAX,
-};
-
-enum hrtimer_state {
-	TIMER_STATE_INVALID = 0,
-	TIMER_STATE_INIT,
-	TIMER_STATE_DEINIT,
-	TIMER_STATE_MAX,
 };
 
 /**
@@ -130,8 +122,8 @@ struct cam_flash_init_packet {
  * @led_off_delay_ms      : LED off time in milisec
  * @opcode                : Command buffer opcode
  * @led_current_ma[]      : LED current array in miliamps
- * @flash_active_time_ms  : Flash_On time with precise flash
- * @flash_on_wait_time_ms : Flash on wait time with precise flash
+ * @flash_active_time_ns  : Active pulse in nanoseconds
+ * @flash_on_wait_time_ns : Delay before timed main flash in nanoseconds
  */
 struct cam_flash_frame_setting {
 	struct cam_flash_common_attr cmn_attr;
@@ -140,8 +132,8 @@ struct cam_flash_frame_setting {
 	uint16_t                     led_off_delay_ms;
 	int8_t                       opcode;
 	uint32_t                     led_current_ma[CAM_FLASH_MAX_LED_TRIGGERS];
-	uint64_t                     flash_active_time_ms;
-	uint64_t                     flash_on_wait_time_ms;
+	uint64_t                     flash_active_time_ns;
+	uint64_t                     flash_on_wait_time_ns;
 };
 
 /**
@@ -171,24 +163,18 @@ struct cam_flash_private_soc {
 	uint32_t     flash_type;
 };
 
-/**
- *  struct precise_flash_ctrl_t
- * @on_timer            : Flash ON HR Timer
- * @off_timer           : Flash OFF HR Timer
- * @on_time_ms          : Flash ON Time in ms
- * @off_time_ms         : Flash OFF Time in ms
- * @enabled             : Precise Flash enable/disable flag
- * @timer_state         : HR Timer State: INIT/DEINIT
- * @timer_worker_ctx    : Start Timer worker
- */
+/* Direct PMIC pulse. Request context drains both works before reuse. */
 struct precise_flash_ctrl_t {
-	struct hrtimer                       on_timer;
-	struct hrtimer                       off_timer;
-	u64                                  on_time_ms;
-	u64                                  off_time_ms;
-	bool                                 enabled;
-	enum hrtimer_state                   timer_state;
-	void                                *timer_worker_ctx;
+	struct hrtimer on_timer;
+	struct hrtimer off_timer;
+	struct work_struct on_work;
+	struct work_struct off_work;
+	unsigned long selected;
+	unsigned long active;
+	u64 duration_ns;
+	u64 request_id;
+	bool torch;
+	enum led_brightness brightness[CAM_FLASH_MAX_LED_TRIGGERS];
 };
 
 struct cam_flash_func_tbl {
