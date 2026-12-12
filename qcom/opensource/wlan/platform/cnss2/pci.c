@@ -1099,13 +1099,22 @@ static bool cnss_mhi_scan_rddm_cookie(struct cnss_pci_data *pci_priv,
 static int cnss_mhi_pm_fast_suspend(struct cnss_pci_data *pci_priv,
 				    bool notify_clients)
 {
+#if IS_ENABLED(MHI_HAS_PCIE_DRV_PM)
+	return mhi_pm_drv_suspend(pci_priv->mhi_ctrl,
+				  pci_priv->plat_priv->ctrl_params.mhi_m2_timeout);
+#else
 	return -EOPNOTSUPP;
+#endif
 }
 
 static int cnss_mhi_pm_fast_resume(struct cnss_pci_data *pci_priv,
 				   bool notify_clients)
 {
+#if IS_ENABLED(MHI_HAS_PCIE_DRV_PM)
+	return mhi_pm_drv_resume(pci_priv->mhi_ctrl);
+#else
 	return -EOPNOTSUPP;
+#endif
 }
 
 static void cnss_mhi_set_m2_timeout_ms(struct cnss_pci_data *pci_priv,
@@ -5069,6 +5078,38 @@ int cnss_pci_resume_bus(struct cnss_pci_data *pci_priv)
 	return 0;
 }
 
+/* Latch the selected backend through resume, including failed attempts.
+ * Its connection status may change while firmware owns the link.
+ */
+static int cnss_pci_select_drv(struct cnss_pci_data *pci_priv)
+{
+	struct cnss_plat_data *plat_priv = pci_priv->plat_priv;
+
+	if (test_bit(CNSS_MHI_SUSPEND, &pci_priv->mhi_state))
+		return pci_priv->pci_link_state == PCI_LINK_DOWN ? 0 : -EBUSY;
+
+	pci_priv->drv_connected_last = 0;
+	if (!pci_priv->drv_supported ||
+	    test_bit(DISABLE_DRV, &plat_priv->ctrl_params.quirks))
+		return 0;
+
+	/* Once advertised, don't silently switch to a different FW contract. */
+	if (!cnss_pci_get_drv_connected(pci_priv)) {
+		dev_warn_once(&pci_priv->pci_dev->dev,
+			      "PCIe DRV not connected, deferring suspend\n");
+		return -EAGAIN;
+	}
+
+	pci_priv->drv_connected_last = 1;
+	return 0;
+}
+
+static void cnss_pci_finish_drv(struct cnss_pci_data *pci_priv)
+{
+	if (!test_bit(CNSS_MHI_SUSPEND, &pci_priv->mhi_state))
+		pci_priv->drv_connected_last = 0;
+}
+
 static int cnss_pci_suspend(struct device *dev)
 {
 	int ret = 0;
@@ -5118,16 +5159,9 @@ static int cnss_pci_suspend(struct device *dev)
 		}
 	}
 
-	if (!test_bit(DISABLE_DRV, &plat_priv->ctrl_params.quirks) &&
-	    pci_priv->drv_supported) {
-		pci_priv->drv_connected_last =
-			cnss_pci_get_drv_connected(pci_priv);
-		if (!pci_priv->drv_connected_last) {
-			cnss_pr_dbg("Firmware does not support non-DRV suspend, reject\n");
-			ret = -EAGAIN;
-			goto out;
-		}
-	}
+	ret = cnss_pci_select_drv(pci_priv);
+	if (ret)
+		goto out;
 
 	set_bit(CNSS_IN_SUSPEND_RESUME, &plat_priv->driver_state);
 
@@ -5158,15 +5192,19 @@ static int cnss_pci_suspend(struct device *dev)
 
 	cnss_pci_set_monitor_wake_intr(pci_priv, false);
 
-	cnss_pr_info("WoW Entry. pcie_time_sync_offset = %llu",
-		     plat_priv->pcie_time_sync_offset);
+	cnss_pr_info("WoW Entry. pcie_time_sync_offset = %llu mode=%s\n",
+		     plat_priv->pcie_time_sync_offset,
+		     pci_priv->disable_pc ? "active" :
+		     (pci_priv->drv_connected_last ? "DRV" : "M3"));
 
 	return 0;
 
 resume_driver:
-	cnss_pci_resume_driver(pci_priv);
+	/* Failed bus rollback leaves MHI suspended. Do not access it. */
+	if (!test_bit(CNSS_MHI_SUSPEND, &pci_priv->mhi_state))
+		cnss_pci_resume_driver(pci_priv);
 clear_flag:
-	pci_priv->drv_connected_last = 0;
+	cnss_pci_finish_drv(pci_priv);
 	clear_bit(CNSS_IN_SUSPEND_RESUME, &plat_priv->driver_state);
 out:
 	return ret;
@@ -5209,7 +5247,7 @@ static int cnss_pci_resume(struct device *dev)
 	ret = cnss_pci_resume_driver(pci_priv);
 
 clear_flag:
-	pci_priv->drv_connected_last = 0;
+	cnss_pci_finish_drv(pci_priv);
 	clear_bit(CNSS_IN_SUSPEND_RESUME, &plat_priv->driver_state);
 
 out:
@@ -5343,15 +5381,9 @@ static int cnss_pci_runtime_suspend(struct device *dev)
 		return -EAGAIN;
 	}
 
-	if (!test_bit(DISABLE_DRV, &plat_priv->ctrl_params.quirks) &&
-	    pci_priv->drv_supported) {
-		pci_priv->drv_connected_last =
-			cnss_pci_get_drv_connected(pci_priv);
-		if (!pci_priv->drv_connected_last) {
-			cnss_pr_dbg("Firmware does not support non-DRV suspend, reject\n");
-			return -EAGAIN;
-		}
-	}
+	ret = cnss_pci_select_drv(pci_priv);
+	if (ret)
+		return ret;
 
 	cnss_pr_vdbg("Runtime suspend start\n");
 
@@ -5369,7 +5401,7 @@ static int cnss_pci_runtime_suspend(struct device *dev)
 	}
 
 	if (ret)
-		pci_priv->drv_connected_last = 0;
+		cnss_pci_finish_drv(pci_priv);
 
 	cnss_pr_vdbg("Runtime suspend status: %d\n", ret);
 
@@ -5422,7 +5454,7 @@ static int cnss_pci_runtime_resume(struct device *dev)
 		 * For those cases do auto resume from CNSS.
 		 */
 		if (!ret && cnss_pci_get_auto_suspended(pci_priv))
-			cnss_auto_resume(dev);
+			ret = cnss_auto_resume(dev);
 	} else {
 		ret = cnss_auto_resume(dev);
 	}

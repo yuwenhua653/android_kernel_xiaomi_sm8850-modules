@@ -160,33 +160,43 @@ void cnss_pci_update_drv_supported(struct cnss_pci_data *pci_priv)
 	struct device_node *root_of_node;
 	bool drv_supported = false;
 
-	/* DRV keeps MHI active while the PCIe link is handed to the DSP.
-	 * It requires the vendor fast suspend/resume pair, not just the
-	 * controller's DT capability. Without MHI_BUS_MISC these helpers
-	 * return -EOPNOTSUPP. Do not negotiate DRV with firmware in that
-	 * configuration; use the existing non-DRV M3/D3 suspend path.
-	 */
+	/* Never advertise DRV to firmware with the unsupported fast-PM stubs. */
 	pci_priv->drv_supported = false;
 	plat_priv->cap.cap_flag &= ~CNSS_HAS_DRV_SUPPORT;
 	cnss_clear_feature_list(plat_priv, CNSS_DRV_SUPPORT_V01);
-	if (!IS_ENABLED(CONFIG_MHI_BUS_MISC)) {
+	if (!IS_ENABLED(CONFIG_MHI_BUS_MISC) && !IS_ENABLED(MHI_HAS_PCIE_DRV_PM)) {
 		cnss_pr_info("PCIe DRV unavailable without MHI fast PM; use M3 suspend\n");
 		return;
 	}
 
 	if (!root_port) {
-		cnss_pr_err("PCIe DRV is not supported as root port is null\n");
-		pci_priv->drv_supported = false;
+		cnss_pr_info("PCIe DRV unavailable without a root port; use M3 suspend\n");
 		return;
 	}
 
 	root_of_node = root_port->dev.of_node;
+	if (IS_ENABLED(CONFIG_MHI_BUS_MISC)) {
+		if (root_of_node && root_of_node->parent)
+			drv_supported = of_property_read_bool(root_of_node->parent,
+							      "qcom,drv-supported") ||
+					of_property_read_bool(root_of_node->parent,
+							      "qcom,drv-name");
+	} else {
+		/* The native backend handles the hardware CESTA sequencer,
+		 * not legacy RPMSG/LPASS DRV or RC-managed power control.
+		 */
+		const char *name;
+		struct device_node *rc = root_port->bus->dev.of_node;
 
-	if (root_of_node && root_of_node->parent) {
-		drv_supported = of_property_read_bool(root_of_node->parent,
-						      "qcom,drv-supported") ||
-				of_property_read_bool(root_of_node->parent,
-						      "qcom,drv-name");
+		drv_supported = pci_priv->device_id == PEACH_DEVICE_ID &&
+			!plat_priv->rc_pm_control &&
+			!test_bit(DISABLE_DRV, &plat_priv->ctrl_params.quirks) &&
+			(of_machine_is_compatible("qcom,canoe") ||
+			 of_machine_is_compatible("qcom,canoep")) &&
+			rc && !of_property_read_string(rc, "qcom,drv-name", &name) &&
+			!strcmp(name, "cesta");
+		cnss_pr_info("WLAN PCIe PM: %s\n", drv_supported ?
+			     "Peach CESTA DRV available" : "ordinary M3/D3");
 	}
 
 	cnss_pr_dbg("PCIe DRV is %s\n",
@@ -254,11 +264,11 @@ static void cnss_pci_event_cb(struct msm_pcie_notify *notify)
 		complete(&pci_priv->wake_event_complete);
 		break;
 	case MSM_PCIE_EVENT_DRV_CONNECT:
-		cnss_pr_dbg("DRV subsystem is connected\n");
+		cnss_pr_info("PCIe DRV connected\n");
 		cnss_pci_set_drv_connected(pci_priv, 1);
 		break;
 	case MSM_PCIE_EVENT_DRV_DISCONNECT:
-		cnss_pr_dbg("DRV subsystem is disconnected\n");
+		cnss_pr_info("PCIe DRV disconnected\n");
 		if (cnss_pci_get_auto_suspended(pci_priv))
 			cnss_pci_pm_request_resume(pci_priv);
 		cnss_pci_set_drv_connected(pci_priv, 0);
@@ -403,8 +413,14 @@ retry:
 		 * enumeration time and on every MHI bus bandwidth change.
 		 */
 		if (pci_priv->drv_connected_last &&
-		    pci_priv->cur_link_speed > PCI_EXP_LNKSTA_CLS_5_0GB)
-			cnss_set_pci_link_status(pci_priv, PCI_GEN2);
+		    pci_priv->cur_link_speed > PCI_EXP_LNKSTA_CLS_5_0GB) {
+			ret = cnss_set_pci_link_status(pci_priv, PCI_GEN2);
+			if (ret) {
+				cnss_pr_err("Failed to downshift link for DRV: %d\n", ret);
+				cnss_set_pci_link_status(pci_priv, PCI_DEF);
+				return ret;
+			}
+		}
 
 		ret = cnss_pci_set_link_down(pci_priv);
 	}
