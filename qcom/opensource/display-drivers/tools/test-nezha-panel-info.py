@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""Check the sysfs text used to select each P1 brightness profile."""
+"""Check the P1 panel aliases and the read-only flatmode sysfs interface."""
 
 from pathlib import Path
 import os
@@ -17,10 +17,11 @@ def extract(start, stop="\n}"):
 
 
 assert "static DEVICE_ATTR_RO(panel_info);" in text
+assert "static DEVICE_ATTR_RO(flatmode_check);" in text
 for board in ("myron", "nezha"):
     group = extract("static struct attribute *" + board + "_clone_attrs[]")
     assert ("dev_attr_panel_info" in group) == (board == "nezha")
-    assert ("dev_attr_flatmode_check" in group) == (board == "myron")
+    assert group.count("&dev_attr_flatmode_check.attr,") == 1
 assert "state->p1_alias = p1;" in text
 assert "p1 = nezha_panel_alias(display->panel->name);" in text
 
@@ -33,8 +34,11 @@ code = r"""
 #include <sys/types.h>
 #define IS_ENABLED(x) (x)
 #define sysfs_emit(buf, ...) snprintf(buf, 4096, __VA_ARGS__)
+#define pr_debug(...) ((void)0)
+struct dsi_display { int display_lock; };
 struct myron_clone {
     int lock;
+    struct dsi_display *owner;
     const char *p1_alias;
     bool active;
 };
@@ -42,10 +46,24 @@ struct device { struct myron_clone *data; };
 struct device_attribute;
 #define dev_get_drvdata(d) ((d)->data)
 static void mutex_lock(int *lock) { assert(!*lock); *lock = 1; }
+static bool mutex_trylock(int *lock) {
+    if (*lock) return false;
+    mutex_lock(lock);
+    return true;
+}
 static void mutex_unlock(int *lock) { assert(*lock); *lock = 0; }
+static int reads, read_error;
+static bool matched;
+static int myron_dsi_flatmode_check_locked(struct dsi_display *display, bool *status) {
+    assert(display->display_lock);
+    ++reads;
+    *status = !read_error && matched;
+    return read_error;
+}
 """
 code += extract("static const char *nezha_panel_alias(")
 code += extract("static ssize_t panel_info_show(")
+code += extract("static ssize_t flatmode_check_show(")
 code += r"""
 static void check(const char *name, const char *expected)
 {
@@ -64,8 +82,29 @@ static void check(const char *name, const char *expected)
     }
     assert(!s.lock);
 }
+static void check_flatmode(void)
+{
+    struct dsi_display display = {0};
+    struct myron_clone s = {.owner = &display};
+    struct device d = {&s};
+    char buf[4096] = {0};
+
+    assert(flatmode_check_show(&d, NULL, buf) == -ENODEV && !reads && !s.lock);
+    s.active = true;
+    display.display_lock = 1;
+    assert(flatmode_check_show(&d, NULL, buf) == 2 && !strcmp(buf, "0\n"));
+    assert(!reads && display.display_lock && !s.lock);
+    display.display_lock = 0;
+    assert(flatmode_check_show(&d, NULL, buf) == 2 && !strcmp(buf, "0\n"));
+    matched = true;
+    assert(flatmode_check_show(&d, NULL, buf) == 2 && !strcmp(buf, "1\n"));
+    read_error = -EIO;
+    assert(flatmode_check_show(&d, NULL, buf) == 2 && !strcmp(buf, "0\n"));
+    assert(reads == 3 && !s.lock && !display.display_lock);
+}
 int main(void)
 {
+    check_flatmode();
     check("xiaomi p1 42 02 0a prim cmd mode dsc dsi panel",
           "panel_name=mdss_dsi_p1_42_02_0a_prim_dsc_cmd\n");
     check("xiaomi p1 42 0d 0b prim cmd mode dsc dsi panel",
@@ -83,4 +122,4 @@ with tempfile.TemporaryDirectory() as tmp:
                         "-x", "c", "-", "-o", out], input=code, text=True, check=True)
         subprocess.run([out], check=True)
 
-print("PASS P1 panel_info names, group selection, inactive and non-P1 rejection")
+print("PASS P1 aliases, both flatmode groups, status, read error, busy and detached reads")

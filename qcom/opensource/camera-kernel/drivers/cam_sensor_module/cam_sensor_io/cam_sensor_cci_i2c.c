@@ -17,7 +17,7 @@ int32_t cam_cci_i2c_read(struct cam_sensor_cci_client *cci_client,
 {
 	int32_t rc = -EINVAL;
 	unsigned char buf[CAMERA_SENSOR_I2C_TYPE_DWORD];
-	struct cam_cci_ctrl cci_ctrl;
+	struct cam_cci_ctrl cci_ctrl = { .status = -EFAULT };
 
 	if (addr_type <= CAMERA_SENSOR_I2C_TYPE_INVALID
 		|| addr_type >= CAMERA_SENSOR_I2C_TYPE_MAX
@@ -44,6 +44,8 @@ int32_t cam_cci_i2c_read(struct cam_sensor_cci_client *cci_client,
 	}
 
 	rc = cci_ctrl.status;
+	if (rc < 0)
+		return rc;
 	if (data_type == CAMERA_SENSOR_I2C_TYPE_BYTE)
 		*data = buf[0];
 	else if (data_type == CAMERA_SENSOR_I2C_TYPE_WORD)
@@ -51,7 +53,7 @@ int32_t cam_cci_i2c_read(struct cam_sensor_cci_client *cci_client,
 	else if (data_type == CAMERA_SENSOR_I2C_TYPE_3B)
 		*data = buf[0] << 16 | buf[1] << 8 | buf[2];
 	else
-		*data = buf[0] << 24 | buf[1] << 16 |
+		*data = (uint32_t)buf[0] << 24 | buf[1] << 16 |
 			buf[2] << 8 | buf[3];
 
 	return rc;
@@ -66,7 +68,7 @@ int32_t cam_camera_cci_i2c_read_seq(struct cam_sensor_cci_client *cci_client,
 	int32_t                    rc = -EFAULT;
 	unsigned char             *buf = NULL;
 	int                        i = 0;
-	struct cam_cci_ctrl        cci_ctrl;
+	struct cam_cci_ctrl        cci_ctrl = { .status = -EFAULT };
 
 	if ((addr_type >= CAMERA_SENSOR_I2C_TYPE_MAX)
 		|| (data_type >= CAMERA_SENSOR_I2C_TYPE_MAX)
@@ -87,7 +89,6 @@ int32_t cam_camera_cci_i2c_read_seq(struct cam_sensor_cci_client *cci_client,
 	cci_ctrl.cfg.cci_i2c_read_cfg.data_type = data_type;
 	cci_ctrl.cfg.cci_i2c_read_cfg.data = buf;
 	cci_ctrl.cfg.cci_i2c_read_cfg.num_byte = num_byte;
-	cci_ctrl.status = -EFAULT;
 	rc = cam_cci_client_ops(cci_client->cci_subdev, VIDIOC_MSM_CCI_CFG,
 		&cci_ctrl);
 	if (rc < 0) {
@@ -96,6 +97,8 @@ int32_t cam_camera_cci_i2c_read_seq(struct cam_sensor_cci_client *cci_client,
 	}
 	rc = cci_ctrl.status;
 	CAM_DBG(CAM_SENSOR_IO, "addr = 0x%x, rc = %d", addr, rc);
+	if (rc < 0)
+		goto end;
 	for (i = 0; i < num_byte; i++) {
 		data[i] = buf[i];
 		CAM_DBG(CAM_SENSOR_IO, "Byte %d: Data: 0x%x\n", i, data[i]);

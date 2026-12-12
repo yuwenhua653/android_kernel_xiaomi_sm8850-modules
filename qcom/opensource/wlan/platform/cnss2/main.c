@@ -7694,7 +7694,7 @@ static int cnss_tcdev_get_cur_state(struct thermal_cooling_device *tcdev,
 	}
 
 	cnss_tcdev = tcdev->devdata;
-	*thermal_state = cnss_tcdev->curr_thermal_state;
+	*thermal_state = READ_ONCE(cnss_tcdev->curr_thermal_state);
 
 	return 0;
 }
@@ -7713,6 +7713,8 @@ static int cnss_tcdev_set_cur_state(struct thermal_cooling_device *tcdev,
 
 	cnss_tcdev = tcdev->devdata;
 
+	if (!plat_priv)
+		return -ENODEV;
 	if (thermal_state > cnss_tcdev->max_thermal_state)
 		return -EINVAL;
 
@@ -7724,7 +7726,7 @@ static int cnss_tcdev_set_cur_state(struct thermal_cooling_device *tcdev,
 					    thermal_state,
 					    cnss_tcdev->tcdev_id);
 	if (!ret)
-		cnss_tcdev->curr_thermal_state = thermal_state;
+		WRITE_ONCE(cnss_tcdev->curr_thermal_state, thermal_state);
 	mutex_unlock(&plat_priv->tcdev_lock);
 	if (ret) {
 		cnss_pr_err("Setting Current Thermal State Failed: %d,for cdev id %d",
@@ -7769,7 +7771,7 @@ int cnss_thermal_cdev_register(struct device *dev, unsigned long max_state,
 
 	dev_node = of_find_node_by_name(NULL, cdev_node_name);
 	if (!dev_node) {
-		cnss_pr_err("Failed to get cooling device node\n");
+		cnss_pr_err("Failed to get cooling device node %s\n", cdev_node_name);
 		kfree(cnss_tcdev);
 		return -EINVAL;
 	}
@@ -7782,11 +7784,13 @@ int cnss_thermal_cdev_register(struct device *dev, unsigned long max_state,
 								       cnss_tcdev,
 								       &cnss_cooling_ops);
 		if (IS_ERR_OR_NULL(cnss_tcdev->tcdev)) {
-			ret = PTR_ERR(cnss_tcdev->tcdev);
+			ret = cnss_tcdev->tcdev ? PTR_ERR(cnss_tcdev->tcdev) : -ENODEV;
 			cnss_pr_err("Cooling device register failed: %d, for cdev id %d\n",
 				    ret, cnss_tcdev->tcdev_id);
+			of_node_put(dev_node);
 			kfree(cnss_tcdev);
 		} else {
+			cnss_tcdev->dev_node = dev_node;
 			cnss_pr_dbg("Cooling device registered for cdev id %d",
 				    cnss_tcdev->tcdev_id);
 			mutex_lock(&priv->tcdev_lock);
@@ -7796,6 +7800,7 @@ int cnss_thermal_cdev_register(struct device *dev, unsigned long max_state,
 		}
 	} else {
 		cnss_pr_dbg("Cooling device registration not supported");
+		of_node_put(dev_node);
 		kfree(cnss_tcdev);
 		ret = -EOPNOTSUPP;
 	}
@@ -7815,13 +7820,16 @@ void cnss_thermal_cdev_unregister(struct device *dev, int tcdev_id)
 	}
 
 	mutex_lock(&priv->tcdev_lock);
-	while (!list_empty(&priv->cnss_tcdev_list)) {
-		cnss_tcdev = list_first_entry(&priv->cnss_tcdev_list,
-					      struct cnss_thermal_cdev,
-					      tcdev_list);
-		thermal_cooling_device_unregister(cnss_tcdev->tcdev);
+	list_for_each_entry(cnss_tcdev, &priv->cnss_tcdev_list, tcdev_list) {
+		if (cnss_tcdev->tcdev_id != tcdev_id)
+			continue;
 		list_del(&cnss_tcdev->tcdev_list);
+		mutex_unlock(&priv->tcdev_lock);
+		/* The thermal core can wait for a callback taking tcdev_lock. */
+		thermal_cooling_device_unregister(cnss_tcdev->tcdev);
+		of_node_put(cnss_tcdev->dev_node);
 		kfree(cnss_tcdev);
+		return;
 	}
 	mutex_unlock(&priv->tcdev_lock);
 }

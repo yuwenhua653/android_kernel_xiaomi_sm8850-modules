@@ -66,7 +66,6 @@ static int cam_eeprom_read_memory(struct cam_eeprom_ctrl_t *e_ctrl,
 	struct cam_eeprom_memory_map_t    *emap = block->map;
 	struct cam_eeprom_soc_private     *eb_info = NULL;
 	uint8_t                           *memptr = block->mapdata;
-	bool                               nezha_tele;
 	unsigned int                       sw_waits = 0;
 
 	if (!e_ctrl) {
@@ -75,8 +74,6 @@ static int cam_eeprom_read_memory(struct cam_eeprom_ctrl_t *e_ctrl,
 	}
 
 	eb_info = (struct cam_eeprom_soc_private *)e_ctrl->soc_info.soc_private;
-	nezha_tele = IS_ENABLED(CONFIG_TARGET_PRODUCT_NEZHA) &&
-		e_ctrl->soc_info.index == 3;
 
 	for (j = 0; j < block->num_map; j++) {
 		CAM_DBG(CAM_EEPROM, "slave-addr = 0x%X", emap[j].saddr);
@@ -99,7 +96,8 @@ static int cam_eeprom_read_memory(struct cam_eeprom_ctrl_t *e_ctrl,
 			i2c_reg_array.reg_addr = emap[j].page.addr;
 			i2c_reg_array.reg_data = emap[j].page.data;
 			i2c_reg_array.delay = emap[j].page.delay;
-			if (nezha_tele && emap[j].page_sw_delay && emap[j].page.delay) {
+			if (IS_ENABLED(CONFIG_TARGET_PRODUCT_NEZHA) &&
+			    emap[j].page_sw_delay && emap[j].page.delay) {
 				/* 407 uses a millisecond wait after the bus transfer. */
 				i2c_reg_settings.delay = emap[j].page.delay;
 				i2c_reg_array.delay = 0;
@@ -140,6 +138,9 @@ static int cam_eeprom_read_memory(struct cam_eeprom_ctrl_t *e_ctrl,
 				emap[j].poll.data_type,
 				emap[j].poll.delay);
 			rc = cam_nezha_tele_poll_retry(e_ctrl, &emap[j], rc);
+			/* The bus poll reports a final compare mismatch as +1. */
+			if (rc == I2C_COMPARE_MISMATCH)
+				rc = -ETIMEDOUT;
 			if (rc) {
 				CAM_ERR(CAM_EEPROM, "slot:%u map:%d reg:0x%x poll failed rc %d",
 					e_ctrl->soc_info.index, j, emap[j].poll.addr, rc);
@@ -179,7 +180,10 @@ static int cam_eeprom_read_memory(struct cam_eeprom_ctrl_t *e_ctrl,
 			}
 		}
 	}
-	if (nezha_tele)
+	if (IS_ENABLED(CONFIG_TARGET_PRODUCT_NEZHA) && e_ctrl->soc_info.index == 0)
+		CAM_INFO(CAM_EEPROM, "slot 0 EEPROM read %u bytes, %u software waits",
+			block->num_data, sw_waits);
+	if (IS_ENABLED(CONFIG_TARGET_PRODUCT_NEZHA) && e_ctrl->soc_info.index == 3)
 		CAM_INFO(CAM_EEPROM, "P1 tele EEPROM read %u bytes, %u software waits",
 			block->num_data, sw_waits);
 	return rc;
@@ -258,6 +262,7 @@ static int cam_eeprom_power_down(struct cam_eeprom_ctrl_t *e_ctrl)
 	struct cam_hw_soc_info         *soc_info;
 	struct cam_eeprom_soc_private  *soc_private;
 	int                             rc = 0;
+	int                             io_rc;
 
 	if (!e_ctrl) {
 		CAM_ERR(CAM_EEPROM, "failed: e_ctrl %pK", e_ctrl);
@@ -274,14 +279,11 @@ static int cam_eeprom_power_down(struct cam_eeprom_ctrl_t *e_ctrl)
 		return -EINVAL;
 	}
 	rc = cam_sensor_util_power_down(power_info, soc_info);
-	if (rc) {
+	if (rc)
 		CAM_ERR(CAM_EEPROM, "power down the core is failed:%d", rc);
-		return rc;
-	}
 
-	camera_io_release(&(e_ctrl->io_master_info));
-
-	return rc;
+	io_rc = camera_io_release(&e_ctrl->io_master_info);
+	return rc ? rc : io_rc;
 }
 
 /**
@@ -358,8 +360,10 @@ int32_t cam_eeprom_parse_read_memory_map(struct device_node *of_node,
 	}
 
 	rc = cam_eeprom_power_down(e_ctrl);
-	if (rc)
+	if (rc) {
 		CAM_ERR(CAM_EEPROM, "failed: eeprom power down rc %d", rc);
+		goto data_mem_free;
+	}
 
 	e_ctrl->cam_eeprom_state = CAM_EEPROM_ACQUIRE;
 	return rc;
@@ -368,6 +372,8 @@ power_down:
 data_mem_free:
 	vfree(e_ctrl->cal_data.mapdata);
 	vfree(e_ctrl->cal_data.map);
+	e_ctrl->cal_data.mapdata = NULL;
+	e_ctrl->cal_data.map = NULL;
 	e_ctrl->cal_data.num_data = 0;
 	e_ctrl->cal_data.num_map = 0;
 	e_ctrl->cam_eeprom_state = CAM_EEPROM_ACQUIRE;
@@ -1070,6 +1076,8 @@ static int32_t cam_eeprom_init_pkt_parser(struct cam_eeprom_ctrl_t *e_ctrl,
 				map[num_map + 1].saddr = i2c_info->slave_addr;
 				rc = cam_eeprom_update_slaveInfo(e_ctrl,
 					cmd_buf);
+				if (rc)
+					goto end;
 				cmd_length_in_bytes =
 					sizeof(struct cam_cmd_i2c_info);
 				processed_cmd_buf_in_bytes +=
@@ -1152,13 +1160,13 @@ static int32_t cam_eeprom_get_cal_data(struct cam_eeprom_ctrl_t *e_ctrl,
 	io_cfg = (struct cam_buf_io_cfg *) ((uint8_t *)
 		&csl_packet->payload_flex +
 		csl_packet->io_configs_offset);
-	plane_offset = io_cfg->offsets[0];
-	mem_handle   = io_cfg->mem_handle[0];
 
 	CAM_DBG(CAM_EEPROM, "number of IO configs: %d:",
 		csl_packet->num_io_configs);
 
-	for (i = 0; i < csl_packet->num_io_configs; i++) {
+	for (i = 0; i < csl_packet->num_io_configs; i++, io_cfg++) {
+		plane_offset = io_cfg->offsets[0];
+		mem_handle = io_cfg->mem_handle[0];
 		CAM_DBG(CAM_EEPROM, "Direction: %d:", io_cfg->direction);
 		if (io_cfg->direction == CAM_BUF_OUTPUT) {
 			rc = cam_mem_get_cpu_buf(mem_handle,
@@ -1204,7 +1212,7 @@ static int32_t cam_eeprom_get_cal_data(struct cam_eeprom_ctrl_t *e_ctrl,
 			cam_mem_put_cpu_buf(mem_handle);
 		} else {
 			CAM_ERR(CAM_EEPROM, "Invalid direction");
-			rc = -EINVAL;
+			return -EINVAL;
 		}
 	}
 
@@ -1276,6 +1284,7 @@ del_req:
 static int32_t cam_eeprom_pkt_parse(struct cam_eeprom_ctrl_t *e_ctrl, void *arg)
 {
 	int32_t                         rc = 0;
+	int                             power_rc;
 	struct cam_control             *ioctl_ctrl = NULL;
 	struct cam_config_dev_cmd       dev_config;
 	uintptr_t                       generic_pkt_addr;
@@ -1326,7 +1335,7 @@ static int32_t cam_eeprom_pkt_parse(struct cam_eeprom_ctrl_t *e_ctrl, void *arg)
 		if (e_ctrl->userspace_probe == false) {
 			rc = cam_eeprom_parse_read_memory_map(
 					e_ctrl->soc_info.dev->of_node, e_ctrl);
-			if (rc < 0) {
+			if (rc) {
 				CAM_ERR(CAM_EEPROM, "Failed: rc : %d", rc);
 				goto end;
 			}
@@ -1343,13 +1352,13 @@ static int32_t cam_eeprom_pkt_parse(struct cam_eeprom_ctrl_t *e_ctrl, void *arg)
 			e_ctrl->cal_data.num_map = 0;
 			CAM_DBG(CAM_EEPROM,
 				"Returning the data using kernel probe");
-			break;
+			goto end;
 		}
 		rc = cam_eeprom_init_pkt_parser(e_ctrl, csl_packet);
 		if (rc) {
 			CAM_ERR(CAM_EEPROM,
 				"Failed in parsing the pkt");
-			goto end;
+			goto error;
 		}
 
 		e_ctrl->cal_data.mapdata =
@@ -1372,7 +1381,7 @@ static int32_t cam_eeprom_pkt_parse(struct cam_eeprom_ctrl_t *e_ctrl, void *arg)
 			if (rc) {
 				CAM_DBG(CAM_EEPROM,
 					"eeprom not matching %d", rc);
-				goto memdata_free;
+				goto power_down;
 			}
 		}
 
@@ -1388,21 +1397,7 @@ static int32_t cam_eeprom_pkt_parse(struct cam_eeprom_ctrl_t *e_ctrl, void *arg)
 		if (rc)
 			CAM_WARN(CAM_EEPROM, "failed to get calibration data rc %d", rc);
 
-		rc = cam_eeprom_power_down(e_ctrl);
-		e_ctrl->cam_eeprom_state = CAM_EEPROM_ACQUIRE;
-		vfree(e_ctrl->cal_data.mapdata);
-		e_ctrl->cal_data.mapdata = NULL;
-		vfree(e_ctrl->cal_data.map);
-		e_ctrl->cal_data.map = NULL;
-		CAM_MEM_FREE(power_info->power_setting);
-		CAM_MEM_FREE(power_info->power_down_setting);
-		power_info->power_setting = NULL;
-		power_info->power_down_setting = NULL;
-		power_info->power_setting_size = 0;
-		power_info->power_down_setting_size = 0;
-		e_ctrl->cal_data.num_data = 0;
-		e_ctrl->cal_data.num_map = 0;
-		break;
+		goto power_down;
 	case CAM_EEPROM_WRITE: {
 		struct i2c_settings_array *i2c_reg_settings =
 			&e_ctrl->wr_settings;
@@ -1433,7 +1428,7 @@ static int32_t cam_eeprom_pkt_parse(struct cam_eeprom_ctrl_t *e_ctrl, void *arg)
 			e_ctrl->eebin_info.size);
 		if (rc < 0) {
 			CAM_ERR(CAM_EEPROM, "Failed in erase : %d", rc);
-			goto memdata_free;
+			goto power_down;
 		}
 
 		/* Buffer time margin */
@@ -1442,7 +1437,7 @@ static int32_t cam_eeprom_pkt_parse(struct cam_eeprom_ctrl_t *e_ctrl, void *arg)
 		rc = cam_eeprom_write(e_ctrl);
 		if (rc < 0) {
 			CAM_ERR(CAM_EEPROM, "Failed: rc : %d", rc);
-			goto memdata_free;
+			goto power_down;
 		}
 
 		rc = cam_eeprom_power_down(e_ctrl);
@@ -1451,22 +1446,19 @@ static int32_t cam_eeprom_pkt_parse(struct cam_eeprom_ctrl_t *e_ctrl, void *arg)
 			goto memdata_free;
 		}
 
-		break;
+		goto end;
 	}
 	default:
 		CAM_ERR(CAM_EEPROM, "Invalid op-code 0x%x",
 			csl_packet->header.op_code & 0xFFFFFF);
 		rc = -EINVAL;
-		break;
+		goto end;
 	}
 
-end:
-	cam_common_mem_free(csl_packet);
-put_ref:
-	cam_mem_put_cpu_buf(dev_config.packet_handle);
-	return rc;
 power_down:
-	cam_eeprom_power_down(e_ctrl);
+	power_rc = cam_eeprom_power_down(e_ctrl);
+	if (!rc)
+		rc = power_rc;
 memdata_free:
 	vfree(e_ctrl->cal_data.mapdata);
 	e_ctrl->cal_data.mapdata = NULL;
@@ -1475,12 +1467,16 @@ error:
 	CAM_MEM_FREE(power_info->power_down_setting);
 	power_info->power_setting = NULL;
 	power_info->power_down_setting = NULL;
+	power_info->power_setting_size = 0;
+	power_info->power_down_setting_size = 0;
 	vfree(e_ctrl->cal_data.map);
 	e_ctrl->cal_data.map = NULL;
 	e_ctrl->cal_data.num_data = 0;
 	e_ctrl->cal_data.num_map = 0;
 	e_ctrl->cam_eeprom_state = CAM_EEPROM_ACQUIRE;
+end:
 	cam_common_mem_free(csl_packet);
+put_ref:
 	cam_mem_put_cpu_buf(dev_config.packet_handle);
 	return rc;
 }

@@ -158,7 +158,6 @@ ATTRIBUTE_GROUPS(myron_clone);
 /*
  * 407 BrightnessAlgo looks up odm/etc/display/<panel_name>_bl.json.
  * Export the stable vendor alias, independent of the DT timing revision.
- * Flatmode reads remain specific to P11U.
  */
 static ssize_t panel_info_show(struct device *dev,
 		struct device_attribute *attr, char *buf)
@@ -178,6 +177,7 @@ static struct attribute *nezha_clone_attrs[] = {
 	&dev_attr_panel_info.attr,
 	&dev_attr_max_brightness_clone.attr,
 	&dev_attr_brightness_clone.attr,
+	&dev_attr_flatmode_check.attr,
 	NULL,
 };
 ATTRIBUTE_GROUPS(nezha_clone);

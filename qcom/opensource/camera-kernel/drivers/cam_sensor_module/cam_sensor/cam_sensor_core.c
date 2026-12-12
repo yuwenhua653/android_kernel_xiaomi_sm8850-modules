@@ -1414,14 +1414,12 @@ int cam_sensor_match_id(struct cam_sensor_ctrl_t *s_ctrl)
 	uint32_t chipid = 0;
 	struct cam_camera_slave_info *slave_info;
 
-	slave_info = &(s_ctrl->sensordata->slave_info);
-
-	if (!slave_info) {
-		CAM_ERR(CAM_SENSOR, " failed: %pK",
-			 slave_info);
+	if (!s_ctrl || !s_ctrl->sensordata) {
+		CAM_ERR(CAM_SENSOR, "Missing sensor data");
 		return -EINVAL;
 	}
 
+	slave_info = &s_ctrl->sensordata->slave_info;
 	if (s_ctrl->hw_no_ops)
 		return rc;
 
@@ -1448,6 +1446,11 @@ int cam_sensor_match_id(struct cam_sensor_ctrl_t *s_ctrl)
 		slave_info->sensor_id_reg_addr,
 		&chipid, s_ctrl->sensor_probe_addr_type,
 		s_ctrl->sensor_probe_data_type, true);
+	if (rc < 0) {
+		CAM_WARN(CAM_SENSOR, "slot:%d %s ID read failed rc:%d",
+			s_ctrl->soc_info.index, s_ctrl->sensor_name, rc);
+		return rc;
+	}
 
 	CAM_DBG(CAM_SENSOR, "%s read id: 0x%x expected id 0x%x:",
 		s_ctrl->sensor_name, chipid, slave_info->sensor_id);
@@ -1539,6 +1542,9 @@ int32_t cam_sensor_driver_cmd(struct cam_sensor_ctrl_t *s_ctrl,
 				s_ctrl->sensor_name);
 			break;
 		}
+
+		if (IS_ENABLED(CONFIG_TARGET_PRODUCT_NEZHA) && s_ctrl->soc_info.index == 0)
+			CAM_INFO(CAM_SENSOR, "slot 0 sensor probe requested");
 
 		if (cmd->handle_type ==
 			CAM_HANDLE_MEM_HANDLE) {
