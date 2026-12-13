@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""Check the P1 panel aliases and the read-only flatmode sysfs interface."""
+"""Check P11U and P1 panel aliases and the read-only flatmode sysfs interface."""
 
 from pathlib import Path
 import os
@@ -18,12 +18,12 @@ def extract(start, stop="\n}"):
 
 assert "static DEVICE_ATTR_RO(panel_info);" in text
 assert "static DEVICE_ATTR_RO(flatmode_check);" in text
-for board in ("myron", "nezha"):
-    group = extract("static struct attribute *" + board + "_clone_attrs[]")
-    assert ("dev_attr_panel_info" in group) == (board == "nezha")
-    assert group.count("&dev_attr_flatmode_check.attr,") == 1
-assert "state->p1_alias = p1;" in text
-assert "p1 = nezha_panel_alias(display->panel->name);" in text
+group = extract("static struct attribute *myron_clone_attrs[]")
+for attr in ("panel_info", "flatmode_check", "brightness_clone", "max_brightness_clone"):
+    assert group.count("&dev_attr_" + attr + ".attr,") == 1
+assert '0, state, myron_clone_groups, "disp-DSI-0"' in text
+assert "state->panel_alias = alias;" in text
+assert "alias = clone_panel_alias(display->panel->name);" in text
 
 code = r"""
 #include <assert.h>
@@ -39,7 +39,7 @@ struct dsi_display { int display_lock; };
 struct myron_clone {
     int lock;
     struct dsi_display *owner;
-    const char *p1_alias;
+    const char *panel_alias;
     bool active;
 };
 struct device { struct myron_clone *data; };
@@ -61,22 +61,22 @@ static int myron_dsi_flatmode_check_locked(struct dsi_display *display, bool *st
     return read_error;
 }
 """
-code += extract("static const char *nezha_panel_alias(")
+code += extract("static const char *clone_panel_alias(")
 code += extract("static ssize_t panel_info_show(")
 code += extract("static ssize_t flatmode_check_show(")
 code += r"""
 static void check(const char *name, const char *expected)
 {
     char buf[4096] = {0};
-    struct myron_clone s = {.p1_alias = nezha_panel_alias(name)};
+    struct myron_clone s = {.panel_alias = clone_panel_alias(name)};
     struct device d = {&s};
     ssize_t len;
 
     assert(panel_info_show(&d, NULL, buf) == -ENODEV);
     s.active = true;
     len = panel_info_show(&d, NULL, buf);
-    if (!expected || !CONFIG_TARGET_PRODUCT_NEZHA) {
-        assert(!s.p1_alias && len == -ENODEV && !buf[0]);
+    if (!expected) {
+        assert(!s.panel_alias && len == -ENODEV && !buf[0]);
     } else {
         assert(len == (ssize_t)strlen(expected) && !strcmp(expected, buf));
     }
@@ -106,20 +106,23 @@ int main(void)
 {
     check_flatmode();
     check("xiaomi p1 42 02 0a prim cmd mode dsc dsi panel",
-          "panel_name=mdss_dsi_p1_42_02_0a_prim_dsc_cmd\n");
+          CONFIG_TARGET_PRODUCT_NEZHA ? "panel_name=mdss_dsi_p1_42_02_0a_prim_dsc_cmd\n" : NULL);
     check("xiaomi p1 42 0d 0b prim cmd mode dsc dsi panel",
-          "panel_name=mdss_dsi_p1_42_0d_0b_prim_dsc_cmd\n");
-    check("xiaomi p11u 42 0d 0a cmd mode dsc dsi panel", NULL);
+          CONFIG_TARGET_PRODUCT_NEZHA ? "panel_name=mdss_dsi_p1_42_0d_0b_prim_dsc_cmd\n" : NULL);
+    check("xiaomi p11u 42 0d 0a cmd mode dsc dsi panel",
+          CONFIG_TARGET_PRODUCT_MYRON ? "panel_name=mdss_dsi_p11u_42_0d_0a_dsc_cmd\n" : NULL);
+    check("xiaomi p11u 42 0d 0a cmd mode dsc dsi panel extra", NULL);
     check("xiaomi p1 42 0d 0b prim cmd mode dsc dsi panel extra", NULL);
     check(NULL, NULL);
 }
 """
 with tempfile.TemporaryDirectory() as tmp:
     out = Path(tmp) / "test"
-    for mode in ("0", "1"):
+    for myron, nezha in (("1", "0"), ("0", "1"), ("0", "0")):
         subprocess.run([os.getenv("CC", "cc"), "-std=c11", "-Wall", "-Werror",
-                        "-DCONFIG_TARGET_PRODUCT_NEZHA=" + mode,
+                        "-DCONFIG_TARGET_PRODUCT_MYRON=" + myron,
+                        "-DCONFIG_TARGET_PRODUCT_NEZHA=" + nezha,
                         "-x", "c", "-", "-o", out], input=code, text=True, check=True)
         subprocess.run([out], check=True)
 
-print("PASS P1 aliases, both flatmode groups, status, read error, busy and detached reads")
+print("PASS P11U/P1 aliases, shared attributes, flatmode status, read error, busy and detached reads")

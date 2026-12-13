@@ -41,7 +41,7 @@ struct myron_clone {
 	struct class *class;
 	struct device *device;
 	struct dsi_display *owner; /* protected by lock + display_lock for flatmode */
-	const char *p1_alias;
+	const char *panel_alias;
 	u32 maximum, value, client_count;
 	bool active;
 };
@@ -107,7 +107,7 @@ static ssize_t brightness_clone_store(struct device *dev,
 		return -ENODEV;
 	}
 	state->value = myron_clone_bound(value, state->maximum);
-	if (state->p1_alias)
+	if (IS_ENABLED(CONFIG_TARGET_PRODUCT_NEZHA))
 		pr_info_ratelimited("P1_BL clone=%u\n", state->value);
 	list_for_each_entry(client, &state->clients, link) {
 		if (client->subscribed && myron_clone_push(&client->queue, state->value))
@@ -147,16 +147,9 @@ static ssize_t flatmode_check_show(struct device *dev,
 static DEVICE_ATTR_RO(flatmode_check);
 static DEVICE_ATTR_RO(max_brightness_clone);
 static DEVICE_ATTR_RW(brightness_clone);
-static struct attribute *myron_clone_attrs[] = {
-	&dev_attr_max_brightness_clone.attr,
-	&dev_attr_brightness_clone.attr,
-	&dev_attr_flatmode_check.attr,
-	NULL,
-};
-ATTRIBUTE_GROUPS(myron_clone);
 
 /*
- * 407 BrightnessAlgo looks up odm/etc/display/<panel_name>_bl.json.
+ * OS4 BrightnessAlgo looks up odm/etc/display/<panel_name>_bl.json.
  * Export the stable vendor alias, independent of the DT timing revision.
  */
 static ssize_t panel_info_show(struct device *dev,
@@ -166,25 +159,31 @@ static ssize_t panel_info_show(struct device *dev,
 	ssize_t rc;
 
 	mutex_lock(&state->lock);
-	rc = state->active && state->p1_alias ?
-		sysfs_emit(buf, "panel_name=%s\n", state->p1_alias) : -ENODEV;
+	rc = state->active && state->panel_alias ?
+		sysfs_emit(buf, "panel_name=%s\n", state->panel_alias) : -ENODEV;
 	mutex_unlock(&state->lock);
 	return rc;
 }
 static DEVICE_ATTR_RO(panel_info);
 
-static struct attribute *nezha_clone_attrs[] = {
+static struct attribute *myron_clone_attrs[] = {
 	&dev_attr_panel_info.attr,
 	&dev_attr_max_brightness_clone.attr,
 	&dev_attr_brightness_clone.attr,
 	&dev_attr_flatmode_check.attr,
 	NULL,
 };
-ATTRIBUTE_GROUPS(nezha_clone);
+ATTRIBUTE_GROUPS(myron_clone);
 
-static const char *nezha_panel_alias(const char *name)
+static const char *clone_panel_alias(const char *name)
 {
-	if (!IS_ENABLED(CONFIG_TARGET_PRODUCT_NEZHA) || !name)
+	if (!name)
+		return NULL;
+	/* The base, p00, p01 and p1 timings share one P11U profile. */
+	if (IS_ENABLED(CONFIG_TARGET_PRODUCT_MYRON) &&
+	    !strcmp(name, "xiaomi p11u 42 0d 0a cmd mode dsc dsi panel"))
+		return "mdss_dsi_p11u_42_0d_0a_dsc_cmd";
+	if (!IS_ENABLED(CONFIG_TARGET_PRODUCT_NEZHA))
 		return NULL;
 	if (!strcmp(name, "xiaomi p1 42 02 0a prim cmd mode dsc dsi panel"))
 		return "mdss_dsi_p1_42_02_0a_prim_dsc_cmd";
@@ -343,7 +342,7 @@ int myron_mi_clone_attach(struct dsi_display *display)
 	struct myron_clone *state;
 	struct device_node *node;
 	u32 maximum = MYRON_CLONE_DEFAULT;
-	const char *p1;
+	const char *alias;
 	int rc;
 
 	if (!display || !display->panel || !display->panel_node ||
@@ -352,8 +351,8 @@ int myron_mi_clone_attach(struct dsi_display *display)
 	node = display->panel->panel_of_node;
 	if (node != display->panel_node || !display->panel->name)
 		return -ENODEV;
-	p1 = nezha_panel_alias(display->panel->name);
-	if (!p1 && strcmp(display->panel->name, "xiaomi p11u 42 0d 0a cmd mode dsc dsi panel"))
+	alias = clone_panel_alias(display->panel->name);
+	if (!alias)
 		return -ENODEV;
 	if (of_find_property(node, "mi,max-brightness-clone", NULL)) {
 		if (of_property_count_u32_elems(node, "mi,max-brightness-clone") != 1)
@@ -379,7 +378,7 @@ int myron_mi_clone_attach(struct dsi_display *display)
 	INIT_LIST_HEAD(&state->clients);
 	state->owner = display;
 	state->maximum = maximum;
-	state->p1_alias = p1;
+	state->panel_alias = alias;
 	state->class = class_create("mi_display");
 	if (IS_ERR(state->class)) {
 		rc = PTR_ERR(state->class);
@@ -403,7 +402,7 @@ int myron_mi_clone_attach(struct dsi_display *display)
 	if (rc)
 		goto put_feature;
 	state->device = device_create_with_groups(state->class, &state->feature,
-			0, state, p1 ? nezha_clone_groups : myron_clone_groups, "disp-DSI-0");
+			0, state, myron_clone_groups, "disp-DSI-0");
 	if (IS_ERR(state->device)) {
 		rc = PTR_ERR(state->device);
 		goto remove_feature;
@@ -412,10 +411,11 @@ int myron_mi_clone_attach(struct dsi_display *display)
 	state->active = true;
 	mutex_unlock(&state->lock);
 	myron_clone_owner = state;
-	if (p1)
-		pr_info("P1_BL panel_name=%s\n", p1);
+	if (IS_ENABLED(CONFIG_TARGET_PRODUCT_NEZHA))
+		pr_info("P1_BL panel_name=%s\n", alias);
 	pr_info("%s clone attached max=%u domain=logical panel=%pOF\n",
-		p1 ? "NEZHA" : "MYRON_R78", maximum, node);
+		IS_ENABLED(CONFIG_TARGET_PRODUCT_NEZHA) ? "NEZHA" : "MYRON_R78",
+		maximum, node);
 	goto out;
 remove_feature:
 	cdev_device_del(&state->cdev, &state->feature);
