@@ -144,7 +144,35 @@ static ssize_t flatmode_check_show(struct device *dev,
 static DEVICE_ATTR_RO(flatmode_check);
 static DEVICE_ATTR_RO(max_brightness_clone);
 static DEVICE_ATTR_RW(brightness_clone);
+
+#if IS_ENABLED(CONFIG_TARGET_PRODUCT_MYRON)
+/*
+ * myron_mi_clone_attach() accepts only the primary P11U panel.
+ * OS4 BrightnessAlgo uses this stable name for the shared _bl.json file.
+ */
+static ssize_t panel_info_show(struct device *dev,
+		struct device_attribute *attr, char *buf)
+{
+	struct myron_clone *state = dev_get_drvdata(dev);
+	ssize_t rc;
+
+	if (!state)
+		return -ENODEV;
+
+	mutex_lock(&state->lock);
+	rc = state->active ?
+		sysfs_emit(buf, "panel_name=mdss_dsi_p11u_42_0d_0a_dsc_cmd\n") :
+		-ENODEV;
+	mutex_unlock(&state->lock);
+	return rc;
+}
+static DEVICE_ATTR_RO(panel_info);
+#endif
+
 static struct attribute *myron_clone_attrs[] = {
+#if IS_ENABLED(CONFIG_TARGET_PRODUCT_MYRON)
+	&dev_attr_panel_info.attr,
+#endif
 	&dev_attr_max_brightness_clone.attr,
 	&dev_attr_brightness_clone.attr,
 	&dev_attr_flatmode_check.attr,
