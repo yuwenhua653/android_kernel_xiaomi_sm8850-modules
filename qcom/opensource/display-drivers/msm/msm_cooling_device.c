@@ -60,6 +60,7 @@ struct sde_cdev *backlight_cdev_register(struct device *dev,
 					struct notifier_block *n)
 {
 	struct sde_cdev *disp_cdev = NULL;
+	int ret;
 
 	if (!dev || !bd || !n)
 		return ERR_PTR(-EINVAL);
@@ -69,7 +70,8 @@ struct sde_cdev *backlight_cdev_register(struct device *dev,
 	disp_cdev = devm_kzalloc(dev, sizeof(*disp_cdev), GFP_KERNEL);
 	if (!disp_cdev)
 		return ERR_PTR(-ENOMEM);
-	disp_cdev->thermal_state = 0;
+	/* Match the uncapped brightness set by sde_backlight_setup(). */
+	disp_cdev->thermal_state = bd->props.max_brightness;
 	disp_cdev->bd = bd;
 
 	if (bd->props.max_brightness > BRIGHTNESS_CDEV_MAX)
@@ -78,15 +80,20 @@ struct sde_cdev *backlight_cdev_register(struct device *dev,
 	else
 		disp_cdev->cdev_sf = 1;
 
+	/* Registration may synchronously apply a thermal zone's first vote. */
+	BLOCKING_INIT_NOTIFIER_HEAD(&disp_cdev->notifier_head);
+	ret = blocking_notifier_chain_register(&disp_cdev->notifier_head, n);
+	if (ret)
+		return ERR_PTR(ret);
+
 	disp_cdev->cdev = thermal_of_cooling_device_register(dev->of_node,
 				(char *)dev_name(&bd->dev), disp_cdev,
 				&sde_cdev_ops);
 	if (IS_ERR_OR_NULL(disp_cdev->cdev)) {
+		blocking_notifier_chain_unregister(&disp_cdev->notifier_head, n);
 		pr_err("cooling device register failed\n");
 		return (void *)disp_cdev->cdev;
 	}
-	BLOCKING_INIT_NOTIFIER_HEAD(&disp_cdev->notifier_head);
-	blocking_notifier_chain_register(&disp_cdev->notifier_head, n);
 
 	return disp_cdev;
 }

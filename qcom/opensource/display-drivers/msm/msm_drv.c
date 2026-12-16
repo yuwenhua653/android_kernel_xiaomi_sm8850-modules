@@ -41,6 +41,7 @@
 #include <linux/of_address.h>
 #include <linux/of_platform.h>
 #include <linux/kthread.h>
+#include <linux/limits.h>
 #include <uapi/linux/sched/types.h>
 #include <drm/drm_of.h>
 #include <drm/drm_ioctl.h>
@@ -1063,8 +1064,17 @@ static int msm_drm_component_init(struct device *dev)
 		goto fail;
 	}
 
-	drm_for_each_crtc(crtc, ddev)
+	drm_for_each_crtc(crtc, ddev) {
 		drm_crtc_vblank_reset(crtc);
+
+		/*
+		 * SDE selects the vsync counter callback once at CRTC creation.
+		 * Set its fixed range while vblank is off. A later unblank may
+		 * call drm_crtc_vblank_on() without a matching vblank_off().
+		 */
+		if (crtc->funcs->get_vblank_counter)
+			drm_crtc_set_max_vblank_count(crtc, INT_MAX);
+	}
 
 	if (kms) {
 		ret = pm_runtime_resume_and_get(dev);
