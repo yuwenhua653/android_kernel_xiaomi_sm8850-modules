@@ -886,6 +886,21 @@ extern uint32_t get_hw_country_version(void);
 
 #define MYRON_HW_PLATFORM_ID 4
 #define MYRON_REGDB_FILE_NAME "regdb_xiaomi.bin"
+#define NEZHA_HW_PLATFORM_ID 5
+#define NEZHA_HW_COUNTRY_CN 0
+#define NEZHA_CN_BDF_FILE_NAME "bd_p1.elf"
+#define NEZHA_CN_REGDB_FILE_NAME "regdb_xiaomi.bin"
+
+/* Override only the generic Peach profile on Chinese Nezha hardware. */
+static bool cnss_is_nezha_cn(struct cnss_plat_data *plat_priv)
+{
+	return plat_priv->device_id == PEACH_DEVICE_ID &&
+	       !plat_priv->bdfname_dt[0] &&
+	       plat_priv->board_info.board_id == 0xFF &&
+	       !(plat_priv->chip_info.chip_id & CHIP_ID_GF_MASK) &&
+	       get_hw_version_platform() == NEZHA_HW_PLATFORM_ID &&
+	       get_hw_country_version() == NEZHA_HW_COUNTRY_CN;
+}
 
 static bool cnss_is_myron(struct cnss_plat_data *plat_priv)
 {
@@ -908,11 +923,12 @@ static const char *cnss_myron_bdf_file_name(void)
 
 static int cnss_get_bdf_file_name(struct cnss_plat_data *plat_priv,
 				  u32 bdf_type, char *filename,
-				  u32 filename_len)
+				  u32 filename_len, char **fallback)
 {
 	char filename_tmp[MAX_FIRMWARE_NAME_LEN];
 	int ret = 0;
 
+	*fallback = NULL;
 	switch (bdf_type) {
 	case CNSS_BDF_ELF:
 		if (plat_priv->bdfname_dt[0] != 0) {
@@ -926,7 +942,11 @@ static int cnss_get_bdf_file_name(struct cnss_plat_data *plat_priv,
 				snprintf(filename_tmp, filename_len,
 					 ELF_BDF_FILE_NAME_GF);
 #ifdef MYRON_CNSS_FILE_SELECTION
-			else if (cnss_is_myron(plat_priv)) {
+			else if (cnss_is_nezha_cn(plat_priv)) {
+				snprintf(filename_tmp, filename_len,
+					 NEZHA_CN_BDF_FILE_NAME);
+				*fallback = ELF_BDF_FILE_NAME;
+			} else if (cnss_is_myron(plat_priv)) {
 				snprintf(filename_tmp, filename_len, "%s",
 					 cnss_myron_bdf_file_name());
 				cnss_pr_info("R82 myron BDF selected: %s\n",
@@ -978,6 +998,12 @@ static int cnss_get_bdf_file_name(struct cnss_plat_data *plat_priv,
 		break;
 	case CNSS_BDF_REGDB:
 #ifdef MYRON_CNSS_FILE_SELECTION
+		if (cnss_is_nezha_cn(plat_priv)) {
+			snprintf(filename_tmp, filename_len,
+				 NEZHA_CN_REGDB_FILE_NAME);
+			*fallback = REGDB_FILE_NAME;
+			break;
+		}
 		if (cnss_is_myron(plat_priv)) {
 			snprintf(filename_tmp, filename_len, MYRON_REGDB_FILE_NAME);
 			cnss_pr_info("R82 myron REGDB selected: %s\n", filename_tmp);
@@ -1078,6 +1104,15 @@ static inline int cnss_bdf_dnld_handle_failure(struct cnss_plat_data *plat_priv,
 }
 #endif /* CONFIG_CNSS2_BDF_RETRY */
 
+static int cnss_request_bdf_file(struct cnss_plat_data *plat_priv, u32 bdf_type,
+				 const struct firmware **fw_entry, const char *filename)
+{
+	if (bdf_type == CNSS_BDF_REGDB)
+		return cnss_request_firmware_direct(plat_priv, fw_entry, filename);
+
+	return cnss_request_firmware_update_timer(plat_priv, fw_entry, filename);
+}
+
 int cnss_wlfw_bdf_dnld_send_sync(struct cnss_plat_data *plat_priv,
 				 u32 bdf_type)
 {
@@ -1085,6 +1120,7 @@ int cnss_wlfw_bdf_dnld_send_sync(struct cnss_plat_data *plat_priv,
 	struct wlfw_bdf_download_resp_msg_v01 *resp;
 	struct qmi_txn txn;
 	char filename[MAX_FIRMWARE_NAME_LEN];
+	char *fallback;
 	const struct firmware *fw_entry = NULL;
 	const u8 *temp;
 	unsigned int remaining;
@@ -1106,17 +1142,18 @@ int cnss_wlfw_bdf_dnld_send_sync(struct cnss_plat_data *plat_priv,
 	}
 
 	ret = cnss_get_bdf_file_name(plat_priv, bdf_type,
-				     filename, sizeof(filename));
+				     filename, sizeof(filename), &fallback);
 	if (ret)
 		goto err_req_fw;
 
 	cnss_pr_dbg("Invoke firmware_request_nowarn for %s\n", filename);
-	if (bdf_type == CNSS_BDF_REGDB)
-		ret = cnss_request_firmware_direct(plat_priv, &fw_entry,
-						   filename);
-	else
-		ret = cnss_request_firmware_update_timer(plat_priv, &fw_entry, filename);
-
+	ret = cnss_request_bdf_file(plat_priv, bdf_type, &fw_entry, filename);
+	if (ret == -ENOENT && fallback) {
+		cnss_pr_warn("Nezha CN: %s missing, retrying with %s\n",
+			     filename, fallback);
+		cnss_bus_add_fw_prefix_name(plat_priv, filename, fallback);
+		ret = cnss_request_bdf_file(plat_priv, bdf_type, &fw_entry, filename);
+	}
 
 	if (ret) {
 		cnss_pr_err("Failed to load %s: %s, ret: %d\n",
@@ -1209,6 +1246,10 @@ err_bdf_retry:
 		}
 		goto err_send;
 	}
+
+	if (fallback && req->seg_id)
+		cnss_pr_info("Nezha CN: transferred %s: %s, size: %zu\n",
+			     cnss_bdf_type_to_str(bdf_type), filename, fw_entry->size);
 
 	release_firmware(fw_entry);
 
