@@ -1939,7 +1939,10 @@ static void lim_check_oui_and_update_session(struct mac_context *mac_ctx,
 	if (WLAN_REG_IS_24GHZ_CH_FREQ(bss_desc->chan_freq)) {
 		if (wlan_action_oui_search(mac_ctx->psoc,
 					   &vendor_ap_search_attr,
-					   ACTION_OUI_LIMIT_BW)) {
+					   ACTION_OUI_LIMIT_BW) &&
+		    (!IS_ENABLED(CONFIG_TARGET_PRODUCT_NEZHA) ||
+		     session->dot11mode == MLME_DOT11_MODE_11N ||
+		     session->dot11mode == MLME_DOT11_MODE_11N_ONLY)) {
 			pe_debug("Disabling HT40 for vdev %d for IoT AP " QDF_MAC_ADDR_FMT,
 				 session->vdev_id, QDF_MAC_ADDR_REF(bss_desc->bssId));
 			session->action_oui_limit_bw_2g = true;

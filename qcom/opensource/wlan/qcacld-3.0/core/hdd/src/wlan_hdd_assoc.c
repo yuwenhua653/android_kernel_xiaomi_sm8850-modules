@@ -94,6 +94,9 @@
 #include "wlan_cm_ucfg_api.h"
 #include "wlan_mlo_mgr_roam.h"
 #include "wlan_hdd_apf.h"
+#if IS_ENABLED(CONFIG_TARGET_PRODUCT_NEZHA) && IS_REACHABLE(CONFIG_MI_HARDWARE_ID)
+#include <drivers/misc/hwid/hwid.h>
+#endif
 
 /* These are needed to recognize WPA and RSN suite types */
 #define HDD_WPA_OUI_SIZE 4
@@ -701,14 +704,29 @@ int hdd_add_beacon_filter(struct hdd_context *hdd_ctx, uint8_t vdev_id)
 	int i;
 	uint32_t ie_map[SIR_BCN_FLT_MAX_ELEMS_IE_LIST] = {0};
 	QDF_STATUS status;
+#if IS_ENABLED(CONFIG_TARGET_PRODUCT_NEZHA) && IS_REACHABLE(CONFIG_MI_HARDWARE_ID)
+	const bool nezha_cn =
+		get_hw_version_platform() == HARDWARE_PROJECT_660_NEZHA &&
+		get_hw_country_version() == CountryCN;
+#else
+	const bool nezha_cn = false;
+#endif
 
-	for (i = 0; i < ARRAY_SIZE(beacon_filter_table); i++)
+	/* Nezha CN omits these two IEs from the firmware beacon bitmap. */
+	for (i = 0; i < ARRAY_SIZE(beacon_filter_table); i++) {
+		if (nezha_cn && beacon_filter_table[i] == WLAN_ELEMID_VENDOR)
+			continue;
 		qdf_set_bit(beacon_filter_table[i],
 			    (unsigned long *)ie_map);
+	}
 
-	for (i = 0; i < ARRAY_SIZE(beacon_filter_extn_table); i++)
+	for (i = 0; i < ARRAY_SIZE(beacon_filter_extn_table); i++) {
+		if (nezha_cn &&
+		    beacon_filter_extn_table[i] == WLAN_EXTN_ELEMID_MUEDCA)
+			continue;
 		qdf_set_bit(beacon_filter_extn_table[i] + MAX_IE_ID,
 			    (unsigned long *)ie_map);
+	}
 
 	status = sme_add_beacon_filter(hdd_ctx->mac_handle,
 				       vdev_id, ie_map);
