@@ -324,7 +324,17 @@ struct dsi_panel {
 	bool post_power_enable_status;
 
 	struct dsi_panel_ops panel_ops;
+#if IS_ENABLED(CONFIG_TARGET_PRODUCT_NEZHA)
+	/* Last successful normal DCS level, protected by panel_lock. */
+	u32 p1_last_dbv;
+	/* One-shot revalidation token for a successful fixed NOLP. */
+	u32 p1_reapply_dbv;
+#endif
 };
+
+#if IS_ENABLED(CONFIG_TARGET_PRODUCT_NEZHA)
+u32 dsi_display_p1_nolp_dbv_locked(struct dsi_panel *panel);
+#endif
 
 static inline bool dsi_panel_ulps_feature_enabled(struct dsi_panel *panel)
 {

@@ -753,6 +753,10 @@ struct dsi_display_mode_priv_info {
 	bool widebus_support;
 	u32 allowed_mode_switch[MODE_SWITCH_BITMAP_SIZE];
 	bool disable_rsc_solver;
+#if IS_ENABLED(CONFIG_TARGET_PRODUCT_NEZHA)
+	bool p1_nolp_update;
+	bool p1_nolp_fixed;
+#endif
 };
 
 /**

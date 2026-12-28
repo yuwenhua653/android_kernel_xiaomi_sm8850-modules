@@ -434,3 +434,18 @@ ifeq ($(CONFIG_TARGET_PRODUCT_NEZHA),y)
 camera-y += drivers/cam_sensor_module/cam_csiphy/cam_nezha_csi.o
 CFLAGS_drivers/cam_sensor_module/cam_csiphy/cam_nezha_csi.o += -include $(src)/config/canoe/camera.h
 endif
+
+# Keep auxiliary device nodes out of camera.ko and all other products.
+ifeq ($(CONFIG_TARGET_PRODUCT_NEZHA),y)
+obj-m += cameralog.o cameramsger.o
+cameralog-y := drivers/cam_log/cam_log.o
+cameramsger-y := drivers/cam_msger/cam_msger.o
+endif
+
+# Nezha CRM observer requires matching ARM64 topology and sched-walt.
+ifeq ($(CONFIG_TARGET_PRODUCT_NEZHA)$(CONFIG_ARM64_AMU_EXTN),yy)
+ifneq ($(filter y m,$(CONFIG_SCHED_WALT)),)
+obj-m += mi_cam.o
+mi_cam-y := drivers/mi_cam/mi_cam.o
+endif
+endif

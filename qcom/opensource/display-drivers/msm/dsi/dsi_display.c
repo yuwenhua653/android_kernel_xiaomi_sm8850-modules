@@ -245,6 +245,50 @@ void dsi_rect_intersect(const struct dsi_rect *r1,
 	}
 }
 
+#if IS_ENABLED(CONFIG_TARGET_PRODUCT_NEZHA)
+/* Called during the LP property commit with panel_lock held. Do not take
+ * connector, backlight or VM locks in the reverse order of a brightness write.
+ */
+u32 dsi_display_p1_nolp_dbv_locked(struct dsi_panel *panel)
+{
+	struct dsi_display *display = to_dsi_display(panel->host);
+	struct drm_connector *conn = display->drm_conn;
+	struct dsi_backlight_config *bl = &panel->bl_config;
+	struct backlight_device *bd;
+	struct sde_connector *sde;
+	u32 dbv = panel->p1_last_dbv;
+
+	lockdep_assert_held(&panel->panel_lock);
+	if (!dbv || display->panel != panel || !conn || !conn->state ||
+	    is_skip_op_required(display) || is_sim_panel(display) || display->poms_pending ||
+	    !panel->panel_initialized || atomic_read(&panel->esd_recovery_pending) ||
+	    sde_connector_get_property(conn->state, CONNECTOR_PROP_LP) != SDE_MODE_DPMS_ON ||
+	    sde_connector_get_property(conn->state, CONNECTOR_PROP_BRIGHTNESS) != dbv)
+		return 0;
+
+	sde = to_sde_connector(conn);
+	bd = sde->bl_device;
+	if (!bd || sde->display != display || READ_ONCE(sde->panel_dead) ||
+	    !READ_ONCE(sde->allow_bl_update) || READ_ONCE(sde->unset_bl_level_valid) ||
+	    sde->bl_dirty_change || sde->bl_scale_dirty || sde->vrr_caps.video_psr_support ||
+	    sde->num_bl_frames || READ_ONCE(bd->props.power) != FB_BLANK_UNBLANK ||
+	    READ_ONCE(bd->props.state) || READ_ONCE(bd->props.brightness) != (int)dbv ||
+	    dbv > READ_ONCE(sde->thermal_max_brightness))
+		return 0;
+
+	/* Require identity mapping and agreement with the effective request.
+	 * Never replay a pre-scale, deferred or stale level over a newer request.
+	 */
+	if (dbv != READ_ONCE(bl->brightness) || dbv != READ_ONCE(bl->bl_level) ||
+	    bl->brightness_max_level != bl->bl_max_level ||
+	    bl->bl_scale != MAX_BL_SCALE_LEVEL || bl->bl_scale_sv != MAX_SV_BL_SCALE_LEVEL ||
+	    bl->dimming_bl_lut || dbv < bl->bl_min_level || dbv > bl->bl_max_level)
+		return 0;
+
+	return dbv;
+}
+#endif
+
 int dsi_display_set_backlight(struct drm_connector *connector,
 		void *display, u32 bl_lvl)
 {
@@ -254,6 +298,9 @@ int dsi_display_set_backlight(struct drm_connector *connector,
 	u32 bl_scale, bl_scale_sv;
 	u64 bl_temp;
 	int rc = 0;
+#if IS_ENABLED(CONFIG_TARGET_PRODUCT_NEZHA)
+	u32 last_normal;
+#endif
 
 	if (dsi_display == NULL || dsi_display->panel == NULL)
 		return -EINVAL;
@@ -263,6 +310,12 @@ int dsi_display_set_backlight(struct drm_connector *connector,
 
 	mutex_lock(&panel->panel_lock);
 
+#if IS_ENABLED(CONFIG_TARGET_PRODUCT_NEZHA)
+	/* A concurrent DCS write supersedes any queued post-NOLP recheck. */
+	last_normal = panel->p1_last_dbv;
+	panel->p1_last_dbv = 0;
+	panel->p1_reapply_dbv = 0;
+#endif
 	if (!dsi_panel_initialized(panel)) {
 		if (IS_ENABLED(CONFIG_TARGET_PRODUCT_NEZHA))
 			pr_info_ratelimited("P1_BL skip=uninitialized in=%u\n", bl_lvl);
@@ -306,6 +359,19 @@ int dsi_display_set_backlight(struct drm_connector *connector,
 		bl_scale, bl_scale_sv, (u32)bl_temp);
 
 	rc = dsi_panel_set_backlight(panel, (u32)bl_temp);
+#if IS_ENABLED(CONFIG_TARGET_PRODUCT_NEZHA)
+	if (!rc && bl_temp && bl_temp == bl_lvl && panel->bl_config.type == DSI_BACKLIGHT_DCS &&
+	    !panel->host_config.ext_bridge_mode && !is_skip_op_required(dsi_display) &&
+	    !atomic_read(&panel->esd_recovery_pending) && !panel->bl_config.dimming_bl_lut &&
+	    bl_scale == MAX_BL_SCALE_LEVEL && bl_scale_sv == MAX_SV_BL_SCALE_LEVEL) {
+		if (panel->power_mode == SDE_MODE_DPMS_ON)
+			panel->p1_last_dbv = (u32)bl_temp;
+		else if (panel->power_mode == SDE_MODE_DPMS_LP1 ||
+			 panel->power_mode == SDE_MODE_DPMS_LP2)
+			/* An AOD level cannot become the last normal level. */
+			panel->p1_last_dbv = last_normal;
+	}
+#endif
 	if (IS_ENABLED(CONFIG_TARGET_PRODUCT_NEZHA))
 		pr_info_ratelimited("P1_BL panel in=%u dbv=%u scale=%u/%u dcs=%d rc=%d\n",
 			bl_lvl, (u32)bl_temp, bl_scale, bl_scale_sv,
@@ -1426,6 +1492,37 @@ static void _dsi_display_setup_misr(struct dsi_display *display)
 	}
 }
 
+#if IS_ENABLED(CONFIG_TARGET_PRODUCT_NEZHA)
+static void dsi_display_p1_complete_nolp(struct dsi_display *display)
+{
+	struct dsi_panel *panel = display->panel;
+	struct backlight_device *bd = NULL;
+	u32 token;
+	int rc;
+
+	mutex_lock(&panel->panel_lock);
+	token = panel->p1_reapply_dbv;
+	panel->p1_reapply_dbv = 0;
+	if (panel->panel_initialized && (panel->power_mode == SDE_MODE_DPMS_LP1 ||
+					panel->power_mode == SDE_MODE_DPMS_LP2)) {
+		panel->power_mode = SDE_MODE_DPMS_ON;
+		if (token && panel->host && token == dsi_display_p1_nolp_dbv_locked(panel))
+			bd = to_sde_connector(display->drm_conn)->bl_device;
+	}
+	mutex_unlock(&panel->panel_lock);
+
+	if (!bd)
+		return;
+
+	/* Never set a saved value. Re-evaluate the current request after ON.
+	 * The normal path handles blanking, thermal limits, VM ownership,
+	 * deferred updates and retries. It takes panel_lock itself.
+	 */
+	rc = backlight_update_status(bd);
+	pr_info_ratelimited("P1_BL nolp recheck=%u rc=%d\n", token, rc);
+}
+#endif
+
 int dsi_display_set_power(struct drm_connector *connector,
 		int power_mode, void *disp)
 {
@@ -1459,8 +1556,16 @@ int dsi_display_set_power(struct drm_connector *connector,
 		}
 
 		if ((display->panel->power_mode == SDE_MODE_DPMS_LP1) ||
-			(display->panel->power_mode == SDE_MODE_DPMS_LP2))
+			(display->panel->power_mode == SDE_MODE_DPMS_LP2)) {
 			rc = dsi_panel_set_nolp(display->panel);
+#if IS_ENABLED(CONFIG_TARGET_PRODUCT_NEZHA)
+			if (!rc) {
+				SDE_EVT32(display->panel->power_mode, power_mode, rc);
+				dsi_display_p1_complete_nolp(display);
+				return 0;
+			}
+#endif
+		}
 
 		break;
 	case SDE_MODE_DPMS_OFF:

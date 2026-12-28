@@ -33,6 +33,67 @@
 #include "cam_mem_mgr_api.h"
 #include "cam_req_mgr_debug.h"
 
+#if IS_ENABLED(CONFIG_TARGET_PRODUCT_NEZHA)
+#include <linux/cred.h>
+#include "nezha_cam_events.h"
+
+static BLOCKING_NOTIFIER_HEAD(nezha_crm_events);
+static atomic_t nezha_crm_listeners = ATOMIC_INIT(0);
+static atomic_t nezha_crm_running = ATOMIC_INIT(0);
+static atomic_t nezha_crm_starts = ATOMIC_INIT(0);
+static atomic_t nezha_crm_closes = ATOMIC_INIT(0);
+
+static int nezha_crm_count_get(char *buf, const struct kernel_param *kp)
+{
+	return sysfs_emit(buf, "%d\n", atomic_read((atomic_t *)kp->arg));
+}
+
+static const struct kernel_param_ops nezha_crm_count_ops = {
+	.get = nezha_crm_count_get,
+};
+module_param_cb(nezha_crm_listeners, &nezha_crm_count_ops, &nezha_crm_listeners, 0444);
+module_param_cb(nezha_crm_starts, &nezha_crm_count_ops, &nezha_crm_starts, 0444);
+module_param_cb(nezha_crm_closes, &nezha_crm_count_ops, &nezha_crm_closes, 0444);
+
+int nezha_cam_register(struct notifier_block *nb)
+{
+	int rc = blocking_notifier_chain_register(&nezha_crm_events, nb);
+
+	if (!rc)
+		atomic_inc(&nezha_crm_listeners);
+	return rc;
+}
+EXPORT_SYMBOL_GPL(nezha_cam_register);
+
+void nezha_cam_unregister(struct notifier_block *nb)
+{
+	if (!blocking_notifier_chain_unregister(&nezha_crm_events, nb))
+		atomic_dec(&nezha_crm_listeners);
+}
+EXPORT_SYMBOL_GPL(nezha_cam_unregister);
+
+/* CRM only opens one file. Do not retain pid, image data or request handles. */
+static void nezha_crm_frame(struct file *file, int rc)
+{
+	if (rc || !file || __kuid_val(current_uid()) != 1047 ||
+	    __kuid_val(current_euid()) != 1047)
+		return;
+	if (!atomic_read(&nezha_crm_running) &&
+	    !atomic_cmpxchg(&nezha_crm_running, 0, 1))
+		atomic_inc(&nezha_crm_starts);
+	blocking_notifier_call_chain(&nezha_crm_events, NEZHA_CAM_FRAME, file);
+}
+
+static void nezha_crm_close(struct file *file)
+{
+	/* Final fput follows all requests. Run before taking shutdown locks. */
+	if (atomic_xchg(&nezha_crm_running, 0)) {
+		atomic_inc(&nezha_crm_closes);
+		blocking_notifier_call_chain(&nezha_crm_events, NEZHA_CAM_CLOSE, file);
+	}
+}
+#endif
+
 #define CAM_REQ_MGR_EVENT_MAX 30
 #define CAM_I3C_MASTER_COMPAT "qcom,geni-i3c"
 
@@ -207,6 +268,10 @@ static int cam_req_mgr_close(struct file *filep)
 	struct cam_subdev *csd;
 	struct v4l2_fh *vfh = filep->private_data;
 	struct v4l2_subdev_fh *subdev_fh = to_v4l2_subdev_fh(vfh);
+
+#if IS_ENABLED(CONFIG_TARGET_PRODUCT_NEZHA)
+	nezha_crm_close(filep);
+#endif
 
 	cam_req_mgr_rwsem_write_op(CAM_SUBDEV_LOCK);
 
@@ -540,6 +605,9 @@ static long cam_private_ioctl(struct file *file, void *fh,
 		}
 
 		rc = cam_req_mgr_schedule_request(&sched_req);
+#if IS_ENABLED(CONFIG_TARGET_PRODUCT_NEZHA)
+		nezha_crm_frame(file, rc);
+#endif
 		}
 		break;
 
@@ -556,6 +624,9 @@ static long cam_private_ioctl(struct file *file, void *fh,
 		}
 
 		rc = cam_req_mgr_schedule_request_v2(&sched_req);
+#if IS_ENABLED(CONFIG_TARGET_PRODUCT_NEZHA)
+		nezha_crm_frame(file, rc);
+#endif
 		}
 		break;
 
@@ -605,6 +676,9 @@ static long cam_private_ioctl(struct file *file, void *fh,
 		}
 
 		rc = cam_req_mgr_schedule_request_v3(sched_req);
+#if IS_ENABLED(CONFIG_TARGET_PRODUCT_NEZHA)
+		nezha_crm_frame(file, rc);
+#endif
 		CAM_MEM_FREE(sched_req);
 		}
 		break;

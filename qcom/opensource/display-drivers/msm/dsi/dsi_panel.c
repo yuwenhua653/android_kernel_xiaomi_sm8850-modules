@@ -2695,6 +2695,23 @@ error:
 
 }
 
+#if IS_ENABLED(CONFIG_TARGET_PRODUCT_NEZHA)
+static void dsi_panel_p1_parse_nolp(struct dsi_display_mode_priv_info *priv,
+		struct dsi_parser_utils *utils)
+{
+	const char *key = "qcom,mdss-dsi-nolp-command-update";
+	u32 update[3];
+	int length = 0;
+
+	/* A malformed update declaration must not look like a fixed mode. */
+	priv->p1_nolp_fixed = !utils->find_property(utils->data, key, &length);
+	priv->p1_nolp_update = !priv->p1_nolp_fixed && length == sizeof(update) &&
+		utils->count_u32_elems(utils->data, key) == ARRAY_SIZE(update) &&
+		!utils->read_u32_array(utils->data, key, update, ARRAY_SIZE(update)) &&
+		update[0] == MIPI_DCS_SET_DISPLAY_BRIGHTNESS && !update[1] && update[2] == 2;
+}
+#endif
+
 static int dsi_panel_parse_cmd_sets(
 		struct dsi_display_mode_priv_info *priv_info,
 		struct dsi_parser_utils *utils)
@@ -2708,6 +2725,9 @@ static int dsi_panel_parse_cmd_sets(
 		return -EINVAL;
 	}
 
+#if IS_ENABLED(CONFIG_TARGET_PRODUCT_NEZHA)
+	dsi_panel_p1_parse_nolp(priv_info, utils);
+#endif
 	for (i = DSI_CMD_SET_PRE_ON; i < DSI_CMD_SET_MAX; i++) {
 		set = &priv_info->cmd_sets[i];
 		set->type = i;
@@ -5503,6 +5523,85 @@ exit:
 	return rc;
 }
 
+#if IS_ENABLED(CONFIG_TARGET_PRODUCT_NEZHA)
+static int dsi_panel_p1_tx_nolp_locked(struct dsi_panel *panel)
+{
+	const u8 original[] = { MIPI_DCS_SET_DISPLAY_BRIGHTNESS, 0, 0x23 };
+	struct dsi_display_mode_priv_info *priv;
+	struct dsi_panel_cmd_set *set;
+	struct dsi_cmd_desc cmd;
+	u8 payload[3];
+	u64 id;
+	u32 max_normal, dbv;
+	int rc;
+
+	lockdep_assert_held(&panel->panel_lock);
+	if (!panel->cur_mode || !panel->cur_mode->priv_info)
+		return -EINVAL;
+
+	priv = panel->cur_mode->priv_info;
+	set = &priv->cmd_sets[DSI_CMD_SET_NOLP];
+	if (set->count && !set->cmds)
+		return -EINVAL;
+
+	/* Both supported panels use a single HS brightness command here.
+	 * Empty modes and malformed update declarations keep the DT behavior.
+	 */
+	if (priv->p1_nolp_fixed == priv->p1_nolp_update ||
+	    set->count != 1 || set->state != DSI_CMD_SET_STATE_HS ||
+	    !panel->host || !panel->type || strcmp(panel->type, "primary") ||
+	    !panel->panel_of_node || !dsi_panel_is_type_oled(panel) ||
+	    panel->disp_op != MSM_DISP_OP_HWIO || panel->panel_mode != DSI_OP_CMD_MODE ||
+	    (panel->power_mode != SDE_MODE_DPMS_LP1 && panel->power_mode != SDE_MODE_DPMS_LP2) ||
+	    panel->host_config.ext_bridge_mode || panel->bl_config.type != DSI_BACKLIGHT_DCS ||
+	    !panel->bl_config.bl_inverted_dbv || panel->bl_config.bl_dcs_subtype ||
+	    panel->bl_config.lp_mode || atomic_read(&panel->esd_recovery_pending))
+		goto fixed;
+
+	if (of_property_read_u64(panel->panel_of_node, "mi,panel-id", &id) ||
+	    of_property_read_u32(panel->panel_of_node, "mi,max-brightness-normal", &max_normal) ||
+	    (priv->p1_nolp_fixed && (id != 0x50310042020aULL || max_normal != 5460)) ||
+	    (priv->p1_nolp_update && (id != 0x503100420d0bULL || max_normal != 8191)))
+		goto fixed;
+
+	cmd = set->cmds[0];
+	if (cmd.msg.type != MIPI_DSI_DCS_LONG_WRITE || cmd.msg.channel || cmd.msg.flags ||
+	    cmd.ctrl || cmd.post_wait_ms || !cmd.last_command || cmd.msg.rx_len ||
+	    !cmd.msg.tx_buf || cmd.msg.tx_len != sizeof(original) ||
+	    memcmp(cmd.msg.tx_buf, original, sizeof(original)))
+		goto fixed;
+
+	dbv = dsi_display_p1_nolp_dbv_locked(panel);
+	if (!dbv || dbv > max_normal)
+		goto fixed;
+
+	if (priv->p1_nolp_fixed) {
+		/* 42 02 0A has no updatable bytes. Send its complete DT command.
+		 * Only the normal backlight path may re-evaluate the request after ON.
+		 */
+		rc = dsi_panel_tx_cmd_set(panel, DSI_CMD_SET_NOLP, false);
+		if (!rc && dbv != original[2])
+			panel->p1_reapply_dbv = dbv;
+		return rc;
+	}
+
+	/* Transfer copies the payload before queueing its completion wait.
+	 * Keep the shared mode descriptor and its original payload immutable.
+	 */
+	payload[0] = MIPI_DCS_SET_DISPLAY_BRIGHTNESS;
+	payload[1] = dbv >> 8;
+	payload[2] = dbv & 0xff;
+	cmd.msg.tx_buf = payload;
+	cmd.ctrl_flags = 0;
+	rc = dsi_host_transfer_sub(panel->host, &cmd, false);
+	pr_info_ratelimited("P1_BL nolp dbv=%u rc=%d\n", dbv, rc);
+	return rc;
+
+fixed:
+	return dsi_panel_tx_cmd_set(panel, DSI_CMD_SET_NOLP, false);
+}
+#endif
+
 int dsi_panel_set_nolp(struct dsi_panel *panel)
 {
 	int rc = 0;
@@ -5513,6 +5612,9 @@ int dsi_panel_set_nolp(struct dsi_panel *panel)
 	}
 
 	mutex_lock(&panel->panel_lock);
+#if IS_ENABLED(CONFIG_TARGET_PRODUCT_NEZHA)
+	panel->p1_reapply_dbv = 0;
+#endif
 	if (!panel->panel_initialized)
 		goto exit;
 
@@ -5524,7 +5626,13 @@ int dsi_panel_set_nolp(struct dsi_panel *panel)
 	     panel->power_mode == SDE_MODE_DPMS_LP2))
 		dsi_pwr_panel_regulator_mode_set(&panel->power_info,
 			"ibb", REGULATOR_MODE_NORMAL);
+#if IS_ENABLED(CONFIG_TARGET_PRODUCT_NEZHA)
+	rc = dsi_panel_p1_tx_nolp_locked(panel);
+	if (rc)
+		panel->p1_last_dbv = 0;
+#else
 	rc = dsi_panel_tx_cmd_set(panel, DSI_CMD_SET_NOLP, false);
+#endif
 	if (rc)
 		DSI_ERR("[%s] failed to send DSI_CMD_SET_NOLP cmd, rc=%d\n",
 		       panel->name, rc);
@@ -6301,6 +6409,10 @@ int dsi_panel_disable(struct dsi_panel *panel)
 			rc = 0;
 		}
 	}
+#if IS_ENABLED(CONFIG_TARGET_PRODUCT_NEZHA)
+	panel->p1_last_dbv = 0;
+	panel->p1_reapply_dbv = 0;
+#endif
 	panel->panel_initialized = false;
 	panel->power_mode = SDE_MODE_DPMS_OFF;
 
